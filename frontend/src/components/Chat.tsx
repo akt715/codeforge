@@ -2,16 +2,31 @@ import { useEffect, useRef, useState } from "react";
 import { api, Repo } from "../api";
 
 interface Msg { role: string; content: string }
+interface ProgressEvent { id: string; topic: string; conversation_id?: string; detail?: string }
 
 export default function Chat({ repo }: { repo: Repo | null }) {
   const [convoId, setConvoId] = useState("");
   const [messages, setMessages] = useState<Msg[]>([]);
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
+  const [stage, setStage] = useState("");
   const bottom = useRef<HTMLDivElement>(null);
 
-  useEffect(() => { bottom.current?.scrollIntoView({ behavior: "smooth" }); }, [messages]);
+  useEffect(() => { bottom.current?.scrollIntoView({ behavior: "smooth" }); }, [messages, stage]);
   useEffect(() => { setConvoId(""); setMessages([]); }, [repo?.id]);
+
+  // While the agent works, stream its real progress (retrieval, tool calls,
+  // model turns) from the event bus into the thinking indicator.
+  useEffect(() => {
+    if (!busy || !convoId) return;
+    const t = setInterval(() => {
+      api.get<ProgressEvent[]>("/api/events?topic=chat.progress&limit=20").then((evs) => {
+        const mine = evs.filter((e) => e.conversation_id === convoId);
+        if (mine.length) setStage(mine[mine.length - 1].detail || "");
+      }).catch(() => {});
+    }, 500);
+    return () => clearInterval(t);
+  }, [busy, convoId]);
 
   const send = async () => {
     if (!text.trim() || !repo) return;
@@ -19,6 +34,7 @@ export default function Chat({ repo }: { repo: Repo | null }) {
     setText("");
     setMessages((m) => [...m, { role: "user", content: userText }]);
     setBusy(true);
+    setStage("starting…");
     try {
       let cid = convoId;
       if (!cid) {
@@ -32,7 +48,7 @@ export default function Chat({ repo }: { repo: Repo | null }) {
       setMessages((m) => [...m, { role: "assistant", content: out.reply }]);
     } catch (e) {
       setMessages((m) => [...m, { role: "assistant", content: `Error: ${e}` }]);
-    } finally { setBusy(false); }
+    } finally { setBusy(false); setStage(""); }
   };
 
   if (!repo) return <div className="muted">Add a repository first.</div>;
@@ -49,7 +65,12 @@ export default function Chat({ repo }: { repo: Repo | null }) {
           {messages.map((m, i) => (
             <div key={i} className={`msg ${m.role}`}>{m.content}</div>
           ))}
-          {busy && <div className="msg assistant muted">thinking…</div>}
+          {busy && (
+            <div className="msg assistant thinking">
+              <span className="dots"><span /><span /><span /></span>
+              <span className="small">{stage || "thinking…"}</span>
+            </div>
+          )}
           <div ref={bottom} />
         </div>
         <div className="row" style={{ marginTop: 10 }}>

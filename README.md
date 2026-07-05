@@ -22,6 +22,14 @@ embeddings, and a deterministic mock LLM. Point it at a real model with two env 
 CODEFORGE_LLM_PROVIDER=anthropic CODEFORGE_ANTHROPIC_API_KEY=sk-... codeforge-server
 ```
 
+No API key? If the **Claude Code Bridge** VS Code extension is running (status bar
+shows `Claude Code Bridge :3999`), route through it instead — requests are fulfilled
+by the Claude Code extension you are already signed into:
+
+```bash
+CODEFORGE_LLM_PROVIDER=bridge codeforge-server        # uses http://localhost:3999
+```
+
 ### Python SDK (in-process)
 
 ```python
@@ -95,8 +103,9 @@ Everything is a `Settings` field, settable via env with the `CODEFORGE_` prefix 
 | --- | --- | --- |
 | `CODEFORGE_DATA_DIR` | `./data` | SQLite DB, cloned repos, workspaces |
 | `CODEFORGE_GRAPH_BACKEND` | `sqlite` | `sqlite` \| `neo4j` \| `memgraph` |
-| `CODEFORGE_LLM_PROVIDER` | `mock` | `anthropic` \| `openai` \| `mock` |
+| `CODEFORGE_LLM_PROVIDER` | `mock` | `anthropic` \| `openai` \| `bridge` \| `mock` |
 | `CODEFORGE_LLM_MODEL` | `claude-sonnet-5` | model id for the provider |
+| `CODEFORGE_BRIDGE_URL` | `http://localhost:3999` | VS Code Claude Bridge endpoint (`bridge` provider) |
 | `CODEFORGE_EMBEDDING_PROVIDER` | `local` | `local` (offline hash) \| `openai` |
 | `CODEFORGE_TEST_COMMAND` | *(empty)* | e.g. `pytest -q`; run at the validation step |
 | `CODEFORGE_LINT_COMMAND` | *(empty)* | e.g. `ruff check .` |

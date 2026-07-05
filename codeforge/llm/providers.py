@@ -1,4 +1,4 @@
-"""Built-in LLM providers: Anthropic, OpenAI, Mock (offline)."""
+"""Built-in LLM providers: Anthropic, OpenAI, Bridge (VS Code), Mock (offline)."""
 
 from __future__ import annotations
 
@@ -55,6 +55,48 @@ class OpenAIProvider(LLMProvider):
             )
             resp.raise_for_status()
             return resp.json()["choices"][0]["message"]["content"]
+        return with_retries(call)
+
+
+@register_llm("bridge")
+class BridgeProvider(LLMProvider):
+    """VS Code Claude Bridge: Anthropic Messages shape on localhost, no API key.
+
+    Works with both bridge flavors in this repo — the Claude Code Bridge VS Code
+    extension (default port 3999, fulfils requests through the Claude Code
+    extension you are signed into) and the standalone claude_bridge.js proxy.
+    The extension only reads the LAST user message, so multi-turn conversations
+    (e.g. Agent Chat) are flattened into a single transcript prompt first.
+    """
+
+    name = "bridge"
+
+    def __init__(self, settings=None):
+        self.base_url = (settings.bridge_url or "http://localhost:3999").rstrip("/")
+        self.model = settings.llm_model or "claude-opus-4-8"
+
+    @staticmethod
+    def _flatten(messages: list[dict[str, str]]) -> list[dict[str, str]]:
+        if len(messages) <= 1:
+            return messages
+        transcript = "\n\n".join(
+            f"[{m['role'].upper()}]\n{m['content']}" for m in messages[:-1])
+        merged = (f"Conversation so far:\n\n{transcript}\n\n"
+                  f"[USER]\n{messages[-1]['content']}")
+        return [{"role": "user", "content": merged}]
+
+    def complete(self, system, messages, max_tokens=4096, temperature=0.2) -> str:
+        def call() -> str:
+            resp = httpx.post(
+                f"{self.base_url}/v1/messages",
+                headers={"anthropic-version": "2023-06-01"},
+                json={"model": self.model, "max_tokens": max_tokens,
+                      "system": system, "messages": self._flatten(messages)},
+                timeout=300,   # the bridge runs a full Claude Code CLI turn
+            )
+            resp.raise_for_status()
+            blocks = resp.json().get("content", [])
+            return "".join(b["text"] for b in blocks if b.get("type") == "text")
         return with_retries(call)
 
 

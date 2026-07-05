@@ -31,10 +31,11 @@ class Settings(BaseSettings):
     openai_api_key: str = ""
 
     # --- LLM -----------------------------------------------------------
-    llm_provider: str = "mock"             # anthropic | openai | mock
+    llm_provider: str = "mock"             # anthropic | openai | bridge | mock
     llm_model: str = "claude-sonnet-5"
     llm_max_tokens: int = 8192
     anthropic_api_key: str = ""
+    bridge_url: str = "http://localhost:3999"   # VS Code Claude Bridge (no API key)
 
     # --- ingestion -----------------------------------------------------
     max_file_size_kb: int = 512

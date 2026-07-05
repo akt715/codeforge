@@ -63,7 +63,8 @@ class Container:
             get_repo=self.pipeline.get_repo,
             max_retries=self.settings.max_generation_retries,
         )
-        self.chat = ConversationManager(self.db, self.llm, self.retriever, self.graph)
+        self.chat = ConversationManager(self.db, self.llm, self.retriever, self.graph,
+                                        bus=self.bus)
 
         self._wire_notifications()
 

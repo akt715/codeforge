@@ -26,11 +26,18 @@ Otherwise reply to the user in markdown."""
 
 
 class ConversationManager:
-    def __init__(self, db: Database, llm: LLMProvider, retriever: Retriever, graph: GraphStore):
+    def __init__(self, db: Database, llm: LLMProvider, retriever: Retriever, graph: GraphStore,
+                 bus=None):
         self.db = db
         self.llm = llm
         self.retriever = retriever
         self.graph = graph
+        self.bus = bus
+
+    def _progress(self, conversation_id: str, detail: str) -> None:
+        """Live 'what am I doing' feed for the UI (chat.progress events)."""
+        if self.bus:
+            self.bus.publish("chat.progress", conversation_id=conversation_id, detail=detail)
 
     def create(self, repo_id: str | None, title: str = "") -> dict:
         cid = uuid.uuid4().hex[:12]
@@ -58,8 +65,14 @@ class ConversationManager:
 
         context = ""
         if repo_id:
+            self._progress(conversation_id, "searching the code graph and vector index…")
             ctx = self.retriever.retrieve(repo_id, text, k=6)
             context = ctx.as_prompt(max_chars=14000)
+            files = ctx.file_list()
+            self._progress(conversation_id,
+                           f"retrieved {len(ctx.snippets)} snippet(s) from "
+                           f"{len(files)} file(s): {', '.join(files[:3])}"
+                           + ("…" if len(files) > 3 else ""))
 
         history = self.history(conversation_id, limit=20)
         messages = [{"role": m["role"], "content": m["content"]}
@@ -68,22 +81,27 @@ class ConversationManager:
             messages[-1] = {"role": "user",
                             "content": f"RETRIEVED CONTEXT:\n{context}\n\nQUESTION:\n{text}"}
 
+        self._progress(conversation_id, "asking the model…")
         reply = self.llm.complete(CHAT_SYSTEM, messages, max_tokens=4000)
-        reply = self._maybe_run_tool(repo_id, messages, reply)
+        reply = self._maybe_run_tool(conversation_id, repo_id, messages, reply)
         self._save(conversation_id, "assistant", reply)
         return {"conversation_id": conversation_id, "reply": reply}
 
-    def _maybe_run_tool(self, repo_id: str | None, messages: list[dict], reply: str,
-                        max_steps: int = 3) -> str:
+    def _maybe_run_tool(self, conversation_id: str, repo_id: str | None,
+                        messages: list[dict], reply: str, max_steps: int = 3) -> str:
         for _ in range(max_steps):
             call = self._parse_tool_call(reply)
             if call is None or not repo_id:
                 return reply
+            args = call.get("args", {})
+            arg_hint = str(args.get("query") or args.get("path") or args.get("node_id") or "")[:60]
+            self._progress(conversation_id, f"running tool {call['tool']}({arg_hint})…")
             result = self._run_tool(repo_id, call)
             messages = messages + [
                 {"role": "assistant", "content": reply},
                 {"role": "user", "content": f"TOOL RESULT:\n{result[:8000]}\n\nNow answer the user."},
             ]
+            self._progress(conversation_id, "asking the model…")
             reply = self.llm.complete(CHAT_SYSTEM, messages, max_tokens=4000)
         return reply
 
