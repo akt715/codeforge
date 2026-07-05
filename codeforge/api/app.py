@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
@@ -62,8 +63,14 @@ class SearchBody(BaseModel):
 
 def create_app(container: Container | None = None) -> FastAPI:
     c = container or Container()
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI):
+        c.start_background()
+        yield
+
     app = FastAPI(title="CodeForge", version=__version__,
-                  description="Embeddable coding-agent platform")
+                  description="Embeddable coding-agent platform", lifespan=lifespan)
     app.state.container = c
     app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"],
                        allow_headers=["*"])
@@ -77,10 +84,6 @@ def create_app(container: Container | None = None) -> FastAPI:
             raise HTTPException(401, "invalid or missing bearer token")
 
     dep = [Depends(auth)]
-
-    @app.on_event("startup")
-    def _startup() -> None:
-        c.start_background()
 
     # ---------------- system -------------------------------------------
     @app.get("/api/health")
