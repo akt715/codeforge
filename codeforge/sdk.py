@@ -1,0 +1,193 @@
+"""CodeForge SDK.
+
+Two ways to embed the agent:
+
+1. `CodingAgent` — in-process. The host application owns the platform
+   (its storage, pipeline, and workflow engine run inside your process).
+
+       from codeforge import CodingAgent
+       agent = CodingAgent()                       # or CodingAgent(settings=Settings(...))
+       repo = agent.ingest("https://github.com/org/repo")
+       agent.wait_for_ingestion(repo["id"])
+       print(agent.chat(repo["id"], "Where is authentication handled?"))
+       wf = agent.plan(repo["id"], "Fix ticket ABC-123")
+       wf = agent.approve_plan(wf["id"])           # → agent edits, validates, reviews
+       wf = agent.approve_diff(wf["id"])           # → commit + PR draft
+       wf = agent.raise_pr(wf["id"])               # → PR created
+
+2. `CodingAgentClient` — thin HTTP client for a remote CodeForge server;
+   identical method surface, so switching in-process ↔ remote is one line.
+"""
+
+from __future__ import annotations
+
+import time
+from typing import Any
+
+import httpx
+
+from codeforge.config import Settings
+
+
+class CodingAgent:
+    """In-process SDK facade over the platform container."""
+
+    def __init__(self, settings: Settings | None = None, **overrides):
+        from codeforge.container import Container
+        if settings is None and overrides:
+            settings = Settings(**overrides)
+        self._c = Container(settings)
+
+    # --- ingestion ------------------------------------------------------
+    def ingest(self, repo: str, name: str = "", branch: str = "") -> dict:
+        """Register a repo (URL or local path) and start full ingestion."""
+        kwargs = {"url": repo} if repo.startswith(("http://", "https://", "git@")) \
+            else {"local_path": repo}
+        record = self._c.pipeline.register_repo(name=name, branch=branch, **kwargs)
+        self._c.retriever.set_repo_root(record["id"], record["local_path"])
+        run = self._c.pipeline.start_run(record["id"], kind="full")
+        record["run"] = run
+        return record
+
+    def sync(self, repo_id: str) -> dict:
+        return self._c.pipeline.start_run(repo_id, kind="incremental")
+
+    def progress(self, run_id: str) -> dict:
+        return self._c.pipeline.run_status(run_id)
+
+    def wait_for_ingestion(self, repo_id: str, timeout: float = 3600) -> dict:
+        deadline = time.time() + timeout
+        last: dict = {}
+        while time.time() < deadline:
+            runs = self._c.pipeline.list_runs(repo_id=repo_id, limit=1)
+            if not runs:
+                raise RuntimeError("no ingestion run found")
+            last = runs[0]
+            if last["status"] in ("completed", "failed", "cancelled", "stopped"):
+                return last
+            time.sleep(1)
+        raise TimeoutError(f"ingestion still {last.get('status')} after {timeout}s")
+
+    def repos(self) -> list[dict]:
+        return self._c.pipeline.list_repos()
+
+    # --- knowledge -------------------------------------------------------
+    def search(self, repo_id: str, query: str, k: int = 8) -> list[dict]:
+        return self._c.retriever.retrieve(repo_id, query, k=k).snippets
+
+    def graph(self, repo_id: str, center: str | None = None, depth: int = 2) -> dict:
+        return self._c.graph.subgraph(repo_id, center=center, depth=depth)
+
+    # --- chat --------------------------------------------------------------
+    def chat(self, repo_id: str, text: str, conversation_id: str | None = None) -> str:
+        if conversation_id is None:
+            conversation_id = self._c.chat.create(repo_id, title=text[:60])["id"]
+        return self._c.chat.send(conversation_id, text, repo_id=repo_id)["reply"]
+
+    # --- agent workflow ------------------------------------------------------
+    def plan(self, repo_id: str, goal: str, ticket_text: str = "") -> dict:
+        wf = self._c.workflows.create(repo_id, goal, ticket_text=ticket_text)
+        return self._wait_for_states(wf["id"], {"AWAITING_PLAN_APPROVAL", "FAILED"})
+
+    def execute(self, workflow_id: str) -> dict:
+        """Approve the plan; runs edit → validate → review → diff gate."""
+        self._c.workflows.approve_plan(workflow_id)
+        return self._wait_for_states(workflow_id, {"AWAITING_DIFF_APPROVAL", "FAILED"})
+
+    approve_plan = execute
+
+    def approve_diff(self, workflow_id: str) -> dict:
+        self._c.workflows.approve_diff(workflow_id)
+        return self._wait_for_states(workflow_id, {"AWAITING_PR_APPROVAL", "FAILED"})
+
+    def raise_pr(self, workflow_id: str) -> dict:
+        self._c.workflows.approve_pr(workflow_id)
+        return self._wait_for_states(workflow_id, {"COMPLETED", "FAILED"})
+
+    def reject(self, workflow_id: str, reason: str = "") -> dict:
+        return self._c.workflows.reject(workflow_id, reason)
+
+    def workflow(self, workflow_id: str) -> dict:
+        return self._c.workflows.get(workflow_id)
+
+    def _wait_for_states(self, wf_id: str, states: set[str], timeout: float = 1800) -> dict:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            wf = self._c.workflows.get(wf_id)
+            if wf["state"] in states or wf["state"] in ("REJECTED", "CANCELLED"):
+                return wf
+            time.sleep(0.5)
+        raise TimeoutError(f"workflow {wf_id} did not reach {states} in {timeout}s")
+
+    # --- escape hatch ---------------------------------------------------------
+    @property
+    def container(self):
+        """Access to the underlying services for advanced embedding."""
+        return self._c
+
+
+class CodingAgentClient:
+    """HTTP client mirroring the CodingAgent surface against a remote server."""
+
+    def __init__(self, base_url: str = "http://127.0.0.1:8100", token: str = "",
+                 timeout: float = 120):
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        self._http = httpx.Client(base_url=base_url, headers=headers, timeout=timeout)
+
+    def _req(self, method: str, path: str, **kwargs) -> Any:
+        resp = self._http.request(method, path, **kwargs)
+        resp.raise_for_status()
+        return resp.json()
+
+    def ingest(self, repo: str, name: str = "", branch: str = "") -> dict:
+        body = {"name": name, "branch": branch}
+        body["url" if repo.startswith(("http", "git@")) else "local_path"] = repo
+        record = self._req("POST", "/api/repos", json=body)
+        record["run"] = self._req("POST", f"/api/repos/{record['id']}/runs",
+                                  json={"kind": "full"})
+        return record
+
+    def sync(self, repo_id: str) -> dict:
+        return self._req("POST", f"/api/repos/{repo_id}/sync")
+
+    def progress(self, run_id: str) -> dict:
+        return self._req("GET", f"/api/runs/{run_id}")
+
+    def repos(self) -> list[dict]:
+        return self._req("GET", "/api/repos")
+
+    def search(self, repo_id: str, query: str, k: int = 8) -> list[dict]:
+        return self._req("POST", f"/api/repos/{repo_id}/search", json={"query": query, "k": k})
+
+    def graph(self, repo_id: str, center: str | None = None, depth: int = 2) -> dict:
+        params = {"depth": depth, **({"center": center} if center else {})}
+        return self._req("GET", f"/api/repos/{repo_id}/graph", params=params)
+
+    def chat(self, repo_id: str, text: str, conversation_id: str | None = None) -> str:
+        if conversation_id is None:
+            conversation_id = self._req("POST", "/api/conversations",
+                                        json={"repo_id": repo_id, "title": text[:60]})["id"]
+        return self._req("POST", f"/api/conversations/{conversation_id}/messages",
+                         json={"text": text})["reply"]
+
+    def plan(self, repo_id: str, goal: str, ticket_key: str = "") -> dict:
+        return self._req("POST", "/api/workflows",
+                         json={"repo_id": repo_id, "goal": goal, "ticket_key": ticket_key})
+
+    def workflow(self, workflow_id: str) -> dict:
+        return self._req("GET", f"/api/workflows/{workflow_id}")
+
+    def approve_plan(self, workflow_id: str) -> dict:
+        return self._req("POST", f"/api/workflows/{workflow_id}/approve-plan")
+
+    execute = approve_plan
+
+    def approve_diff(self, workflow_id: str) -> dict:
+        return self._req("POST", f"/api/workflows/{workflow_id}/approve-diff")
+
+    def raise_pr(self, workflow_id: str) -> dict:
+        return self._req("POST", f"/api/workflows/{workflow_id}/approve-pr")
+
+    def reject(self, workflow_id: str, reason: str = "") -> dict:
+        return self._req("POST", f"/api/workflows/{workflow_id}/reject",
+                         json={"reason": reason})

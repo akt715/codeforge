@@ -1,0 +1,76 @@
+// Thin API client — the UI contains no business logic; everything goes
+// through the REST API.
+
+const BASE = "";
+
+async function req<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const resp = await fetch(`${BASE}${path}`, {
+    method,
+    headers: { "Content-Type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (!resp.ok) throw new Error(`${resp.status}: ${await resp.text()}`);
+  return resp.json();
+}
+
+export const api = {
+  get: <T>(p: string) => req<T>("GET", p),
+  post: <T>(p: string, b?: unknown) => req<T>("POST", p, b),
+  del: <T>(p: string) => req<T>("DELETE", p),
+};
+
+export interface Repo {
+  id: string; name: string; url: string; local_path: string; default_branch: string;
+  last_indexed_commit: string | null;
+  graph?: { total_nodes: number; total_edges: number; nodes: Record<string, number>; edges: Record<string, number> };
+  embeddings?: number;
+}
+
+export interface Run {
+  id: string; repo_id: string; kind: string; status: string; error?: string;
+  total_files: number; completed: number; failed: number; skipped: number;
+  processing: number; remaining: number; percent: number;
+  current_file: string; current_stage: string;
+  elapsed_seconds: number; eta_seconds: number | null;
+  throughput_files_per_min: number | null; queue_size: number;
+  resources: { memory_mb: number; cpu_percent: number | null };
+}
+
+export interface FileTask {
+  path: string; status: string; stage?: string; error?: string;
+  attempts: number; duration_ms?: number;
+}
+
+export interface PlanFile { path: string; action: string; reason: string; expected_impact?: string }
+export interface Plan {
+  summary: string; files_to_change: PlanFile[]; risks: string[]; dependencies?: string[];
+  test_strategy?: string; migration_requirements?: string; breaking_changes?: string[];
+  estimated_complexity?: string; confidence?: number; goal?: string;
+}
+
+export interface ValidationStep {
+  step: string; skipped?: boolean; ok?: boolean; exit_code?: number;
+  stdout?: string; stderr?: string; duration_s?: number; command?: string;
+}
+
+export interface Workflow {
+  id: string; repo_id: string; goal: string; state: string; branch: string; error?: string;
+  plan?: Plan | null; diff_text?: string | null;
+  validation?: { passed: boolean; steps: ValidationStep[] } | null;
+  review?: { verdict: string; score: number; summary: string; findings: { severity: string; file: string; issue: string; suggestion?: string }[] } | null;
+  pr?: { content?: Record<string, string>; created?: { url?: string; number?: number; note?: string } } | null;
+  timeline: { ts: number; from_state: string | null; to_state: string; detail: string }[];
+  created_at: number; updated_at: number;
+}
+
+export interface GraphData {
+  nodes: { id: string; kind: string; name: string; path: string; qualified_name: string }[];
+  edges: { src: string; dst: string; kind: string }[];
+}
+
+export interface LogEntry { id: string; ts: number; level: string; logger: string; message: string }
+
+export interface Snippet {
+  path: string; start_line: number; end_line: number; text: string; why: string;
+  node_id: string; kind: string; name: string;
+}

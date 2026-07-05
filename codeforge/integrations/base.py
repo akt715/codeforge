@@ -1,0 +1,99 @@
+"""Integration contracts: git providers, issue trackers, notifiers.
+
+Each has a registry so deployments can plug in their own implementations
+without touching core code.
+"""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from typing import Callable
+
+
+class GitProvider(ABC):
+    name: str = "base"
+    token: str = ""
+
+    @abstractmethod
+    def create_pull_request(self, repo_url: str, title: str, body: str,
+                            head_branch: str, base_branch: str) -> dict:
+        """Returns {url, number, ...}."""
+
+    @abstractmethod
+    def repo_slug(self, repo_url: str) -> str:
+        """'https://github.com/org/repo.git' → 'org/repo'."""
+
+
+class IssueTracker(ABC):
+    name: str = "base"
+
+    @abstractmethod
+    def get_issue(self, key: str) -> dict:
+        """Returns {key, title, description, status, url}."""
+
+
+class Notifier(ABC):
+    name: str = "base"
+
+    @abstractmethod
+    def notify(self, title: str, message: str, url: str = "") -> bool: ...
+
+
+_GIT: dict[str, Callable] = {}
+_TRACKERS: dict[str, Callable] = {}
+_NOTIFIERS: dict[str, Callable] = {}
+
+
+def register_git_provider(name: str):
+    def deco(cls):
+        _GIT[name] = cls
+        return cls
+    return deco
+
+
+def register_issue_tracker(name: str):
+    def deco(cls):
+        _TRACKERS[name] = cls
+        return cls
+    return deco
+
+
+def register_notifier(name: str):
+    def deco(cls):
+        _NOTIFIERS[name] = cls
+        return cls
+    return deco
+
+
+def _load_builtins() -> None:
+    import codeforge.integrations.git_providers    # noqa: F401
+    import codeforge.integrations.issue_trackers   # noqa: F401
+    import codeforge.integrations.notifiers        # noqa: F401
+
+
+def create_git_provider(settings) -> GitProvider | None:
+    _load_builtins()
+    if settings.github_token:
+        return _GIT["github"](settings=settings)
+    if settings.gitlab_token:
+        return _GIT["gitlab"](settings=settings)
+    return None
+
+
+def create_issue_tracker(settings) -> IssueTracker | None:
+    _load_builtins()
+    if settings.jira_base_url and settings.jira_api_token:
+        return _TRACKERS["jira"](settings=settings)
+    if settings.linear_api_key:
+        return _TRACKERS["linear"](settings=settings)
+    return None
+
+
+def create_notifiers(settings) -> list[Notifier]:
+    _load_builtins()
+    out = []
+    if settings.slack_webhook_url:
+        out.append(_NOTIFIERS["slack"](settings=settings))
+    if settings.teams_webhook_url:
+        out.append(_NOTIFIERS["teams"](settings=settings))
+    return out

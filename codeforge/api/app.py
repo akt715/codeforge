@@ -1,0 +1,382 @@
+"""REST API. The UI consumes ONLY these endpoints — no business logic in
+the frontend. All logic lives in the services the routes delegate to."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import time
+from pathlib import Path
+
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from codeforge import __version__
+from codeforge.container import Container
+from codeforge.observability import LOG_BUFFER, METRICS
+
+
+# --------------- request/response models --------------------------------
+class RepoCreate(BaseModel):
+    url: str = ""
+    local_path: str = ""
+    name: str = ""
+    branch: str = ""
+
+
+class RunCreate(BaseModel):
+    kind: str = Field("full", pattern="^(full|incremental)$")
+
+
+class PathsBody(BaseModel):
+    paths: list[str] = []
+    folder: str | None = None
+
+
+class WorkflowCreate(BaseModel):
+    repo_id: str
+    goal: str
+    ticket_key: str = ""
+
+
+class RejectBody(BaseModel):
+    reason: str = ""
+
+
+class ChatCreate(BaseModel):
+    repo_id: str | None = None
+    title: str = ""
+
+
+class ChatMessage(BaseModel):
+    text: str
+
+
+class SearchBody(BaseModel):
+    query: str
+    k: int = 8
+
+
+def create_app(container: Container | None = None) -> FastAPI:
+    c = container or Container()
+    app = FastAPI(title="CodeForge", version=__version__,
+                  description="Embeddable coding-agent platform")
+    app.state.container = c
+    app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"],
+                       allow_headers=["*"])
+
+    def auth(request: Request) -> None:
+        token = c.settings.auth_token
+        if not token:
+            return
+        header = request.headers.get("authorization", "")
+        if header != f"Bearer {token}":
+            raise HTTPException(401, "invalid or missing bearer token")
+
+    dep = [Depends(auth)]
+
+    @app.on_event("startup")
+    def _startup() -> None:
+        c.start_background()
+
+    # ---------------- system -------------------------------------------
+    @app.get("/api/health")
+    def health() -> dict:
+        return {"status": "ok", "version": __version__, "ts": time.time(),
+                "graph_backend": c.settings.graph_backend,
+                "llm_provider": c.settings.llm_provider}
+
+    @app.get("/api/metrics", dependencies=dep)
+    def metrics_json() -> dict:
+        return METRICS.snapshot()
+
+    @app.get("/metrics")
+    def metrics_prometheus() -> Response:
+        return Response(METRICS.prometheus(), media_type="text/plain")
+
+    @app.get("/api/logs", dependencies=dep)
+    def logs(limit: int = 200, level: str | None = None) -> list[dict]:
+        return LOG_BUFFER.tail(limit=limit, level=level)
+
+    @app.get("/api/events", dependencies=dep)
+    def events(topic: str = "", limit: int = 100) -> list[dict]:
+        return c.bus.recent(topic_prefix=topic, limit=limit)
+
+    @app.get("/api/settings", dependencies=dep)
+    def get_settings() -> dict:
+        s = c.settings
+        return {
+            "graph_backend": s.graph_backend, "vector_backend": s.vector_backend,
+            "embedding_provider": s.embedding_provider, "llm_provider": s.llm_provider,
+            "llm_model": s.llm_model, "data_dir": str(s.data_dir),
+            "pipeline_concurrency": s.pipeline_concurrency,
+            "sync_interval_minutes": s.sync_interval_minutes,
+            "include_git_history": s.include_git_history,
+            "format_command": s.format_command, "test_command": s.test_command,
+            "lint_command": s.lint_command,
+            "static_analysis_command": s.static_analysis_command,
+            "github_configured": bool(s.github_token),
+            "jira_configured": bool(s.jira_base_url),
+            "slack_configured": bool(s.slack_webhook_url),
+            "auth_enabled": bool(s.auth_token),
+        }
+
+    # ---------------- repositories --------------------------------------
+    @app.get("/api/repos", dependencies=dep)
+    def list_repos() -> list[dict]:
+        return c.pipeline.list_repos()
+
+    @app.post("/api/repos", dependencies=dep, status_code=201)
+    def create_repo(body: RepoCreate) -> dict:
+        if not body.url and not body.local_path:
+            raise HTTPException(422, "either url or local_path is required")
+        repo = c.pipeline.register_repo(url=body.url, local_path=body.local_path,
+                                        name=body.name, branch=body.branch)
+        c.retriever.set_repo_root(repo["id"], repo["local_path"])
+        return repo
+
+    @app.get("/api/repos/{repo_id}", dependencies=dep)
+    def get_repo(repo_id: str) -> dict:
+        try:
+            repo = c.pipeline.get_repo(repo_id)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        repo["graph"] = c.graph.stats(repo_id)
+        repo["embeddings"] = c.vectors.count(repo_id)
+        return repo
+
+    @app.delete("/api/repos/{repo_id}", dependencies=dep)
+    def delete_repo(repo_id: str) -> dict:
+        c.pipeline.delete_repo(repo_id)
+        return {"deleted": repo_id}
+
+    @app.get("/api/repos/{repo_id}/files", dependencies=dep)
+    def repo_files(repo_id: str, prefix: str = "") -> list[dict]:
+        nodes = c.graph.find_nodes(repo_id, kind="File", limit=20000)
+        files = [{"path": n.path, "language": n.language,
+                  "loc": n.metadata.get("loc", 0)} for n in nodes]
+        if prefix:
+            files = [f for f in files if f["path"].startswith(prefix)]
+        return sorted(files, key=lambda f: f["path"])
+
+    @app.get("/api/repos/{repo_id}/file", dependencies=dep)
+    def repo_file_content(repo_id: str, path: str) -> dict:
+        repo = c.pipeline.get_repo(repo_id)
+        full = (Path(repo["local_path"]) / path).resolve()
+        if not str(full).startswith(str(Path(repo["local_path"]).resolve())):
+            raise HTTPException(400, "path escapes repository")
+        if not full.exists():
+            raise HTTPException(404, "file not found")
+        return {"path": path, "content": full.read_text(encoding="utf-8", errors="replace")}
+
+    # ---------------- pipeline -------------------------------------------
+    @app.post("/api/repos/{repo_id}/runs", dependencies=dep, status_code=201)
+    def start_run(repo_id: str, body: RunCreate) -> dict:
+        try:
+            return c.pipeline.start_run(repo_id, kind=body.kind)
+        except (ValueError, KeyError) as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.get("/api/runs", dependencies=dep)
+    def list_runs(repo_id: str | None = None) -> list[dict]:
+        return c.pipeline.list_runs(repo_id=repo_id)
+
+    @app.get("/api/runs/{run_id}", dependencies=dep)
+    def run_status(run_id: str) -> dict:
+        try:
+            return c.pipeline.run_status(run_id)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+    @app.get("/api/runs/{run_id}/files", dependencies=dep)
+    def run_files(run_id: str, status: str | None = None, limit: int = 200) -> list[dict]:
+        return c.pipeline.file_tasks(run_id, status=status, limit=limit)
+
+    @app.post("/api/runs/{run_id}/pause", dependencies=dep)
+    def pause_run(run_id: str) -> dict:
+        return c.pipeline.pause(run_id)
+
+    @app.post("/api/runs/{run_id}/resume", dependencies=dep)
+    def resume_run(run_id: str) -> dict:
+        return c.pipeline.resume(run_id)
+
+    @app.post("/api/runs/{run_id}/stop", dependencies=dep)
+    def stop_run(run_id: str) -> dict:
+        return c.pipeline.stop(run_id)
+
+    @app.post("/api/runs/{run_id}/cancel", dependencies=dep)
+    def cancel_run(run_id: str) -> dict:
+        return c.pipeline.cancel(run_id)
+
+    @app.post("/api/runs/{run_id}/restart", dependencies=dep)
+    def restart_run(run_id: str) -> dict:
+        return c.pipeline.restart(run_id)
+
+    @app.post("/api/runs/{run_id}/retry-failed", dependencies=dep)
+    def retry_failed(run_id: str) -> dict:
+        return c.pipeline.retry_failed(run_id)
+
+    @app.post("/api/runs/{run_id}/skip", dependencies=dep)
+    def skip_files(run_id: str, body: PathsBody) -> dict:
+        if not body.paths:
+            raise HTTPException(422, "paths required")
+        return c.pipeline.skip_files(run_id, body.paths)
+
+    @app.post("/api/runs/{run_id}/reprocess", dependencies=dep)
+    def reprocess(run_id: str, body: PathsBody) -> dict:
+        return c.pipeline.reprocess(run_id, paths=body.paths or None, folder=body.folder)
+
+    @app.post("/api/repos/{repo_id}/sync", dependencies=dep)
+    def manual_sync(repo_id: str) -> dict:
+        try:
+            return c.pipeline.start_run(repo_id, kind="incremental")
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    # ---------------- graph & search --------------------------------------
+    @app.get("/api/repos/{repo_id}/graph", dependencies=dep)
+    def graph_subgraph(repo_id: str, center: str | None = None, depth: int = 2,
+                       max_nodes: int = Query(300, le=1000)) -> dict:
+        return c.graph.subgraph(repo_id, center=center, depth=depth, max_nodes=max_nodes)
+
+    @app.get("/api/repos/{repo_id}/graph/stats", dependencies=dep)
+    def graph_stats(repo_id: str) -> dict:
+        return c.graph.stats(repo_id)
+
+    @app.get("/api/nodes/{node_id}", dependencies=dep)
+    def get_node(node_id: str) -> dict:
+        node = c.graph.get_node(node_id)
+        if not node:
+            raise HTTPException(404, "node not found")
+        return {**node.__dict__,
+                "neighbors": [{"id": a["node"].id, "name": a["node"].qualified_name,
+                               "kind": a["node"].kind, "edge": a["edge_kind"],
+                               "direction": a["direction"]}
+                              for a in c.graph.neighbors(node_id, limit=50)]}
+
+    @app.post("/api/repos/{repo_id}/search", dependencies=dep)
+    def search(repo_id: str, body: SearchBody) -> list[dict]:
+        ctx = c.retriever.retrieve(repo_id, body.query, k=body.k)
+        return ctx.snippets
+
+    # ---------------- chat --------------------------------------------------
+    @app.post("/api/conversations", dependencies=dep, status_code=201)
+    def create_conversation(body: ChatCreate) -> dict:
+        return c.chat.create(body.repo_id, body.title)
+
+    @app.get("/api/conversations", dependencies=dep)
+    def list_conversations(repo_id: str | None = None) -> list[dict]:
+        return c.chat.list(repo_id)
+
+    @app.get("/api/conversations/{conversation_id}/messages", dependencies=dep)
+    def conversation_history(conversation_id: str) -> list[dict]:
+        return c.chat.history(conversation_id)
+
+    @app.post("/api/conversations/{conversation_id}/messages", dependencies=dep)
+    def send_message(conversation_id: str, body: ChatMessage) -> dict:
+        try:
+            return c.chat.send(conversation_id, body.text)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+    # ---------------- workflows ----------------------------------------------
+    @app.post("/api/workflows", dependencies=dep, status_code=201)
+    def create_workflow(body: WorkflowCreate) -> dict:
+        ticket_text = ""
+        if body.ticket_key and c.issue_tracker:
+            try:
+                issue = c.issue_tracker.get_issue(body.ticket_key)
+                ticket_text = f"{issue['title']}\n\n{issue['description']}"
+            except Exception as exc:  # noqa: BLE001
+                ticket_text = f"(failed to fetch ticket {body.ticket_key}: {exc})"
+        return c.workflows.create(body.repo_id, body.goal, ticket_text=ticket_text)
+
+    @app.get("/api/workflows", dependencies=dep)
+    def list_workflows(repo_id: str | None = None) -> list[dict]:
+        return c.workflows.list(repo_id)
+
+    @app.get("/api/workflows/{wf_id}", dependencies=dep)
+    def get_workflow(wf_id: str) -> dict:
+        try:
+            return c.workflows.get(wf_id)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+    @app.post("/api/workflows/{wf_id}/approve-plan", dependencies=dep)
+    def approve_plan(wf_id: str) -> dict:
+        try:
+            return c.workflows.approve_plan(wf_id)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.post("/api/workflows/{wf_id}/approve-diff", dependencies=dep)
+    def approve_diff(wf_id: str) -> dict:
+        try:
+            return c.workflows.approve_diff(wf_id)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.post("/api/workflows/{wf_id}/approve-pr", dependencies=dep)
+    def approve_pr(wf_id: str) -> dict:
+        try:
+            return c.workflows.approve_pr(wf_id)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.post("/api/workflows/{wf_id}/reject", dependencies=dep)
+    def reject_workflow(wf_id: str, body: RejectBody) -> dict:
+        return c.workflows.reject(wf_id, body.reason)
+
+    @app.post("/api/workflows/{wf_id}/cancel", dependencies=dep)
+    def cancel_workflow(wf_id: str) -> dict:
+        return c.workflows.cancel(wf_id)
+
+    # ---------------- webhooks --------------------------------------------
+    @app.post("/webhooks/github")
+    async def github_webhook(request: Request) -> dict:
+        body = await request.body()
+        secret = c.settings.webhook_secret
+        if secret:
+            signature = request.headers.get("x-hub-signature-256", "")
+            expected = "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+            if not hmac.compare_digest(signature, expected):
+                raise HTTPException(401, "bad signature")
+        payload = await request.json()
+        clone_url = (payload.get("repository") or {}).get("clone_url", "")
+        html_url = (payload.get("repository") or {}).get("html_url", "")
+        triggered = []
+        for repo in c.pipeline.list_repos():
+            if repo["url"] and repo["url"].rstrip(".git") in (clone_url.rstrip(".git"),
+                                                              html_url):
+                try:
+                    triggered.append(c.pipeline.start_run(repo["id"], kind="incremental"))
+                except ValueError:
+                    pass
+        return {"triggered": len(triggered)}
+
+    # ---------------- static UI --------------------------------------------
+    ui_dist = Path(__file__).resolve().parent.parent.parent / "frontend" / "dist"
+    if ui_dist.exists():
+        app.mount("/assets", StaticFiles(directory=ui_dist / "assets"), name="assets")
+
+        @app.get("/{full_path:path}", include_in_schema=False)
+        def spa(full_path: str):
+            if full_path.startswith(("api/", "webhooks/", "metrics")):
+                raise HTTPException(404)
+            return FileResponse(ui_dist / "index.html")
+
+    return app
+
+
+def main() -> None:
+    import uvicorn
+    container = Container()
+    uvicorn.run(create_app(container), host=container.settings.api_host,
+                port=container.settings.api_port)
+
+
+if __name__ == "__main__":
+    main()

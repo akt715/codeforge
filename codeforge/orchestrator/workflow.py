@@ -1,0 +1,325 @@
+"""Workflow orchestrator: a persistent state machine with human approval gates.
+
+Why not LangGraph/Temporal: see docs/adr/ADR-002. The requirements —
+pause, resume, approval, checkpointing, retries, restart-survival — are
+satisfied by an explicit state enum + SQLite checkpoints, with zero extra
+infrastructure and full debuggability.
+
+State diagram (happy path):
+
+  CREATED → RETRIEVING → PLANNING → AWAITING_PLAN_APPROVAL
+     → EDITING → VALIDATING → REVIEWING → AWAITING_DIFF_APPROVAL
+     → COMMITTING → DRAFTING_PR → AWAITING_PR_APPROVAL
+     → CREATING_PR → COMPLETED
+
+Every transition is checkpointed to `workflows` + `workflow_events`.
+AWAITING_* states only leave via an explicit approve/reject API call —
+the agent can never edit code or open a PR on its own.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import threading
+import time
+import uuid
+
+from codeforge.agents.chat import ConversationManager  # noqa: F401  (re-export convenience)
+from codeforge.agents.executor import ExecutionEngine
+from codeforge.agents.generator import CodeGenerator
+from codeforge.agents.planner import Planner
+from codeforge.agents.pr_manager import PRManager
+from codeforge.agents.retriever import Retriever
+from codeforge.agents.reviewer import Reviewer
+from codeforge.agents.validator import Validator
+from codeforge.db import Database
+from codeforge.events import EventBus
+from codeforge.observability import METRICS
+
+log = logging.getLogger("codeforge.workflow")
+
+
+class WF:
+    CREATED = "CREATED"
+    RETRIEVING = "RETRIEVING"
+    PLANNING = "PLANNING"
+    AWAITING_PLAN_APPROVAL = "AWAITING_PLAN_APPROVAL"
+    EDITING = "EDITING"
+    VALIDATING = "VALIDATING"
+    REVIEWING = "REVIEWING"
+    AWAITING_DIFF_APPROVAL = "AWAITING_DIFF_APPROVAL"
+    COMMITTING = "COMMITTING"
+    DRAFTING_PR = "DRAFTING_PR"
+    AWAITING_PR_APPROVAL = "AWAITING_PR_APPROVAL"
+    CREATING_PR = "CREATING_PR"
+    COMPLETED = "COMPLETED"
+    REJECTED = "REJECTED"
+    FAILED = "FAILED"
+    CANCELLED = "CANCELLED"
+
+    TERMINAL = {COMPLETED, REJECTED, FAILED, CANCELLED}
+    AWAITING = {AWAITING_PLAN_APPROVAL, AWAITING_DIFF_APPROVAL, AWAITING_PR_APPROVAL}
+
+
+class WorkflowEngine:
+    def __init__(self, db: Database, retriever: Retriever, planner: Planner,
+                 generator: CodeGenerator, validator: Validator, reviewer: Reviewer,
+                 pr_manager: PRManager, executor: ExecutionEngine, bus: EventBus,
+                 get_repo, max_retries: int = 2):
+        self.db = db
+        self.retriever = retriever
+        self.planner = planner
+        self.generator = generator
+        self.validator = validator
+        self.reviewer = reviewer
+        self.pr_manager = pr_manager
+        self.executor = executor
+        self.bus = bus
+        self.get_repo = get_repo            # callable(repo_id) -> repo dict
+        self.max_retries = max_retries
+        self._locks: dict[str, threading.Lock] = {}
+        self._global = threading.Lock()
+
+    # ------------- public API -------------------------------------------
+    def create(self, repo_id: str, goal: str, ticket_text: str = "") -> dict:
+        wf_id = uuid.uuid4().hex[:12]
+        now = time.time()
+        self.db.execute(
+            "INSERT INTO workflows (id, repo_id, goal, state, branch, created_at, updated_at) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (wf_id, repo_id, goal, WF.CREATED, f"codeforge/{wf_id}", now, now))
+        self._event(wf_id, None, WF.CREATED, goal[:200])
+        if ticket_text:
+            self.db.execute("INSERT INTO agent_memory (repo_id, kind, content, created_at) "
+                            "VALUES (?,?,?,?)", (repo_id, f"ticket:{wf_id}", ticket_text, now))
+        threading.Thread(target=self._advance_safe, args=(wf_id,), daemon=True).start()
+        return self.get(wf_id)
+
+    def get(self, wf_id: str) -> dict:
+        row = self.db.query_one("SELECT * FROM workflows WHERE id=?", (wf_id,))
+        if not row:
+            raise KeyError(f"workflow {wf_id} not found")
+        wf = dict(row)
+        for col in ("plan_json", "validation_json", "review_json", "pr_json"):
+            wf[col.replace("_json", "")] = json.loads(wf.pop(col) or "null")
+        wf["timeline"] = [dict(r) for r in self.db.query(
+            "SELECT ts, from_state, to_state, detail FROM workflow_events "
+            "WHERE workflow_id=? ORDER BY id", (wf_id,))]
+        return wf
+
+    def list(self, repo_id: str | None = None, limit: int = 50) -> list[dict]:
+        sql, params = "SELECT id FROM workflows", ()
+        if repo_id:
+            sql, params = sql + " WHERE repo_id=?", (repo_id,)
+        rows = self.db.query(sql + " ORDER BY created_at DESC LIMIT ?", (*params, limit))
+        return [self.get(r["id"]) for r in rows]
+
+    def approve_plan(self, wf_id: str) -> dict:
+        return self._approve(wf_id, WF.AWAITING_PLAN_APPROVAL, WF.EDITING)
+
+    def approve_diff(self, wf_id: str) -> dict:
+        return self._approve(wf_id, WF.AWAITING_DIFF_APPROVAL, WF.COMMITTING)
+
+    def approve_pr(self, wf_id: str) -> dict:
+        return self._approve(wf_id, WF.AWAITING_PR_APPROVAL, WF.CREATING_PR)
+
+    def reject(self, wf_id: str, reason: str = "") -> dict:
+        wf = self.get(wf_id)
+        if wf["state"] in WF.TERMINAL:
+            return wf
+        self._set_state(wf_id, wf["state"], WF.REJECTED, f"rejected: {reason[:300]}")
+        self.executor.cleanup(wf_id)
+        return self.get(wf_id)
+
+    def cancel(self, wf_id: str) -> dict:
+        wf = self.get(wf_id)
+        if wf["state"] not in WF.TERMINAL:
+            self._set_state(wf_id, wf["state"], WF.CANCELLED, "cancelled by user")
+            self.executor.cleanup(wf_id)
+        return self.get(wf_id)
+
+    def resume_all_after_restart(self) -> None:
+        """Workflows survive restarts: AWAITING_* stay put; transient states re-run."""
+        rows = self.db.query(
+            "SELECT id, state FROM workflows WHERE state NOT IN "
+            "('COMPLETED','REJECTED','FAILED','CANCELLED',"
+            "'AWAITING_PLAN_APPROVAL','AWAITING_DIFF_APPROVAL','AWAITING_PR_APPROVAL')")
+        for row in rows:
+            log.info("resuming workflow %s from %s", row["id"], row["state"])
+            threading.Thread(target=self._advance_safe, args=(row["id"],), daemon=True).start()
+
+    # ------------- state machine ------------------------------------------
+    def _approve(self, wf_id: str, expected: str, next_state: str) -> dict:
+        wf = self.get(wf_id)
+        if wf["state"] != expected:
+            raise ValueError(f"workflow is in {wf['state']}, not {expected}")
+        self._set_state(wf_id, expected, next_state, "approved by user")
+        threading.Thread(target=self._advance_safe, args=(wf_id,), daemon=True).start()
+        return self.get(wf_id)
+
+    def _advance_safe(self, wf_id: str) -> None:
+        with self._global:
+            lock = self._locks.setdefault(wf_id, threading.Lock())
+        if not lock.acquire(blocking=False):
+            return
+        try:
+            self._advance(wf_id)
+        except Exception as exc:
+            log.exception("workflow %s failed", wf_id)
+            self.db.execute("UPDATE workflows SET state=?, error=?, updated_at=? WHERE id=?",
+                            (WF.FAILED, str(exc)[:1000], time.time(), wf_id))
+            self._event(wf_id, None, WF.FAILED, str(exc)[:300])
+            METRICS.inc("workflows_failed")
+        finally:
+            lock.release()
+
+    def _advance(self, wf_id: str) -> None:
+        while True:
+            wf = self.get(wf_id)
+            state = wf["state"]
+            if state in WF.TERMINAL or state in WF.AWAITING:
+                return
+            handler = {
+                WF.CREATED: self._do_retrieve,
+                WF.RETRIEVING: self._do_retrieve,
+                WF.PLANNING: self._do_plan,
+                WF.EDITING: self._do_edit,
+                WF.VALIDATING: self._do_validate,
+                WF.REVIEWING: self._do_review,
+                WF.COMMITTING: self._do_commit,
+                WF.DRAFTING_PR: self._do_draft_pr,
+                WF.CREATING_PR: self._do_create_pr,
+            }[state]
+            handler(wf)
+
+    def _with_retry(self, wf: dict, step_name: str, fn):
+        last = None
+        for attempt in range(self.max_retries + 1):
+            try:
+                return fn()
+            except Exception as exc:  # noqa: BLE001
+                last = exc
+                log.warning("workflow %s step %s attempt %s failed: %s",
+                            wf["id"], step_name, attempt + 1, exc)
+                time.sleep(min(2 ** attempt, 8))
+        raise RuntimeError(f"{step_name} failed after {self.max_retries + 1} attempts: {last}")
+
+    # ------------- steps -------------------------------------------------
+    def _do_retrieve(self, wf: dict) -> None:
+        self._set_state(wf["id"], wf["state"], WF.RETRIEVING, "retrieving context")
+        repo = self.get_repo(wf["repo_id"])
+        self.retriever.set_repo_root(wf["repo_id"], repo["local_path"])
+        ctx = self._with_retry(wf, "retrieve",
+                               lambda: self.retriever.retrieve(wf["repo_id"], wf["goal"], k=10))
+        self.db.execute("INSERT INTO agent_memory (repo_id, kind, content, created_at) VALUES (?,?,?,?)",
+                        (wf["repo_id"], f"context:{wf['id']}",
+                         json.dumps({"files": ctx.file_list()}), time.time()))
+        self._set_state(wf["id"], WF.RETRIEVING, WF.PLANNING,
+                        f"retrieved {len(ctx.snippets)} snippets from {len(ctx.file_list())} files")
+        self._ctx_cache = ctx
+
+    def _do_plan(self, wf: dict) -> None:
+        ctx = getattr(self, "_ctx_cache", None)
+        if ctx is None or ctx.query != wf["goal"]:
+            repo = self.get_repo(wf["repo_id"])
+            self.retriever.set_repo_root(wf["repo_id"], repo["local_path"])
+            ctx = self.retriever.retrieve(wf["repo_id"], wf["goal"], k=10)
+        ticket = self.db.query_one(
+            "SELECT content FROM agent_memory WHERE kind=? ORDER BY id DESC LIMIT 1",
+            (f"ticket:{wf['id']}",))
+        plan = self._with_retry(wf, "plan", lambda: self.planner.plan(
+            wf["goal"], ctx, ticket_text=ticket["content"] if ticket else ""))
+        self.db.execute("UPDATE workflows SET plan_json=?, updated_at=? WHERE id=?",
+                        (json.dumps(plan), time.time(), wf["id"]))
+        self._set_state(wf["id"], WF.PLANNING, WF.AWAITING_PLAN_APPROVAL,
+                        f"plan ready: {len(plan.get('files_to_change', []))} file(s), "
+                        f"complexity={plan.get('estimated_complexity')}, "
+                        f"confidence={plan.get('confidence')}")
+        self.bus.publish("workflow.awaiting_approval", workflow_id=wf["id"], gate="plan")
+
+    def _do_edit(self, wf: dict) -> None:
+        repo = self.get_repo(wf["repo_id"])
+        self.retriever.set_repo_root(wf["repo_id"], repo["local_path"])
+        self.executor.prepare(wf["id"], repo["local_path"], wf["branch"])
+        results = self.generator.apply_plan(wf["id"], wf["repo_id"], wf["plan"])
+        failures = [r for r in results if not r.get("ok")]
+        if failures and len(failures) == len(results):
+            raise RuntimeError(f"all file generations failed: {failures[:3]}")
+        self._set_state(wf["id"], WF.EDITING, WF.VALIDATING,
+                        f"edited {len(results) - len(failures)}/{len(results)} file(s)")
+
+    def _do_validate(self, wf: dict) -> None:
+        validation = self.validator.validate(wf["id"])
+        self.db.execute("UPDATE workflows SET validation_json=?, updated_at=? WHERE id=?",
+                        (json.dumps(validation), time.time(), wf["id"]))
+        detail = "validation " + ("passed" if validation["passed"] else "FAILED")
+        attempts = wf["attempts"] or 0
+        if not validation["passed"] and attempts < 1:
+            # one self-heal attempt: regenerate with the failure in context
+            self.db.execute("UPDATE workflows SET attempts=? WHERE id=?", (attempts + 1, wf["id"]))
+            self._set_state(wf["id"], WF.VALIDATING, WF.EDITING, detail + " — retrying generation")
+            return
+        self._set_state(wf["id"], WF.VALIDATING, WF.REVIEWING, detail)
+
+    def _do_review(self, wf: dict) -> None:
+        diff = self.executor.diff(wf["id"])
+        if not diff.strip():
+            raise RuntimeError("no changes were produced by the generator")
+        review = self._with_retry(wf, "review", lambda: self.reviewer.review(
+            wf["plan"], diff, wf["validation"] or {}))
+        self.db.execute("UPDATE workflows SET review_json=?, diff_text=?, updated_at=? WHERE id=?",
+                        (json.dumps(review), diff, time.time(), wf["id"]))
+        self._set_state(wf["id"], WF.REVIEWING, WF.AWAITING_DIFF_APPROVAL,
+                        f"review: {review.get('verdict')} (score {review.get('score')})")
+        self.bus.publish("workflow.awaiting_approval", workflow_id=wf["id"], gate="diff")
+
+    def _do_commit(self, wf: dict) -> None:
+        title = (wf["plan"] or {}).get("summary", wf["goal"])[:70]
+        commit = self.executor.commit(wf["id"], f"{title}\n\nWorkflow: {wf['id']}\nGoal: {wf['goal']}")
+        self._set_state(wf["id"], WF.COMMITTING, WF.DRAFTING_PR, f"committed {commit[:10]}")
+
+    def _do_draft_pr(self, wf: dict) -> None:
+        pr_content = self._with_retry(wf, "draft_pr", lambda: self.pr_manager.draft(
+            wf["plan"] or {}, wf["diff_text"] or "", wf["validation"] or {}))
+        self.db.execute("UPDATE workflows SET pr_json=?, updated_at=? WHERE id=?",
+                        (json.dumps({"content": pr_content}), time.time(), wf["id"]))
+        self._set_state(wf["id"], WF.DRAFTING_PR, WF.AWAITING_PR_APPROVAL,
+                        "PR drafted — awaiting approval: 'Would you like me to create the Pull Request?'")
+        self.bus.publish("workflow.awaiting_approval", workflow_id=wf["id"], gate="pr")
+
+    def _do_create_pr(self, wf: dict) -> None:
+        repo = self.get_repo(wf["repo_id"])
+        pr = wf["pr"] or {}
+        content = pr.get("content", {})
+        if repo["url"]:
+            self.executor.push(wf["id"], repo["url"], wf["branch"],
+                               token=self.pr_manager.git_provider.token
+                               if self.pr_manager.git_provider else "")
+            created = self._with_retry(wf, "create_pr", lambda: self.pr_manager.create(
+                repo["url"], wf["branch"], repo["default_branch"], content))
+        else:
+            created = {"url": "", "number": None,
+                       "note": "local repo — branch committed in workspace, no remote PR"}
+        pr["created"] = created
+        self.db.execute("UPDATE workflows SET pr_json=?, updated_at=? WHERE id=?",
+                        (json.dumps(pr), time.time(), wf["id"]))
+        self._set_state(wf["id"], WF.CREATING_PR, WF.COMPLETED,
+                        f"PR created: {created.get('url') or created.get('note', '')}")
+        METRICS.inc("workflows_completed")
+        self.bus.publish("workflow.completed", workflow_id=wf["id"], pr=created)
+
+    # ------------- persistence helpers ------------------------------------
+    def _set_state(self, wf_id: str, from_state: str | None, to_state: str, detail: str = "") -> None:
+        self.db.execute("UPDATE workflows SET state=?, updated_at=? WHERE id=?",
+                        (to_state, time.time(), wf_id))
+        self._event(wf_id, from_state, to_state, detail)
+        log.info("workflow %s: %s → %s (%s)", wf_id, from_state, to_state, detail,
+                 extra={"workflow_id": wf_id})
+
+    def _event(self, wf_id: str, from_state: str | None, to_state: str, detail: str) -> None:
+        self.db.execute(
+            "INSERT INTO workflow_events (workflow_id, ts, from_state, to_state, detail) "
+            "VALUES (?,?,?,?,?)", (wf_id, time.time(), from_state, to_state, detail))
+        self.bus.publish("workflow.transition", workflow_id=wf_id,
+                         from_state=from_state, to_state=to_state, detail=detail)
