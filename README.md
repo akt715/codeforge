@@ -1,0 +1,129 @@
+# CodeForge
+
+Embeddable, production-grade coding-agent platform: **Python SDK + REST API + React UI**.
+
+CodeForge ingests a repository into a code knowledge graph (plus vector index), then runs a
+human-in-the-loop agent workflow over it: **retrieve → plan → [approve] → edit → validate →
+review → [approve diff] → commit → draft PR → [approve] → create PR**. Every gate requires an
+explicit human approval; the agent never touches the indexed clone — all edits happen in an
+isolated per-workflow git workspace.
+
+## Quick start
+
+```bash
+pip install -e ".[dev]"
+codeforge-server                     # REST API on http://127.0.0.1:8100
+```
+
+The defaults run a fully offline dev stack: SQLite graph + vector store, local hash
+embeddings, and a deterministic mock LLM. Point it at a real model with two env vars:
+
+```bash
+CODEFORGE_LLM_PROVIDER=anthropic CODEFORGE_ANTHROPIC_API_KEY=sk-... codeforge-server
+```
+
+### Python SDK (in-process)
+
+```python
+from codeforge import CodingAgent
+
+agent = CodingAgent()                            # or CodingAgent(settings=Settings(...))
+repo = agent.ingest("https://github.com/org/repo")
+agent.wait_for_ingestion(repo["id"])
+
+print(agent.chat(repo["id"], "Where is authentication handled?"))
+
+wf = agent.plan(repo["id"], "Fix ticket ABC-123")   # blocks until the plan gate
+wf = agent.approve_plan(wf["id"])                    # edit → validate → review → diff gate
+wf = agent.approve_diff(wf["id"])                    # commit → PR draft → PR gate
+wf = agent.raise_pr(wf["id"])                        # push branch + open the PR
+```
+
+`CodingAgentClient` mirrors the same surface over HTTP, so switching from in-process to a
+remote CodeForge server is a one-line change. A TypeScript client with the same shape lives
+in [`sdk-ts/`](sdk-ts/).
+
+### Web UI
+
+```bash
+cd frontend && npm install && npm run dev        # http://localhost:5180, proxies to :8100
+```
+
+`npm run build` emits `frontend/dist/`, which the API server auto-serves when present —
+one process serves both API and UI in production.
+
+## Architecture
+
+```
+codeforge/
+├── container.py      # composition root — ALL dependency wiring
+├── config.py         # Settings (env prefix CODEFORGE_, .env supported)
+├── db.py             # SQLite with WAL, schema migrations
+├── events.py         # in-process pub/sub event bus
+├── observability.py  # logging, ring-buffer log tail, metrics (JSON + Prometheus)
+├── ingestion/        # repo discovery → parse → graph/vector indexing (incremental)
+├── parsing/          # language parsers → nodes/edges
+├── graph/            # GraphStore contract: sqlite (default) | neo4j/memgraph
+├── vector/           # EmbeddingModel + VectorStore contracts: local | openai, sqlite
+├── llm/              # LLMProvider: anthropic | openai | mock
+├── agents/           # retriever, planner, generator, validator, reviewer,
+│                     # pr_manager, chat, executor (isolated git workspaces)
+├── orchestrator/     # workflow state machine with approval gates + crash recovery
+├── integrations/     # GitHub/GitLab, Jira/Linear, Slack/Teams webhooks
+└── api/              # FastAPI app; UI consumes only these endpoints
+```
+
+Design rules the codebase follows:
+
+- **Composition root.** All wiring happens in `container.py`; every component takes its
+  collaborators via constructor, so backends swap by config and tests fake at the seams.
+- **Pluggable backends.** Graph store, vector store, embedder, and LLM are chosen by
+  `Settings` through `@register_*` plugin registries — add a backend without touching core.
+- **Human-in-the-loop.** Three approval gates (`plan`, `diff`, `pr`); rejection and
+  cancellation are terminal and clean up the workspace.
+- **Crash-safe.** Workflows and ingestion runs persist state in SQLite; on restart,
+  transient states re-run and gated states stay put (`resume_all_after_restart`).
+- **Offline-first.** `llm_provider=mock` walks the full workflow deterministically —
+  demos, CI, and the test suite need no network or keys.
+
+## Configuration
+
+Everything is a `Settings` field, settable via env with the `CODEFORGE_` prefix or a
+`.env` file. The important ones:
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `CODEFORGE_DATA_DIR` | `./data` | SQLite DB, cloned repos, workspaces |
+| `CODEFORGE_GRAPH_BACKEND` | `sqlite` | `sqlite` \| `neo4j` \| `memgraph` |
+| `CODEFORGE_LLM_PROVIDER` | `mock` | `anthropic` \| `openai` \| `mock` |
+| `CODEFORGE_LLM_MODEL` | `claude-sonnet-5` | model id for the provider |
+| `CODEFORGE_EMBEDDING_PROVIDER` | `local` | `local` (offline hash) \| `openai` |
+| `CODEFORGE_TEST_COMMAND` | *(empty)* | e.g. `pytest -q`; run at the validation step |
+| `CODEFORGE_LINT_COMMAND` | *(empty)* | e.g. `ruff check .` |
+| `CODEFORGE_SYNC_INTERVAL_MINUTES` | `0` | scheduled incremental re-index (0 = off) |
+| `CODEFORGE_GITHUB_TOKEN` | *(empty)* | enables PR creation + issue lookup |
+| `CODEFORGE_AUTH_TOKEN` | *(empty)* | if set, API requires `Authorization: Bearer …` |
+| `CODEFORGE_WEBHOOK_SECRET` | *(empty)* | HMAC verification for `/webhooks/github` |
+
+## API
+
+Interactive docs at `http://127.0.0.1:8100/docs` once the server is up. Highlights:
+
+- `POST /api/repos` → register repo; `POST /api/repos/{id}/runs` → index it
+- `POST /api/repos/{id}/search` → hybrid graph+vector retrieval
+- `GET  /api/repos/{id}/graph` → subgraph for visualization
+- `POST /api/workflows` → start an agent workflow; `POST /api/workflows/{id}/approve-*`
+- `POST /api/conversations` + `/messages` → repo-aware chat
+- `GET  /api/events`, `/api/logs`, `/api/metrics`, `/metrics` (Prometheus)
+- `POST /webhooks/github` → auto-triggers incremental re-index on push
+
+## Tests
+
+```bash
+pip install -e ".[dev]"
+pytest -q          # offline; mock LLM drives the full workflow end-to-end
+```
+
+## License
+
+MIT

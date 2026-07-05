@@ -17,6 +17,9 @@ dependencies = [
     "httpx>=0.26",
 ]
 
+[project.scripts]
+codeforge-server = "codeforge.api.app:main"
+
 [project.optional-dependencies]
 neo4j = ["neo4j>=5.15"]
 metrics = ["psutil>=5.9"]
