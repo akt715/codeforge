@@ -4,13 +4,62 @@ All values can be set via environment variables with the CODEFORGE_ prefix,
 e.g. CODEFORGE_GRAPH_BACKEND=neo4j, or programmatically:
 
     settings = Settings(graph_backend="sqlite", llm_provider="mock")
+
+A subset of fields can also be changed at runtime through the API/UI. Those
+runtime edits are persisted to <data_dir>/settings.overrides.json and merged
+back on top of the environment on the next load, so they survive restarts.
+Explicit constructor kwargs > runtime overrides > environment > defaults.
 """
 
 from __future__ import annotations
 
+import json
+import logging
 from pathlib import Path
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+log = logging.getLogger("codeforge.config")
+
+OVERRIDE_FILENAME = "settings.overrides.json"
+
+# Fields the API/UI may change at runtime. LLM fields are hot-swappable (the
+# provider is stateless); backend fields only take effect on restart because
+# they own live database state that cannot be migrated on the fly.
+EDITABLE_LLM_FIELDS = frozenset({
+    "llm_provider", "llm_model", "llm_max_tokens",
+    "bridge_url", "anthropic_api_key", "openai_api_key",
+})
+EDITABLE_BACKEND_FIELDS = frozenset({
+    "graph_backend", "vector_backend", "embedding_provider", "embedding_model",
+    "document_backend", "cache_backend", "storage_purposes",
+    "neo4j_uri", "neo4j_user", "neo4j_password",
+})
+# Connector credentials editable from the settings/connectors UI. Hot-applied:
+# integrations are stateless REST adapters, rebuilt on change.
+EDITABLE_CONNECTOR_FIELDS = frozenset({
+    "github_token", "gitlab_token",
+    "jira_base_url", "jira_email", "jira_api_token", "linear_api_key",
+    "slack_webhook_url", "teams_webhook_url",
+})
+EDITABLE_FIELDS = (EDITABLE_LLM_FIELDS | EDITABLE_BACKEND_FIELDS
+                   | EDITABLE_CONNECTOR_FIELDS)
+
+# Never echoed back over the API — only their presence (a boolean) is exposed.
+SECRET_FIELDS = frozenset({
+    "anthropic_api_key", "openai_api_key", "neo4j_password",
+    "github_token", "gitlab_token", "jira_api_token", "linear_api_key",
+    "slack_webhook_url", "teams_webhook_url",
+})
+
+# Allowed values for the selectable backends, used to validate runtime edits.
+BACKEND_CHOICES = {
+    "graph_backend": ("sqlite", "neo4j", "memgraph"),
+    "vector_backend": ("sqlite", "qdrant"),
+    "embedding_provider": ("local", "openai"),
+    "document_backend": ("sqlite",),        # postgres/mongo register here later
+    "cache_backend": ("memory", "sqlite"),  # redis registers here later
+}
 
 
 class Settings(BaseSettings):
@@ -20,6 +69,9 @@ class Settings(BaseSettings):
     data_dir: Path = Path("./data")
     graph_backend: str = "sqlite"          # sqlite | neo4j | memgraph
     vector_backend: str = "sqlite"         # sqlite | qdrant (plugin)
+    document_backend: str = "sqlite"       # sqlite | postgres/mongo (plugins)
+    cache_backend: str = "memory"          # memory | sqlite | redis (plugin)
+    storage_purposes: str = ""             # per-purpose overrides, "memory=postgres,cache=redis"
     neo4j_uri: str = "bolt://localhost:7687"
     neo4j_user: str = "neo4j"
     neo4j_password: str = ""
@@ -89,5 +141,38 @@ class Settings(BaseSettings):
         return {d.strip() for d in self.ignored_dirs.split(",") if d.strip()}
 
 
+def overrides_path(data_dir: Path) -> Path:
+    return Path(data_dir) / OVERRIDE_FILENAME
+
+
+def load_overrides(data_dir: Path) -> dict:
+    """Read persisted runtime overrides (only whitelisted fields survive)."""
+    path = overrides_path(data_dir)
+    if not path.exists():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError) as exc:
+        log.warning("ignoring unreadable overrides file %s: %s", path, exc)
+        return {}
+    return {k: v for k, v in raw.items() if k in EDITABLE_FIELDS}
+
+
+def save_overrides(data_dir: Path, changes: dict) -> dict:
+    """Merge `changes` into the persisted overrides file and return the result."""
+    filtered = {k: v for k, v in changes.items() if k in EDITABLE_FIELDS}
+    merged = {**load_overrides(data_dir), **filtered}
+    path = overrides_path(data_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(merged, indent=2), encoding="utf-8")
+    return merged
+
+
 def load_settings(**overrides) -> Settings:
-    return Settings(**overrides)
+    """Build settings from env, layering persisted runtime overrides beneath any
+    explicit kwargs (kwargs still win, so tests/embedders keep full control)."""
+    base = Settings(**overrides)
+    persisted = load_overrides(base.data_dir)
+    if not persisted:
+        return base
+    return Settings(**{**persisted, **overrides})

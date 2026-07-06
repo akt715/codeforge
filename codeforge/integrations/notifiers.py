@@ -11,11 +11,16 @@ import logging
 import httpx
 
 from codeforge.integrations.base import Notifier, register_notifier
+from codeforge.integrations.manifest import ConfigField, ConnectorManifest, connector
 
 log = logging.getLogger("codeforge.notify")
 
 
 @register_notifier("slack")
+@connector(ConnectorManifest(
+    id="slack", kind="notify", title="Slack",
+    capabilities=("notify",),
+    config=(ConfigField("slack_webhook_url", secret=True),)))
 class SlackNotifier(Notifier):
     name = "slack"
 
@@ -33,6 +38,10 @@ class SlackNotifier(Notifier):
 
 
 @register_notifier("teams")
+@connector(ConnectorManifest(
+    id="teams", kind="notify", title="Microsoft Teams",
+    capabilities=("notify",),
+    config=(ConfigField("teams_webhook_url", secret=True),)))
 class TeamsNotifier(Notifier):
     name = "teams"
 

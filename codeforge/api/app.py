@@ -61,6 +61,37 @@ class SearchBody(BaseModel):
     k: int = 8
 
 
+class LLMSettingsUpdate(BaseModel):
+    """Runtime LLM reconfiguration. Omitted fields keep their current value;
+    empty API-key strings are ignored so a saved key is never wiped by accident."""
+    provider: str | None = None
+    model: str | None = None
+    max_tokens: int | None = None
+    bridge_url: str | None = None
+    anthropic_api_key: str | None = None
+    openai_api_key: str | None = None
+
+    def to_changes(self) -> dict:
+        m = {"llm_provider": self.provider, "llm_model": self.model,
+             "llm_max_tokens": self.max_tokens, "bridge_url": self.bridge_url,
+             "anthropic_api_key": self.anthropic_api_key or None,
+             "openai_api_key": self.openai_api_key or None}
+        return {k: v for k, v in m.items() if v is not None}
+
+
+class BackendSettingsUpdate(BaseModel):
+    graph_backend: str | None = None
+    vector_backend: str | None = None
+    embedding_provider: str | None = None
+    embedding_model: str | None = None
+    document_backend: str | None = None
+    cache_backend: str | None = None
+    storage_purposes: str | None = None
+    neo4j_uri: str | None = None
+    neo4j_user: str | None = None
+    neo4j_password: str | None = None
+
+
 def create_app(container: Container | None = None) -> FastAPI:
     c = container or Container()
 
@@ -110,22 +141,62 @@ def create_app(container: Container | None = None) -> FastAPI:
 
     @app.get("/api/settings", dependencies=dep)
     def get_settings() -> dict:
-        s = c.settings
-        return {
-            "graph_backend": s.graph_backend, "vector_backend": s.vector_backend,
-            "embedding_provider": s.embedding_provider, "llm_provider": s.llm_provider,
-            "llm_model": s.llm_model, "data_dir": str(s.data_dir),
-            "pipeline_concurrency": s.pipeline_concurrency,
-            "sync_interval_minutes": s.sync_interval_minutes,
-            "include_git_history": s.include_git_history,
-            "format_command": s.format_command, "test_command": s.test_command,
-            "lint_command": s.lint_command,
-            "static_analysis_command": s.static_analysis_command,
-            "github_configured": bool(s.github_token),
-            "jira_configured": bool(s.jira_base_url),
-            "slack_configured": bool(s.slack_webhook_url),
-            "auth_enabled": bool(s.auth_token),
-        }
+        return c.settings_snapshot()
+
+    @app.put("/api/settings/llm", dependencies=dep)
+    def update_llm(body: LLMSettingsUpdate) -> dict:
+        """Switch LLM provider/model at runtime (e.g. to the VS Code bridge).
+        Takes effect immediately and persists across restarts."""
+        try:
+            return c.reconfigure_llm(**body.to_changes())
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @app.post("/api/settings/llm/test", dependencies=dep)
+    def test_llm(body: LLMSettingsUpdate | None = None) -> dict:
+        """Probe a provider (current settings, or the supplied overrides) without
+        saving — lets the user confirm a bridge/key works before switching."""
+        return c.test_llm(**(body.to_changes() if body else {}))
+
+    @app.get("/api/connectors", dependencies=dep)
+    def list_connectors() -> list[dict]:
+        """Connector catalog: every registered integration with its kind,
+        capabilities, config status (secrets redacted), and whether it is
+        the active choice for its kind."""
+        return c.connector_catalog()
+
+    @app.put("/api/connectors/{connector_id}", dependencies=dep)
+    def configure_connector(connector_id: str, body: dict[str, str]) -> dict:
+        """Set a connector's credentials at runtime (empty string clears one).
+        Only the fields declared in the connector's manifest are accepted."""
+        from codeforge.integrations.manifest import get_manifest
+        manifest = get_manifest(connector_id)
+        if manifest is None:
+            raise HTTPException(404, f"unknown connector '{connector_id}'")
+        if manifest.sdk_only:
+            raise HTTPException(422, f"{connector_id} is configurable via the SDK only")
+        allowed = {f.setting for f in manifest.config}
+        unknown = set(body) - allowed
+        if unknown:
+            raise HTTPException(422, f"fields not accepted by {connector_id}: "
+                                     f"{sorted(unknown)}; allowed: {sorted(allowed)}")
+        if not body:
+            raise HTTPException(422, "no fields provided")
+        catalog = c.reconfigure_connectors(**body)
+        return next(x for x in catalog if x["id"] == connector_id)
+
+    @app.put("/api/settings/backends", dependencies=dep)
+    def update_backends(body: BackendSettingsUpdate) -> dict:
+        """Persist storage-backend changes. These own live DB state, so they are
+        applied on the next restart rather than hot-swapped."""
+        changes = {k: v for k, v in body.model_dump().items() if v is not None}
+        if not changes:
+            raise HTTPException(422, "no backend fields provided")
+        try:
+            result = c.set_pending_backend_overrides(**changes)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return {**result, "settings": c.settings_snapshot()}
 
     # ---------------- repositories --------------------------------------
     @app.get("/api/repos", dependencies=dep)
@@ -231,6 +302,15 @@ def create_app(container: Container | None = None) -> FastAPI:
     @app.post("/api/runs/{run_id}/reprocess", dependencies=dep)
     def reprocess(run_id: str, body: PathsBody) -> dict:
         return c.pipeline.reprocess(run_id, paths=body.paths or None, folder=body.folder)
+
+    @app.post("/api/repos/{repo_id}/truncate", dependencies=dep)
+    def truncate_index(repo_id: str, body: PathsBody) -> dict:
+        """Remove ingested graph/vector data for a folder (or the whole repo
+        when no folder is given). Registration and run history are kept."""
+        try:
+            return c.pipeline.truncate_index(repo_id, folder=body.folder or "")
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
 
     @app.post("/api/repos/{repo_id}/sync", dependencies=dep)
     def manual_sync(repo_id: str) -> dict:

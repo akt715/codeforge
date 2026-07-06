@@ -15,7 +15,8 @@ from codeforge.llm.base import LLMProvider, extract_json
 CHAT_SYSTEM = """TASK:chat
 You are CodeForge, an engineering assistant with deep knowledge of the
 user's repository, retrieved for you below. Answer precisely, cite files as
-path:line, and say so when the context is insufficient.
+path:line, and say so when the context is insufficient. When KNOWLEDGE
+entries are provided, use them and cite them as [KB:scope:title].
 
 You may request ONE tool call per turn by replying with ONLY:
 {"tool": "search_code"|"read_file"|"neighbors", "args": {...}}
@@ -27,12 +28,13 @@ Otherwise reply to the user in markdown."""
 
 class ConversationManager:
     def __init__(self, db: Database, llm: LLMProvider, retriever: Retriever, graph: GraphStore,
-                 bus=None):
+                 bus=None, knowledge=None):
         self.db = db
         self.llm = llm
         self.retriever = retriever
         self.graph = graph
         self.bus = bus
+        self.knowledge = knowledge
 
     def _progress(self, conversation_id: str, detail: str) -> None:
         """Live 'what am I doing' feed for the UI (chat.progress events)."""
@@ -74,12 +76,26 @@ class ConversationManager:
                            f"{len(files)} file(s): {', '.join(files[:3])}"
                            + ("…" if len(files) > 3 else ""))
 
+        kb_context = ""
+        if self.knowledge:
+            try:
+                kb_context = self.knowledge.as_context(text, k=4)
+            except Exception:  # noqa: BLE001 — knowledge must never break chat
+                kb_context = ""
+            if kb_context:
+                self._progress(conversation_id, "found relevant knowledge entries…")
+
         history = self.history(conversation_id, limit=20)
         messages = [{"role": m["role"], "content": m["content"]}
                     for m in history if m["role"] in ("user", "assistant")]
-        if context:
+        if context or kb_context:
+            parts = []
+            if context:
+                parts.append(f"RETRIEVED CONTEXT:\n{context}")
+            if kb_context:
+                parts.append(f"KNOWLEDGE (cite as [KB:scope:title]):\n{kb_context}")
             messages[-1] = {"role": "user",
-                            "content": f"RETRIEVED CONTEXT:\n{context}\n\nQUESTION:\n{text}"}
+                            "content": "\n\n".join(parts) + f"\n\nQUESTION:\n{text}"}
 
         self._progress(conversation_id, "asking the model…")
         reply = self.llm.complete(CHAT_SYSTEM, messages, max_tokens=4000)

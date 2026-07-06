@@ -12,17 +12,24 @@ from codeforge.agents.pr_manager import PRManager
 from codeforge.agents.retriever import Retriever
 from codeforge.agents.reviewer import Reviewer
 from codeforge.agents.validator import Validator
-from codeforge.config import Settings, load_settings
+import time
+
+from codeforge.config import (BACKEND_CHOICES, EDITABLE_BACKEND_FIELDS,
+                              EDITABLE_CONNECTOR_FIELDS, EDITABLE_LLM_FIELDS,
+                              SECRET_FIELDS, Settings, load_overrides, load_settings,
+                              save_overrides)
 from codeforge.db import Database
 from codeforge.events import EventBus
-from codeforge.graph.base import create_graph_store
 from codeforge.ingestion.pipeline import PipelineService
 from codeforge.integrations.base import (create_git_provider, create_issue_tracker,
                                          create_notifiers)
-from codeforge.llm.base import create_llm
+from codeforge.llm.base import available_llm_providers, create_llm
+from codeforge.knowledge import KnowledgeService
 from codeforge.observability import setup_logging
 from codeforge.orchestrator.workflow import WorkflowEngine
-from codeforge.vector.base import create_embedder, create_vector_store
+from codeforge.prompts import PromptLibrary
+from codeforge.storage.router import StorageRouter, parse_purpose_overrides
+from codeforge.vector.base import create_embedder
 
 
 class Container:
@@ -33,8 +40,11 @@ class Container:
 
         self.db = Database(self.settings.db_path)
         self.bus = EventBus()
-        self.graph = create_graph_store(self.settings, db=self.db)
-        self.vectors = create_vector_store(self.settings, db=self.db)
+        # All storage goes through the purpose router: graph/vectors resolve to
+        # the same backends as before unless storage_purposes repoints them.
+        self.storage = StorageRouter(self.settings, db=self.db)
+        self.graph = self.storage.store("graph")
+        self.vectors = self.storage.store("vectors")
         self.embedder = create_embedder(self.settings)
         self.llm = create_llm(self.settings)
 
@@ -63,8 +73,11 @@ class Container:
             get_repo=self.pipeline.get_repo,
             max_retries=self.settings.max_generation_retries,
         )
+        self.knowledge = KnowledgeService(self.storage.store("knowledge"),
+                                          self.vectors, self.embedder)
+        self.prompts = PromptLibrary(self.storage.store("prompts"), llm=self.llm)
         self.chat = ConversationManager(self.db, self.llm, self.retriever, self.graph,
-                                        bus=self.bus)
+                                        bus=self.bus, knowledge=self.knowledge)
 
         self._wire_notifications()
 
@@ -73,10 +86,137 @@ class Container:
         self.pipeline.start_scheduler()
         self.workflows.resume_all_after_restart()
 
-    def _wire_notifications(self) -> None:
-        if not self.notifiers:
-            return
+    # --- runtime reconfiguration ---------------------------------------
+    @property
+    def _llm_holders(self) -> tuple:
+        """Every component that caches the LLM provider reference."""
+        return (self.workflows.planner, self.workflows.generator,
+                self.workflows.reviewer, self.workflows.pr_manager, self.chat,
+                self.prompts)
 
+    def reconfigure_llm(self, **changes) -> dict:
+        """Hot-swap the LLM provider at runtime and persist the choice.
+
+        Providers are stateless REST wrappers, so we can rebuild and re-inject
+        the new one into every agent without restarting. Raises ValueError if
+        the requested provider is misconfigured (nothing is mutated on failure).
+        """
+        changes = {k: v for k, v in changes.items()
+                   if k in EDITABLE_LLM_FIELDS and v is not None}
+        candidate = self.settings.model_copy(update=changes)
+        new_llm = create_llm(candidate)          # validates before we commit
+        self.settings = candidate
+        self.storage.settings = candidate        # keep the router's view current
+        self.llm = new_llm
+        for holder in self._llm_holders:
+            holder.llm = new_llm
+        save_overrides(self.settings.data_dir, changes)
+        return self.settings_snapshot()
+
+    def test_llm(self, **changes) -> dict:
+        """Build a provider from current settings + optional overrides and probe
+        it. Never mutates state — used by the settings 'Test connection' button."""
+        changes = {k: v for k, v in changes.items()
+                   if k in EDITABLE_LLM_FIELDS and v is not None}
+        candidate = self.settings.model_copy(update=changes)
+        try:
+            provider = create_llm(candidate)
+        except ValueError as exc:
+            return {"ok": False, "provider": candidate.llm_provider, "error": str(exc)}
+        start = time.time()
+        try:
+            reply = provider.probe()
+        except Exception as exc:  # noqa: BLE001 — surface any failure to the UI
+            return {"ok": False, "provider": candidate.llm_provider,
+                    "model": candidate.llm_model, "error": str(exc)}
+        return {"ok": True, "provider": candidate.llm_provider,
+                "model": candidate.llm_model,
+                "latency_ms": round((time.time() - start) * 1000),
+                "sample": (reply or "").strip()[:200]}
+
+    def reconfigure_connectors(self, **changes) -> dict:
+        """Apply connector credentials at runtime and persist them. Integrations
+        are stateless REST adapters, so they are simply rebuilt; empty strings
+        clear a credential (unconfigure)."""
+        changes = {k: v for k, v in changes.items()
+                   if k in EDITABLE_CONNECTOR_FIELDS and v is not None}
+        if not changes:
+            raise ValueError("no connector fields provided")
+        self.settings = self.settings.model_copy(update=changes)
+        self.storage.settings = self.settings
+        self.git_provider = create_git_provider(self.settings)
+        self.issue_tracker = create_issue_tracker(self.settings)
+        self.notifiers = create_notifiers(self.settings)
+        self.workflows.pr_manager.git_provider = self.git_provider
+        save_overrides(self.settings.data_dir, changes)
+        return self.connector_catalog()
+
+    def connector_catalog(self) -> list[dict]:
+        from codeforge.integrations.manifest import describe_connectors
+        active = {p.name for p in [self.git_provider, self.issue_tracker] if p}
+        active |= {n.name for n in self.notifiers}
+        return describe_connectors(self.settings, active)
+
+    def set_pending_backend_overrides(self, **changes) -> dict:
+        """Persist storage-backend edits. These own live DB state and cannot be
+        hot-swapped, so they are saved and applied on the next restart."""
+        changes = {k: v for k, v in changes.items()
+                   if k in EDITABLE_BACKEND_FIELDS and v is not None}
+        for field, allowed in BACKEND_CHOICES.items():
+            if field in changes and changes[field] not in allowed:
+                raise ValueError(
+                    f"invalid {field}: {changes[field]!r}; allowed: {list(allowed)}")
+        if "storage_purposes" in changes:
+            parse_purpose_overrides(changes["storage_purposes"])  # raises on bad input
+        save_overrides(self.settings.data_dir, changes)
+        return {"restart_required": True,
+                "saved": [k for k in changes if k not in SECRET_FIELDS]}
+
+    def settings_snapshot(self) -> dict:
+        """Full settings view for the API/UI: active values, secret presence,
+        the option catalog for dropdowns, and any edits pending a restart."""
+        s = self.settings
+        persisted = load_overrides(s.data_dir)
+        pending = {k: persisted[k] for k in EDITABLE_BACKEND_FIELDS
+                   if k in persisted and persisted[k] != getattr(s, k)
+                   and k not in SECRET_FIELDS}
+        return {
+            "graph_backend": s.graph_backend, "vector_backend": s.vector_backend,
+            "embedding_provider": s.embedding_provider, "embedding_model": s.embedding_model,
+            "document_backend": s.document_backend, "cache_backend": s.cache_backend,
+            "storage_purposes": s.storage_purposes,
+            "storage": self.storage.describe(),
+            "llm_provider": s.llm_provider, "llm_model": s.llm_model,
+            "llm_max_tokens": s.llm_max_tokens, "bridge_url": s.bridge_url,
+            "data_dir": str(s.data_dir),
+            "pipeline_concurrency": s.pipeline_concurrency,
+            "sync_interval_minutes": s.sync_interval_minutes,
+            "include_git_history": s.include_git_history,
+            "format_command": s.format_command, "test_command": s.test_command,
+            "lint_command": s.lint_command,
+            "static_analysis_command": s.static_analysis_command,
+            "anthropic_key_set": bool(s.anthropic_api_key),
+            "openai_key_set": bool(s.openai_api_key),
+            "neo4j_password_set": bool(s.neo4j_password),
+            "github_configured": bool(s.github_token),
+            "jira_configured": bool(s.jira_base_url),
+            "slack_configured": bool(s.slack_webhook_url),
+            "auth_enabled": bool(s.auth_token),
+            "catalog": {
+                "llm_providers": available_llm_providers(),
+                "graph_backends": list(BACKEND_CHOICES["graph_backend"]),
+                "vector_backends": list(BACKEND_CHOICES["vector_backend"]),
+                "embedding_providers": list(BACKEND_CHOICES["embedding_provider"]),
+                "document_backends": list(BACKEND_CHOICES["document_backend"]),
+                "cache_backends": list(BACKEND_CHOICES["cache_backend"]),
+            },
+            "pending_restart": pending,
+        }
+
+    def _wire_notifications(self) -> None:
+        # Always subscribe: the handlers read self.notifiers at event time, so
+        # notifiers configured later (via the connectors UI) start working
+        # without re-wiring.
         def on_gate(event: dict) -> None:
             for notifier in self.notifiers:
                 notifier.notify(

@@ -9,6 +9,7 @@ import re
 import httpx
 
 from codeforge.integrations.base import GitProvider, register_git_provider
+from codeforge.integrations.manifest import ConfigField, ConnectorManifest, connector
 
 
 def _slug(repo_url: str) -> str:
@@ -19,6 +20,10 @@ def _slug(repo_url: str) -> str:
 
 
 @register_git_provider("github")
+@connector(ConnectorManifest(
+    id="github", kind="git", title="GitHub",
+    capabilities=("create_pull_request", "get_issue", "repo_slug"),
+    config=(ConfigField("github_token", secret=True),)))
 class GitHubProvider(GitProvider):
     name = "github"
 
@@ -60,6 +65,10 @@ class GitHubProvider(GitProvider):
 
 
 @register_git_provider("gitlab")
+@connector(ConnectorManifest(
+    id="gitlab", kind="git", title="GitLab",
+    capabilities=("create_pull_request", "repo_slug"),
+    config=(ConfigField("gitlab_token", secret=True),)))
 class GitLabProvider(GitProvider):
     name = "gitlab"
 
@@ -83,6 +92,9 @@ class GitLabProvider(GitProvider):
 
 
 @register_git_provider("bitbucket")
+@connector(ConnectorManifest(
+    id="bitbucket", kind="git", title="Bitbucket",
+    capabilities=("create_pull_request", "repo_slug"), sdk_only=True))
 class BitbucketProvider(GitProvider):
     name = "bitbucket"
 
@@ -108,6 +120,9 @@ class BitbucketProvider(GitProvider):
 
 
 @register_git_provider("azure_devops")
+@connector(ConnectorManifest(
+    id="azure_devops", kind="git", title="Azure DevOps Repos",
+    capabilities=("create_pull_request", "repo_slug"), sdk_only=True))
 class AzureDevOpsProvider(GitProvider):
     name = "azure_devops"
 

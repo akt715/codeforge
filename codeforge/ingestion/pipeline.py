@@ -75,7 +75,7 @@ class PipelineService:
         repo_id = uuid.uuid4().hex[:12]
         if url and not local_path:
             name = name or url.rstrip("/").rsplit("/", 1)[-1].removesuffix(".git")
-            dest = self.settings.repos_dir / f"{name}-{repo_id}"
+            dest = (self.settings.repos_dir / f"{name}-{repo_id}").resolve()
             log.info("cloning %s", url, extra={"repo_id": repo_id})
             gitops.clone(url, dest, depth=self.settings.clone_depth,
                          token=self.settings.github_token)
@@ -137,9 +137,15 @@ class PipelineService:
         repo_dir = Path(repo["local_path"])
         if kind == "incremental" and repo["last_indexed_commit"] and gitops.is_git_repo(repo_dir):
             if repo["url"]:
+                # managed clone: mirror the remote, then diff commit → commit
                 gitops.fetch_and_update(repo_dir, repo["default_branch"])
-            new_commit = gitops.head_commit(repo_dir)
-            changes = gitops.diff_commits(repo_dir, repo["last_indexed_commit"], new_commit)
+                new_commit = gitops.head_commit(repo_dir)
+                changes = gitops.diff_commits(repo_dir, repo["last_indexed_commit"], new_commit)
+            else:
+                # developer working copy: the truth is on disk, not in HEAD —
+                # pick up uncommitted edits and untracked files too
+                new_commit = gitops.head_commit(repo_dir)
+                changes = gitops.diff_working_tree(repo_dir, repo["last_indexed_commit"])
             for path in changes.to_remove:
                 self._remove_file_from_index(repo_id, path)
             paths = [p for p in changes.to_index if self._indexable(repo_dir / p, p)]
@@ -479,6 +485,23 @@ class PipelineService:
         nodes = self.graph.find_nodes(repo_id, path=path, limit=10000)
         self.vectors.delete(repo_id, [n.id for n in nodes])
         self.graph.delete_file_entities(repo_id, path)
+
+    def truncate_index(self, repo_id: str, folder: str = "") -> dict:
+        """Drop ingested data (graph nodes + embeddings). With `folder`, only
+        files under that prefix; without, the whole repo's index — the repo
+        registration and run history stay, and last_indexed_commit is cleared
+        so the next incremental sync re-indexes from scratch."""
+        self.get_repo(repo_id)                       # 404 on unknown repo
+        prefix = folder.strip("/") + "/" if folder.strip("/") else ""
+        files = [n.path for n in self.graph.find_nodes(repo_id, kind="File", limit=100000)
+                 if not prefix or (n.path or "").startswith(prefix)]
+        for path in files:
+            self._remove_file_from_index(repo_id, path)
+        self.db.execute("UPDATE repos SET last_indexed_commit=NULL, updated_at=? WHERE id=?",
+                        (time.time(), repo_id))
+        self.bus.publish("pipeline.truncated", repo_id=repo_id, folder=prefix,
+                         removed_files=len(files))
+        return {"repo_id": repo_id, "folder": prefix or None, "removed_files": len(files)}
 
     # ================= helpers ===========================================
     def _discover_files(self, repo_dir: Path) -> list[str]:

@@ -6,11 +6,15 @@ export default function Files({ repo }: { repo: Repo | null }) {
   const [filter, setFilter] = useState("");
   const [active, setActive] = useState("");
   const [content, setContent] = useState("");
+  const [truncating, setTruncating] = useState(false);
+  const [notice, setNotice] = useState("");
 
-  useEffect(() => {
+  const load = () => {
     if (!repo) return;
     api.get<typeof files>(`/api/repos/${repo.id}/files`).then(setFiles).catch(() => {});
-  }, [repo?.id]);
+  };
+
+  useEffect(() => { load(); }, [repo?.id]);
 
   useEffect(() => {
     if (!repo || !active) return;
@@ -21,13 +25,39 @@ export default function Files({ repo }: { repo: Repo | null }) {
   if (!repo) return <div className="muted">Add a repository first.</div>;
   const visible = files.filter((f) => f.path.includes(filter)).slice(0, 500);
 
+  // treat the current filter as a folder prefix when it looks like one
+  const folder = filter.replace(/^\/+|\/+$/g, "");
+  const scopeLabel = folder ? `folder “${folder}/”` : "the ENTIRE repository index";
+
+  const truncate = async () => {
+    if (!window.confirm(
+      `Remove all ingested data (graph + embeddings) for ${scopeLabel}?\n\n` +
+      "The repository stays registered; run a re-index or sync to rebuild.")) return;
+    setTruncating(true); setNotice("");
+    try {
+      const out = await api.post<{ removed_files: number }>(
+        `/api/repos/${repo.id}/truncate`, { folder });
+      setNotice(`Removed ${out.removed_files} file(s) from the index.`);
+      setActive(""); setContent("");
+      load();
+    } catch (e) { setNotice(String(e)); }
+    finally { setTruncating(false); }
+  };
+
   return (
     <div>
       <h1>File Explorer — {repo.name}</h1>
       <div className="row" style={{ alignItems: "flex-start" }}>
         <div style={{ width: 340, flexShrink: 0 }}>
-          <input style={{ width: "100%", marginBottom: 8 }} placeholder="Filter…"
+          <input style={{ width: "100%", marginBottom: 8 }}
+            placeholder="Filter… (also scopes Truncate to a folder)"
             value={filter} onChange={(e) => setFilter(e.target.value)} />
+          <button className="danger" style={{ width: "100%", marginBottom: 8 }}
+            disabled={truncating} onClick={truncate}>
+            {truncating ? "Truncating…"
+              : folder ? `Truncate index of “${folder}/”` : "Truncate entire index"}
+          </button>
+          {notice && <div className="muted small" style={{ marginBottom: 8 }}>{notice}</div>}
           <div className="file-tree card" style={{ padding: 6 }}>
             {visible.map((f) => (
               <div key={f.path} className={`file-item ${f.path === active ? "active" : ""}`}

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { api, Repo } from "../api";
+import Markdown from "./Markdown";
 
 interface Msg { role: string; content: string }
 interface ProgressEvent { id: string; topic: string; conversation_id?: string; detail?: string }
@@ -63,7 +64,11 @@ export default function Chat({ repo }: { repo: Repo | null }) {
               relevant code via vector + graph search before answering.</div>
           )}
           {messages.map((m, i) => (
-            <div key={i} className={`msg ${m.role}`}>{m.content}</div>
+            <div key={i} className={`msg ${m.role}`}>
+              {m.role === "assistant"
+                ? <Markdown>{m.content}</Markdown>
+                : m.content}
+            </div>
           ))}
           {busy && (
             <div className="msg assistant thinking">

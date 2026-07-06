@@ -74,9 +74,7 @@ class ChangedFiles:
         return not (self.added or self.modified or self.deleted or self.renamed)
 
 
-def diff_commits(repo_dir: Path, old: str, new: str) -> ChangedFiles:
-    """Changed files between two commits with rename/move detection (-M)."""
-    out = run_git(repo_dir, "diff", "--name-status", "-M85", old, new)
+def _parse_name_status(out: str) -> ChangedFiles:
     changes = ChangedFiles([], [], [], [])
     for line in out.splitlines():
         parts = line.split("\t")
@@ -91,6 +89,26 @@ def diff_commits(repo_dir: Path, old: str, new: str) -> ChangedFiles:
             changes.deleted.append(parts[1])
         elif status.startswith("C") and len(parts) == 3:
             changes.added.append(parts[2])
+    return changes
+
+
+def diff_commits(repo_dir: Path, old: str, new: str) -> ChangedFiles:
+    """Changed files between two commits with rename/move detection (-M)."""
+    return _parse_name_status(run_git(repo_dir, "diff", "--name-status", "-M85", old, new))
+
+
+def diff_working_tree(repo_dir: Path, since_commit: str) -> ChangedFiles:
+    """Changed files between a commit and the current working tree — commits,
+    staged and unstaged edits, and untracked (non-ignored) files alike.
+
+    This is what incremental sync must use for repos registered by local
+    path: a developer's latest work is on disk, not necessarily committed.
+    """
+    changes = _parse_name_status(
+        run_git(repo_dir, "diff", "--name-status", "-M85", since_commit))
+    seen = set(changes.to_index)
+    untracked = run_git(repo_dir, "ls-files", "--others", "--exclude-standard").splitlines()
+    changes.added.extend(p for p in untracked if p and p not in seen)
     return changes
 
 

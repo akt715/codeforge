@@ -114,6 +114,9 @@ class MockProvider(LLMProvider):
     def __init__(self, settings=None):
         self.settings = settings
 
+    def probe(self) -> str:
+        return "ok (mock provider — offline, no external calls)"
+
     def complete(self, system, messages, max_tokens=4096, temperature=0.2) -> str:
         user_text = messages[-1]["content"] if messages else ""
         if "TASK:plan" in system:

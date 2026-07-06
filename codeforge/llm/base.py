@@ -28,6 +28,16 @@ class LLMProvider(ABC):
                  max_tokens: int = 4096, temperature: float = 0.2) -> str:
         """messages: [{role: user|assistant, content: str}] → assistant text."""
 
+    def probe(self) -> str:
+        """One-shot connectivity check used by the settings 'Test' button.
+
+        Does a tiny real completion so a misconfigured key or an unreachable
+        bridge surfaces immediately. Providers may override for a cheaper path.
+        """
+        return self.complete(
+            "You are a health check. Reply with the single word: ok.",
+            [{"role": "user", "content": "ping"}], max_tokens=16)
+
     def complete_json(self, system: str, messages: list[dict[str, str]],
                       max_tokens: int = 4096, retries: int = 2) -> Any:
         """Call the model and parse a JSON object/array from the reply."""
@@ -94,6 +104,12 @@ def register_llm(name: str):
         _PROVIDERS[name] = factory
         return factory
     return deco
+
+
+def available_llm_providers() -> list[str]:
+    """Registered provider names, for populating the settings dropdown."""
+    import codeforge.llm.providers  # noqa: F401 — registers built-ins
+    return sorted(_PROVIDERS)
 
 
 def create_llm(settings) -> LLMProvider:

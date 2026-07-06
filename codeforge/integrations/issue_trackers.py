@@ -6,9 +6,15 @@ from __future__ import annotations
 import httpx
 
 from codeforge.integrations.base import IssueTracker, register_issue_tracker
+from codeforge.integrations.manifest import ConfigField, ConnectorManifest, connector
 
 
 @register_issue_tracker("jira")
+@connector(ConnectorManifest(
+    id="jira", kind="issues", title="Jira",
+    capabilities=("get_issue",),
+    config=(ConfigField("jira_base_url"), ConfigField("jira_email"),
+            ConfigField("jira_api_token", secret=True))))
 class JiraTracker(IssueTracker):
     name = "jira"
 
@@ -28,6 +34,10 @@ class JiraTracker(IssueTracker):
 
 
 @register_issue_tracker("linear")
+@connector(ConnectorManifest(
+    id="linear", kind="issues", title="Linear",
+    capabilities=("get_issue",),
+    config=(ConfigField("linear_api_key", secret=True),)))
 class LinearTracker(IssueTracker):
     name = "linear"
 
