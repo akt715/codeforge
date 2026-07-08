@@ -44,8 +44,15 @@ EDITABLE_CONNECTOR_FIELDS = frozenset({
     "confluence_base_url", "confluence_email", "confluence_api_token",
     "confluence_space_key", "notion_api_key",
 })
+# Pipeline/validation knobs, hot-applied: their consumers read settings at
+# use time, so swapping the settings object on them takes effect immediately.
+EDITABLE_RUNTIME_FIELDS = frozenset({
+    "format_command", "test_command", "lint_command", "static_analysis_command",
+    "validation_timeout_seconds", "pipeline_concurrency",
+    "sync_interval_minutes", "include_git_history",
+})
 EDITABLE_FIELDS = (EDITABLE_LLM_FIELDS | EDITABLE_BACKEND_FIELDS
-                   | EDITABLE_CONNECTOR_FIELDS)
+                   | EDITABLE_CONNECTOR_FIELDS | EDITABLE_RUNTIME_FIELDS)
 
 # Never echoed back over the API — only their presence (a boolean) is exposed.
 SECRET_FIELDS = frozenset({
@@ -56,12 +63,15 @@ SECRET_FIELDS = frozenset({
 })
 
 # Allowed values for the selectable backends, used to validate runtime edits.
+# Only IMPLEMENTED backends belong here — this list feeds the settings UI
+# dropdowns, and a name without a registered implementation would fail at the
+# next restart. (Qdrant/Postgres/Redis register here when they land.)
 BACKEND_CHOICES = {
     "graph_backend": ("sqlite", "neo4j", "memgraph"),
-    "vector_backend": ("sqlite", "qdrant"),
+    "vector_backend": ("sqlite",),
     "embedding_provider": ("local", "openai"),
-    "document_backend": ("sqlite",),        # postgres/mongo register here later
-    "cache_backend": ("memory", "sqlite"),  # redis registers here later
+    "document_backend": ("sqlite",),
+    "cache_backend": ("memory", "sqlite"),
 }
 
 

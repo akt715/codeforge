@@ -12,7 +12,7 @@ from codeforge.integrations.manifest import ConfigField, ConnectorManifest, conn
 @register_issue_tracker("jira")
 @connector(ConnectorManifest(
     id="jira", kind="issues", title="Jira",
-    capabilities=("get_issue",),
+    capabilities=("get_issue", "add_comment"),
     config=(ConfigField("jira_base_url"), ConfigField("jira_email"),
             ConfigField("jira_api_token", secret=True))))
 class JiraTracker(IssueTracker):
@@ -31,6 +31,12 @@ class JiraTracker(IssueTracker):
                 "description": fields.get("description") or "",
                 "status": (fields.get("status") or {}).get("name", ""),
                 "url": f"{self.base}/browse/{key}"}
+
+    def add_comment(self, key: str, body: str) -> dict:
+        resp = httpx.post(f"{self.base}/rest/api/2/issue/{key}/comment",
+                          auth=self.auth, json={"body": body}, timeout=30)
+        resp.raise_for_status()
+        return {"id": resp.json().get("id", ""), "key": key}
 
 
 @register_issue_tracker("linear")

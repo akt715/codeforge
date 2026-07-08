@@ -56,9 +56,9 @@ Coverage is scored ● full · ◐ partial/stub · ○ none.
 | **Per-purpose storage config** | ○ | Memory→PG, RAG→Qdrant, Graph→Neo4j, Cache→Redis — needs a storage *purpose* map |
 | Knowledge management | ● | Repo + org/personal/team stores, save-any-response-to-memory, chat citations |
 | Prompt management | ◐ | Library/templates/versioning/rollback/testing done; add compare + sharing/approval |
-| Visual workflow designer | ○ | Drag-and-drop node/edge editor over the existing engine; 18 node types; versioning |
-| Workflow library | ○ | Built-in templates (Build Feature, Fix Bug, Code/Security/Perf Review, …) |
-| Multi-agent system | ◐ | Have 7 agents; add Architect, Security, Perf, DevOps, Data, DB, Cloud, Release; **collaborate via workflow** |
+| Visual workflow designer | ● | Designer + run monitor + versioning; 23 node types (approval gates, branches) |
+| Workflow library | ● | 6 built-in templates incl. Jira→PR→notify→update-Jira; install = editable copy |
+| Multi-agent system | ● | 8 specialists (Architect…Release) collaborate as flow nodes; prompt-library overrides |
 | Repository catalog | ◐ | Have repos; add pin/favorite/groups/health/"must-consult" policy |
 | Personalised dashboard | ◐ | Have a dashboard; add pinning of tickets/PRs/docs/prompts/workflows + recommendations |
 | Enterprise security | ○ | RBAC, SSO, audit log, secret mgmt, tool permissions, encryption, workspace isolation, org policy |
@@ -145,12 +145,19 @@ rollback-as-new-version, live LLM test runs, import/export, editor UI) · SDK
 ADR [0003](adr/0003-knowledge-and-prompts.md). *Exit met:* chat answers cite
 org docs pulled from wikis/folders; prompts are reusable, versioned artifacts.
 
-**Phase 3 — Workflow platform & agents**
-Visual drag-and-drop workflow designer over the current engine (node/edge model,
-the 18 node types, versioning) · built-in workflow library · the specialist
-agents (Architect, Security, Perf, DevOps, Data, DB, Cloud, Release)
-collaborating *through* workflows. *Exit:* the "Jira story → PR → notify Teams →
-update Jira" example runs from a saved template.
+**Phase 3 — Workflow platform & agents _(shipped 2026-07-08)_**
+Node/edge flow model with validation + version history ✅ (`codeforge/flows/`,
+`flows` storage purpose) · visual drag-and-drop designer + live run monitor ✅
+(Workflow Studio page; palette from `GET /api/flows/node-types`) · 23 node
+types ✅ (flow control incl. approval gates & condition branches, connectors,
+knowledge/prompt nodes, code search, the full coding engine as a node, and 8
+specialist agents) · specialists ✅ (`agents/specialists.py`: Architect,
+Security, Performance, DevOps, Data, Database, Cloud, Release — one structured
+report shape, prompt-library overrides via `specialist/<role>`) · built-in
+template library ✅ (6 templates, install = editable copy) · Jira write-back
+(`add_comment`) ✅ · ADR [0004](adr/0004-workflow-platform.md). *Exit met:*
+the "Jira story → PR → notify → update Jira" template runs end-to-end
+(`tests/test_flows.py::test_exit_criterion_jira_story_to_pr`).
 
 **Phase 4 — Enterprise connectors breadth**
 PM write-back (Jira/Azure Boards/ServiceNow) · CI/CD trigger+monitor+gate ·
@@ -171,10 +178,10 @@ is traceable and costed.
 
 ## 5. Recommended next step
 
-Phases 1–2 are shipped. Start **Phase 3: the workflow platform** — a
-node/edge workflow model persisted over the existing 14-state engine, the
-built-in template library, and the specialist agents collaborating through
-workflows. The prompt library (Phase 2) is the natural home for the
-specialist agents' system prompts, and the knowledge stores give every agent
-org context, so Phase 3 composes what already exists rather than adding new
-subsystems.
+Phases 1–3 are shipped. Start **Phase 4: enterprise connector breadth** —
+PM write-back beyond Jira comments (update/transition stories, Azure Boards,
+ServiceNow), CI/CD trigger+monitor+gate connectors, and interactive approvals
+in Email/Google Chat. The flow node registry (Phase 3) makes each of these a
+connector class plus a node registration: `ticket_comment` already
+demonstrates the write-back path, and CI/CD nodes slot into flows exactly
+like `coding_workflow` does (trigger → poll → gate).

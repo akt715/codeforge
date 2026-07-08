@@ -1,0 +1,253 @@
+"""Flow runner: executes a flow definition node-by-node in topological order,
+persisting the run document after every step (crash-resumable, same philosophy
+as the coding workflow engine — gates stay put, transient work re-runs).
+
+Branching: a node runs when any incoming edge is *active* — its source node
+completed and the edge's `when` label matches the source's `result` (edges
+without a label always match). Unreached nodes are marked `skipped`.
+
+Approval nodes pause the run (`waiting_approval`); POST approve/reject on the
+run resumes or ends it. Everything is observable on the event bus under the
+`flow.*` topics.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+import uuid
+from dataclasses import dataclass
+from typing import Callable
+
+from codeforge.events import EventBus
+from codeforge.flows.model import FlowStore, render_value, topological_order
+from codeforge.flows.nodes import EXECUTORS, NODE_SPECS
+from codeforge.storage.base import DocumentStore
+
+log = logging.getLogger("codeforge.flows")
+
+RUNS = "runs"
+TERMINAL = {"completed", "failed", "rejected", "cancelled"}
+
+
+@dataclass
+class FlowServices:
+    """Everything node executors may touch. Notifiers/tracker are getters
+    because the container rebuilds them on runtime reconfiguration."""
+    retriever: object
+    knowledge: object
+    prompts: object
+    specialists: object
+    workflows: object
+    get_notifiers: Callable[[], list]
+    get_tracker: Callable[[], object | None]
+
+
+class FlowRunner:
+    def __init__(self, store: DocumentStore, flows: FlowStore,
+                 services: FlowServices, bus: EventBus):
+        self.store = store
+        self.flows = flows
+        self.services = services
+        self.bus = bus
+        self._locks: dict[str, threading.Lock] = {}
+        self._global = threading.Lock()
+
+    # ---------------- public API ----------------------------------------
+    def start(self, flow_id: str, inputs: dict | None = None) -> dict:
+        definition = self.flows.get(flow_id)
+        order = topological_order(definition["nodes"], definition["edges"])
+        run_id = uuid.uuid4().hex[:12]
+        run = {
+            "flow_id": flow_id, "flow_name": definition["name"],
+            "flow_version": definition["version"],
+            "status": "running", "error": "", "waiting": None,
+            "inputs": inputs or {},
+            "nodes": definition["nodes"], "edges": definition["edges"],
+            "order": order, "position": 0,
+            "node_states": {nid: {"status": "pending"} for nid in order},
+            "context": {"start": inputs or {}},
+            "started_at": time.time(), "finished_at": None,
+        }
+        self.store.put(RUNS, run_id, run)
+        self.bus.publish("flow.started", run_id=run_id, flow_id=flow_id,
+                         flow_name=definition["name"])
+        self._spawn(run_id)
+        return self.get(run_id)
+
+    def get(self, run_id: str) -> dict:
+        run = self.store.get(RUNS, run_id)
+        if not run:
+            raise KeyError(f"flow run {run_id} not found")
+        return run
+
+    def list(self, flow_id: str | None = None, limit: int = 50) -> list[dict]:
+        filters = {"flow_id": flow_id} if flow_id else None
+        rows = self.store.find(RUNS, filters=filters, limit=limit)
+        slim = []
+        for r in rows:
+            slim.append({k: r[k] for k in
+                         ("id", "flow_id", "flow_name", "flow_version", "status",
+                          "error", "waiting", "started_at", "finished_at") if k in r}
+                        | {"nodes_done": sum(1 for s in r["node_states"].values()
+                                             if s["status"] == "done"),
+                           "nodes_total": len(r["node_states"])})
+        return slim
+
+    def approve(self, run_id: str, note: str = "") -> dict:
+        run = self.get(run_id)
+        if run["status"] != "waiting_approval" or not run["waiting"]:
+            raise ValueError(f"run is {run['status']}, not waiting for approval")
+        node_id = run["waiting"]["node_id"]
+        run["context"][node_id] = {"approved": True, "note": note}
+        run["node_states"][node_id] = {"status": "done", "output": run["context"][node_id]}
+        run["waiting"] = None
+        run["status"] = "running"
+        run["position"] += 1
+        self.store.put(RUNS, run_id, run)
+        self.bus.publish("flow.node.finished", run_id=run_id, node_id=node_id,
+                         status="done", detail="approved by user")
+        self._spawn(run_id)
+        return self.get(run_id)
+
+    def reject(self, run_id: str, reason: str = "") -> dict:
+        run = self.get(run_id)
+        if run["status"] in TERMINAL:
+            return run
+        if run["waiting"]:
+            node_id = run["waiting"]["node_id"]
+            run["node_states"][node_id] = {"status": "rejected"}
+        run["status"] = "rejected"
+        run["error"] = f"rejected: {reason[:300]}"
+        run["waiting"] = None
+        run["finished_at"] = time.time()
+        self.store.put(RUNS, run_id, run)
+        self.bus.publish("flow.finished", run_id=run_id, status="rejected")
+        return run
+
+    def cancel(self, run_id: str) -> dict:
+        run = self.get(run_id)
+        if run["status"] not in TERMINAL:
+            run["status"] = "cancelled"
+            run["waiting"] = None
+            run["finished_at"] = time.time()
+            self.store.put(RUNS, run_id, run)
+            self.bus.publish("flow.finished", run_id=run_id, status="cancelled")
+        return run
+
+    def resume_after_restart(self) -> None:
+        """Waiting runs stay put; 'running' runs re-advance from their current
+        position (the node at that position re-executes)."""
+        for run in self.store.find(RUNS, filters={"status": "running"}, limit=100):
+            log.info("resuming flow run %s at position %s", run["id"], run["position"])
+            self._spawn(run["id"])
+
+    # ---------------- execution -------------------------------------------
+    def _spawn(self, run_id: str) -> None:
+        threading.Thread(target=self._advance_safe, args=(run_id,), daemon=True).start()
+
+    def _advance_safe(self, run_id: str) -> None:
+        with self._global:
+            lock = self._locks.setdefault(run_id, threading.Lock())
+        if not lock.acquire(blocking=False):
+            return
+        try:
+            self._advance(run_id)
+        except Exception as exc:  # noqa: BLE001 — engine bug or node crash
+            log.exception("flow run %s crashed", run_id)
+            run = self.store.get(RUNS, run_id)
+            if run:
+                run["status"] = "failed"
+                run["error"] = str(exc)[:1000]
+                run["finished_at"] = time.time()
+                self.store.put(RUNS, run_id, run)
+                self.bus.publish("flow.finished", run_id=run_id, status="failed",
+                                 error=str(exc)[:300])
+        finally:
+            lock.release()
+
+    def _advance(self, run_id: str) -> None:
+        while True:
+            run = self.get(run_id)
+            if run["status"] != "running":
+                return
+            if run["position"] >= len(run["order"]):
+                run["status"] = "completed"
+                run["finished_at"] = time.time()
+                self.store.put(RUNS, run_id, run)
+                self.bus.publish("flow.finished", run_id=run_id, status="completed")
+                return
+
+            node_id = run["order"][run["position"]]
+            node_def = next(n for n in run["nodes"] if n["id"] == node_id)
+            spec = NODE_SPECS[node_def["type"]]
+
+            if not self._is_reachable(run, node_id):
+                run["node_states"][node_id] = {"status": "skipped"}
+                run["position"] += 1
+                self.store.put(RUNS, run_id, run)
+                continue
+
+            if spec.gate:
+                message = render_value(node_def.get("config", {}).get("message", ""),
+                                       run["context"])
+                run["status"] = "waiting_approval"
+                run["waiting"] = {"node_id": node_id,
+                                  "label": node_def.get("label") or spec.title,
+                                  "message": message}
+                run["node_states"][node_id] = {"status": "waiting"}
+                self.store.put(RUNS, run_id, run)
+                self.bus.publish("flow.awaiting_approval", run_id=run_id,
+                                 node_id=node_id, message=message)
+                return
+
+            run["node_states"][node_id] = {"status": "running", "started_at": time.time()}
+            self.store.put(RUNS, run_id, run)
+            self.bus.publish("flow.node.started", run_id=run_id, node_id=node_id,
+                             type=node_def["type"])
+            started = time.time()
+            try:
+                config = render_value(dict(node_def.get("config", {})), run["context"])
+                output = EXECUTORS[node_def["type"]](config, run["context"],
+                                                     self.services, node_def)
+            except Exception as exc:  # noqa: BLE001 — node failure ends the run
+                run["node_states"][node_id] = {
+                    "status": "failed", "error": str(exc)[:800],
+                    "duration_ms": round((time.time() - started) * 1000)}
+                run["status"] = "failed"
+                run["error"] = f"node '{node_def.get('label') or node_id}': {str(exc)[:500]}"
+                run["finished_at"] = time.time()
+                self.store.put(RUNS, run_id, run)
+                self.bus.publish("flow.finished", run_id=run_id, status="failed",
+                                 node_id=node_id, error=str(exc)[:300])
+                return
+
+            output = output if isinstance(output, dict) else {"value": output}
+            run["context"][node_id] = output
+            if node_def["type"] == "start":
+                run["context"]["start"] = output
+            run["node_states"][node_id] = {
+                "status": "done", "output": output,
+                "duration_ms": round((time.time() - started) * 1000)}
+            run["position"] += 1
+            self.store.put(RUNS, run_id, run)
+            self.bus.publish("flow.node.finished", run_id=run_id, node_id=node_id,
+                             status="done")
+
+    def _is_reachable(self, run: dict, node_id: str) -> bool:
+        incoming = [e for e in run["edges"] if e["target"] == node_id]
+        if not incoming:      # start node (or detached node placed by the designer)
+            node = next(n for n in run["nodes"] if n["id"] == node_id)
+            return node["type"] == "start"
+        for edge in incoming:
+            src_state = run["node_states"].get(edge["source"], {})
+            if src_state.get("status") != "done":
+                continue
+            when = str(edge.get("when", "") or "")
+            if not when:
+                return True
+            result = run["context"].get(edge["source"], {}).get("result")
+            if str(result).lower() == when.lower():
+                return True
+        return False

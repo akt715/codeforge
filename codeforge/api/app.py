@@ -131,6 +131,32 @@ class RollbackBody(BaseModel):
     version: int
 
 
+class FlowCreate(BaseModel):
+    name: str
+    description: str = ""
+    nodes: list[dict]
+    edges: list[dict] = []
+    tags: list[str] = []
+
+
+class FlowUpdate(BaseModel):
+    name: str | None = None
+    description: str | None = None
+    nodes: list[dict] | None = None
+    edges: list[dict] | None = None
+    tags: list[str] | None = None
+    change_note: str = ""
+
+
+class FlowRunCreate(BaseModel):
+    inputs: dict[str, str] = {}
+
+
+class FlowGateBody(BaseModel):
+    note: str = ""
+    reason: str = ""
+
+
 class PromptRunBody(BaseModel):
     variables: dict[str, str] = {}
     max_tokens: int = 1000
@@ -572,6 +598,122 @@ def create_app(container: Container | None = None) -> FastAPI:
             raise HTTPException(404, str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
+
+    # ---------------- flows (workflow designer) --------------------------------
+    @app.get("/api/flows/node-types", dependencies=dep)
+    def flow_node_types() -> list[dict]:
+        """Palette metadata for the visual designer."""
+        from codeforge.flows.nodes import describe_node_types
+        return describe_node_types()
+
+    @app.get("/api/flows/library", dependencies=dep)
+    def flow_library() -> list[dict]:
+        from codeforge.flows.library import list_templates
+        return list_templates()
+
+    @app.post("/api/flows/library/{template_id}/install", dependencies=dep,
+              status_code=201)
+    def flow_install_template(template_id: str) -> dict:
+        from codeforge.flows.library import install_template
+        try:
+            return install_template(c.flows, template_id)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+    @app.get("/api/flows", dependencies=dep)
+    def flows_list() -> list[dict]:
+        return c.flows.list()
+
+    @app.post("/api/flows", dependencies=dep, status_code=201)
+    def flows_create(body: FlowCreate) -> dict:
+        try:
+            return c.flows.create(body.name, body.nodes, body.edges,
+                                  description=body.description, tags=body.tags)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @app.get("/api/flows/{flow_id}", dependencies=dep)
+    def flows_get(flow_id: str) -> dict:
+        try:
+            return c.flows.get(flow_id)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+    @app.put("/api/flows/{flow_id}", dependencies=dep)
+    def flows_update(flow_id: str, body: FlowUpdate) -> dict:
+        try:
+            return c.flows.update(flow_id, name=body.name, nodes=body.nodes,
+                                  edges=body.edges, description=body.description,
+                                  tags=body.tags, change_note=body.change_note)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @app.delete("/api/flows/{flow_id}", dependencies=dep)
+    def flows_delete(flow_id: str) -> dict:
+        try:
+            c.flows.delete(flow_id)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        return {"deleted": flow_id}
+
+    @app.get("/api/flows/{flow_id}/versions", dependencies=dep)
+    def flows_versions(flow_id: str) -> list[dict]:
+        try:
+            return c.flows.versions(flow_id)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+    @app.post("/api/flows/{flow_id}/rollback", dependencies=dep)
+    def flows_rollback(flow_id: str, body: RollbackBody) -> dict:
+        try:
+            return c.flows.rollback(flow_id, body.version)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+    @app.post("/api/flows/{flow_id}/run", dependencies=dep, status_code=201)
+    def flows_run(flow_id: str, body: FlowRunCreate) -> dict:
+        try:
+            return c.flow_runs.start(flow_id, dict(body.inputs))
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @app.get("/api/flow-runs", dependencies=dep)
+    def flow_runs_list(flow_id: str | None = None, limit: int = 50) -> list[dict]:
+        return c.flow_runs.list(flow_id=flow_id, limit=limit)
+
+    @app.get("/api/flow-runs/{run_id}", dependencies=dep)
+    def flow_runs_get(run_id: str) -> dict:
+        try:
+            return c.flow_runs.get(run_id)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+    @app.post("/api/flow-runs/{run_id}/approve", dependencies=dep)
+    def flow_runs_approve(run_id: str, body: FlowGateBody | None = None) -> dict:
+        try:
+            return c.flow_runs.approve(run_id, note=(body.note if body else ""))
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.post("/api/flow-runs/{run_id}/reject", dependencies=dep)
+    def flow_runs_reject(run_id: str, body: FlowGateBody | None = None) -> dict:
+        try:
+            return c.flow_runs.reject(run_id, reason=(body.reason if body else ""))
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+    @app.post("/api/flow-runs/{run_id}/cancel", dependencies=dep)
+    def flow_runs_cancel(run_id: str) -> dict:
+        try:
+            return c.flow_runs.cancel(run_id)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
 
     # ---------------- workflows ----------------------------------------------
     @app.post("/api/workflows", dependencies=dep, status_code=201)

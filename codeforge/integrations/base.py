@@ -31,6 +31,10 @@ class IssueTracker(ABC):
     def get_issue(self, key: str) -> dict:
         """Returns {key, title, description, status, url}."""
 
+    def add_comment(self, key: str, body: str) -> dict:
+        """Write-back (optional capability; full PM write-back lands in Phase 4)."""
+        raise NotImplementedError(f"{self.name} does not support comments yet")
+
 
 class Notifier(ABC):
     name: str = "base"

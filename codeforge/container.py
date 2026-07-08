@@ -11,6 +11,7 @@ from codeforge.agents.planner import Planner
 from codeforge.agents.pr_manager import PRManager
 from codeforge.agents.retriever import Retriever
 from codeforge.agents.reviewer import Reviewer
+from codeforge.agents.specialists import SpecialistAgent
 from codeforge.agents.validator import Validator
 import time
 
@@ -20,6 +21,8 @@ from codeforge.config import (BACKEND_CHOICES, EDITABLE_BACKEND_FIELDS,
                               save_overrides)
 from codeforge.db import Database
 from codeforge.events import EventBus
+from codeforge.flows.engine import FlowRunner, FlowServices
+from codeforge.flows.model import FlowStore
 from codeforge.ingestion.pipeline import PipelineService
 from codeforge.integrations.base import (create_doc_connectors, create_git_provider,
                                          create_issue_tracker, create_notifiers)
@@ -79,6 +82,17 @@ class Container:
         self.prompts = PromptLibrary(self.storage.store("prompts"), llm=self.llm)
         self.chat = ConversationManager(self.db, self.llm, self.retriever, self.graph,
                                         bus=self.bus, knowledge=self.knowledge)
+        self.specialists = SpecialistAgent(self.llm, prompts=self.prompts)
+        self.flows = FlowStore(self.storage.store("flows"))
+        self.flow_runs = FlowRunner(
+            self.storage.store("flows"), self.flows,
+            FlowServices(retriever=self.retriever, knowledge=self.knowledge,
+                         prompts=self.prompts, specialists=self.specialists,
+                         workflows=self.workflows,
+                         # getters: notifiers/tracker are rebuilt on reconfigure
+                         get_notifiers=lambda: self.notifiers,
+                         get_tracker=lambda: self.issue_tracker),
+            self.bus)
 
         self._wire_notifications()
 
@@ -86,6 +100,7 @@ class Container:
         """Long-lived processes: scheduled sync + resuming interrupted workflows."""
         self.pipeline.start_scheduler()
         self.workflows.resume_all_after_restart()
+        self.flow_runs.resume_after_restart()
 
     # --- runtime reconfiguration ---------------------------------------
     @property
@@ -93,7 +108,7 @@ class Container:
         """Every component that caches the LLM provider reference."""
         return (self.workflows.planner, self.workflows.generator,
                 self.workflows.reviewer, self.workflows.pr_manager, self.chat,
-                self.prompts)
+                self.prompts, self.specialists)
 
     def reconfigure_llm(self, **changes) -> dict:
         """Hot-swap the LLM provider at runtime and persist the choice.

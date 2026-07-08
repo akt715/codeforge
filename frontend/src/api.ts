@@ -98,3 +98,43 @@ export interface Connector {
   config: { setting: string; secret: boolean; required: boolean; set: boolean }[];
   sdk_only: boolean; configured: boolean; active: boolean;
 }
+
+export interface FlowNode {
+  id: string; type: string; label: string; x: number; y: number;
+  config: Record<string, unknown>;
+}
+
+export interface FlowEdge { source: string; target: string; when?: string }
+
+export interface FlowDef {
+  id: string; name: string; description: string; tags: string[];
+  nodes: FlowNode[]; edges: FlowEdge[]; version: number; change_note?: string;
+  node_count?: number; created_at?: number; updated_at?: number;
+}
+
+export interface NodeTypeField {
+  name: string; label: string; kind: string; default: unknown;
+  required: boolean; help: string;
+}
+
+export interface NodeType {
+  type: string; title: string; category: string; description: string;
+  fields: NodeTypeField[]; gate: boolean;
+}
+
+export interface FlowRun {
+  id: string; flow_id: string; flow_name: string; flow_version: number;
+  status: string; error: string;
+  waiting: { node_id: string; label: string; message: string } | null;
+  inputs: Record<string, string>;
+  nodes: FlowNode[]; edges: FlowEdge[]; order: string[]; position: number;
+  node_states: Record<string, { status: string; error?: string; duration_ms?: number;
+    output?: Record<string, unknown> }>;
+  context: Record<string, Record<string, unknown>>;
+  started_at: number; finished_at: number | null;
+  nodes_done?: number; nodes_total?: number;
+}
+
+export interface FlowTemplate {
+  id: string; name: string; description: string; inputs: string[]; node_count: number;
+}

@@ -85,8 +85,10 @@ codeforge/
 ├── vector/           # EmbeddingModel + VectorStore contracts: local | openai, sqlite
 ├── llm/              # LLMProvider: anthropic | openai | mock
 ├── agents/           # retriever, planner, generator, validator, reviewer,
-│                     # pr_manager, chat, executor (isolated git workspaces)
+│                     # pr_manager, chat, executor, 8 specialist agents
 ├── orchestrator/     # workflow state machine with approval gates + crash recovery
+├── flows/            # composable workflows: node/edge model, runner, designer
+│                     # templates (Workflow Studio UI) — ADR 0004
 ├── integrations/     # GitHub/GitLab, Jira/Linear, Slack/Teams, Confluence/Notion
 ├── storage/          # DocumentStore/CacheStore + purpose router (ADR 0002)
 ├── knowledge.py      # personal/team/org knowledge stores + doc ingestion (ADR 0003)
@@ -135,6 +137,7 @@ Interactive docs at `http://127.0.0.1:8100/docs` once the server is up. Highligh
 - `POST /api/repos/{id}/search` → hybrid graph+vector retrieval
 - `GET  /api/repos/{id}/graph` → subgraph for visualization
 - `POST /api/workflows` → start an agent workflow; `POST /api/workflows/{id}/approve-*`
+- `GET/POST /api/flows` + `/library`, `/node-types`, `/{id}/run`; `/api/flow-runs/{id}/approve`
 - `POST /api/conversations` + `/messages` → repo-aware chat (cites knowledge entries)
 - `POST /api/knowledge` + `/search`, `/save-response`, `/ingest-folder`, `/sync/{connector}`
 - `GET/POST /api/prompts` + `/{id}/versions`, `/rollback`, `/render`, `/test`, export/import

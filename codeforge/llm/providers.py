@@ -156,6 +156,15 @@ class MockProvider(LLMProvider):
                 "testing_notes": "Validation pipeline executed (format/test/lint).",
                 "rollout_notes": "Standard rollout.", "rollback_notes": "Revert this commit.",
                 "release_notes": "Internal tooling change."})
+        if "TASK:specialist" in system:
+            return json.dumps({
+                "summary": "Mock specialist assessment generated offline "
+                           "(llm_provider=mock).",
+                "verdict": "approve",
+                "findings": [{"severity": "low",
+                              "issue": "Mock finding for demonstration purposes.",
+                              "recommendation": "No action required."}],
+                "risks": ["Mock provider does not analyze real semantics."]})
         if "TASK:chat" in system:
             return ("(mock) Based on the retrieved context, here is what I found:\n\n"
                     + user_text[:500])

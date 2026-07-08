@@ -6,6 +6,7 @@ import GraphView from "./components/GraphView";
 import Files from "./components/Files";
 import Chat from "./components/Chat";
 import Workflows from "./components/Workflows";
+import Flows from "./components/Flows";
 import Search from "./components/Search";
 import Knowledge from "./components/Knowledge";
 import Prompts from "./components/Prompts";
@@ -20,6 +21,7 @@ const PAGES = [
   ["search", "Search"],
   ["chat", "Agent Chat"],
   ["workflows", "Workflows"],
+  ["flows", "Workflow Studio"],
   ["knowledge", "Knowledge"],
   ["prompts", "Prompt Library"],
   ["logs", "Logs"],
@@ -36,7 +38,10 @@ export default function App() {
   const refreshRepos = () =>
     api.get<Repo[]>("/api/repos").then((r) => {
       setRepos(r);
-      if (r.length && !r.find((x) => x.id === repoId)) setRepoId(r[0].id);
+      // Functional update: the polling interval closes over a stale repoId,
+      // so deciding on `current` is what keeps the user's selection sticky.
+      setRepoId((current) =>
+        r.length && !r.find((x) => x.id === current) ? r[0].id : current);
     }).catch(() => {});
 
   useEffect(() => {
@@ -75,6 +80,7 @@ export default function App() {
         {page === "search" && <Search repo={repo} />}
         {page === "chat" && <Chat repo={repo} />}
         {page === "workflows" && <Workflows repo={repo} />}
+        {page === "flows" && <Flows />}
         {page === "knowledge" && <Knowledge />}
         {page === "prompts" && <Prompts />}
         {page === "logs" && <Logs />}
