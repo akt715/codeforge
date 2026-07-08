@@ -71,12 +71,47 @@ class CodingAgent:
     def repos(self) -> list[dict]:
         return self._c.pipeline.list_repos()
 
-    # --- knowledge -------------------------------------------------------
+    # --- code search -------------------------------------------------------
     def search(self, repo_id: str, query: str, k: int = 8) -> list[dict]:
         return self._c.retriever.retrieve(repo_id, query, k=k).snippets
 
     def graph(self, repo_id: str, center: str | None = None, depth: int = 2) -> dict:
         return self._c.graph.subgraph(repo_id, center=center, depth=depth)
+
+    # --- knowledge & memory ---------------------------------------------------
+    def remember(self, content: str, scope: str = "personal", title: str = "",
+                 tags: list[str] | None = None) -> dict:
+        """Save any text (e.g. an AI response) to a knowledge scope."""
+        return self._c.knowledge.save_message(scope, content, title=title, tags=tags)
+
+    def recall(self, query: str, scopes: list[str] | None = None, k: int = 6) -> list[dict]:
+        """Semantic search over the personal/team/org knowledge stores."""
+        return self._c.knowledge.search(query, scopes=scopes, k=k)
+
+    def ingest_docs(self, folder: str, scope: str = "org") -> dict:
+        """Index a folder of Markdown/RST/TXT/PDF documents into a scope."""
+        return self._c.knowledge.ingest_folder(scope, folder)
+
+    def sync_docs(self, connector: str, scope: str = "org", **options) -> dict:
+        """Pull pages from a configured doc connector (confluence/notion)."""
+        conn = next((d for d in self._c.doc_connectors if d.name == connector), None)
+        if conn is None:
+            raise ValueError(f"document connector {connector!r} is not configured")
+        return self._c.knowledge.sync_documents(scope, conn.fetch(**options),
+                                                connector=connector)
+
+    # --- prompt library ---------------------------------------------------------
+    def save_prompt(self, name: str, template: str, category: str = "general",
+                    description: str = "", tags: list[str] | None = None) -> dict:
+        return self._c.prompts.create(name, template, category=category,
+                                      description=description, tags=tags)
+
+    def render_prompt(self, prompt_id: str, variables: dict[str, str]) -> str:
+        return self._c.prompts.render(prompt_id, variables)
+
+    def run_prompt(self, prompt_id: str, variables: dict[str, str],
+                   max_tokens: int = 1000) -> dict:
+        return self._c.prompts.test(prompt_id, variables, max_tokens=max_tokens)
 
     # --- chat --------------------------------------------------------------
     def chat(self, repo_id: str, text: str, conversation_id: str | None = None) -> str:
@@ -162,6 +197,39 @@ class CodingAgentClient:
     def graph(self, repo_id: str, center: str | None = None, depth: int = 2) -> dict:
         params = {"depth": depth, **({"center": center} if center else {})}
         return self._req("GET", f"/api/repos/{repo_id}/graph", params=params)
+
+    def remember(self, content: str, scope: str = "personal", title: str = "",
+                 tags: list[str] | None = None) -> dict:
+        return self._req("POST", "/api/knowledge/save-response",
+                         json={"scope": scope, "content": content, "title": title,
+                               "tags": tags or []})
+
+    def recall(self, query: str, scopes: list[str] | None = None, k: int = 6) -> list[dict]:
+        return self._req("POST", "/api/knowledge/search",
+                         json={"query": query, "scopes": scopes, "k": k})
+
+    def ingest_docs(self, folder: str, scope: str = "org") -> dict:
+        return self._req("POST", "/api/knowledge/ingest-folder",
+                         json={"scope": scope, "folder": folder})
+
+    def sync_docs(self, connector: str, scope: str = "org", **options) -> dict:
+        return self._req("POST", f"/api/knowledge/sync/{connector}",
+                         json={"scope": scope, "options": options})
+
+    def save_prompt(self, name: str, template: str, category: str = "general",
+                    description: str = "", tags: list[str] | None = None) -> dict:
+        return self._req("POST", "/api/prompts",
+                         json={"name": name, "template": template, "category": category,
+                               "description": description, "tags": tags or []})
+
+    def render_prompt(self, prompt_id: str, variables: dict[str, str]) -> str:
+        return self._req("POST", f"/api/prompts/{prompt_id}/render",
+                         json={"variables": variables})["rendered"]
+
+    def run_prompt(self, prompt_id: str, variables: dict[str, str],
+                   max_tokens: int = 1000) -> dict:
+        return self._req("POST", f"/api/prompts/{prompt_id}/test",
+                         json={"variables": variables, "max_tokens": max_tokens})
 
     def chat(self, repo_id: str, text: str, conversation_id: str | None = None) -> str:
         if conversation_id is None:

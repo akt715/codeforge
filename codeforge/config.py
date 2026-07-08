@@ -41,6 +41,8 @@ EDITABLE_CONNECTOR_FIELDS = frozenset({
     "github_token", "gitlab_token",
     "jira_base_url", "jira_email", "jira_api_token", "linear_api_key",
     "slack_webhook_url", "teams_webhook_url",
+    "confluence_base_url", "confluence_email", "confluence_api_token",
+    "confluence_space_key", "notion_api_key",
 })
 EDITABLE_FIELDS = (EDITABLE_LLM_FIELDS | EDITABLE_BACKEND_FIELDS
                    | EDITABLE_CONNECTOR_FIELDS)
@@ -50,6 +52,7 @@ SECRET_FIELDS = frozenset({
     "anthropic_api_key", "openai_api_key", "neo4j_password",
     "github_token", "gitlab_token", "jira_api_token", "linear_api_key",
     "slack_webhook_url", "teams_webhook_url",
+    "confluence_api_token", "notion_api_key",
 })
 
 # Allowed values for the selectable backends, used to validate runtime edits.
@@ -115,6 +118,11 @@ class Settings(BaseSettings):
     linear_api_key: str = ""
     slack_webhook_url: str = ""
     teams_webhook_url: str = ""
+    confluence_base_url: str = ""          # e.g. https://acme.atlassian.net/wiki
+    confluence_email: str = ""
+    confluence_api_token: str = ""
+    confluence_space_key: str = ""         # default space for knowledge sync
+    notion_api_key: str = ""
     webhook_secret: str = ""               # shared secret for /webhooks/github
 
     # --- server ----------------------------------------------------------

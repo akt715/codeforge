@@ -75,3 +75,26 @@ export interface Snippet {
   path: string; start_line: number; end_line: number; text: string; why: string;
   node_id: string; kind: string; name: string;
 }
+
+export interface KnowledgeEntry {
+  id: string; scope: string; title: string; content: string; tags: string[];
+  source?: Record<string, unknown>; external_id?: string;
+  created_at?: number; updated_at?: number;
+}
+
+export interface KnowledgeHit {
+  id: string; scope: string; title: string; tags: string[]; score: number;
+  excerpt: string; source?: Record<string, unknown>;
+}
+
+export interface Prompt {
+  id: string; name: string; template: string; category: string; description: string;
+  tags: string[]; variables: string[]; version: number; change_note?: string;
+  created_at?: number; updated_at?: number;
+}
+
+export interface Connector {
+  id: string; kind: string; title: string; capabilities: string[];
+  config: { setting: string; secret: boolean; required: boolean; set: boolean }[];
+  sdk_only: boolean; configured: boolean; active: boolean;
+}

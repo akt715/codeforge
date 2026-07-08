@@ -21,8 +21,8 @@ from codeforge.config import (BACKEND_CHOICES, EDITABLE_BACKEND_FIELDS,
 from codeforge.db import Database
 from codeforge.events import EventBus
 from codeforge.ingestion.pipeline import PipelineService
-from codeforge.integrations.base import (create_git_provider, create_issue_tracker,
-                                         create_notifiers)
+from codeforge.integrations.base import (create_doc_connectors, create_git_provider,
+                                         create_issue_tracker, create_notifiers)
 from codeforge.llm.base import available_llm_providers, create_llm
 from codeforge.knowledge import KnowledgeService
 from codeforge.observability import setup_logging
@@ -59,6 +59,7 @@ class Container:
         self.git_provider = create_git_provider(self.settings)
         self.issue_tracker = create_issue_tracker(self.settings)
         self.notifiers = create_notifiers(self.settings)
+        self.doc_connectors = create_doc_connectors(self.settings)
 
         self.workflows = WorkflowEngine(
             db=self.db,
@@ -147,6 +148,7 @@ class Container:
         self.git_provider = create_git_provider(self.settings)
         self.issue_tracker = create_issue_tracker(self.settings)
         self.notifiers = create_notifiers(self.settings)
+        self.doc_connectors = create_doc_connectors(self.settings)
         self.workflows.pr_manager.git_provider = self.git_provider
         save_overrides(self.settings.data_dir, changes)
         return self.connector_catalog()
@@ -155,6 +157,7 @@ class Container:
         from codeforge.integrations.manifest import describe_connectors
         active = {p.name for p in [self.git_provider, self.issue_tracker] if p}
         active |= {n.name for n in self.notifiers}
+        active |= {d.name for d in self.doc_connectors}
         return describe_connectors(self.settings, active)
 
     def set_pending_backend_overrides(self, **changes) -> dict:

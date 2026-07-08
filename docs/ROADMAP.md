@@ -45,7 +45,7 @@ Coverage is scored ● full · ◐ partial/stub · ○ none.
 |---|---|---|
 | Source control connectors | ● | Repo clone/search/release-notes/commit-explain beyond PR creation |
 | Project management | ◐ | Add Azure Boards, ServiceNow; write-back (create/update stories, sprints, estimation) |
-| Documentation connectors | ○ | Confluence, Notion, SharePoint, Drive/OneDrive, PDF ingestion into knowledge stores |
+| Documentation connectors | ◐ | Confluence, Notion, local Markdown/PDF done; add SharePoint, Drive/OneDrive |
 | Communication | ◐ | Add Email, Google Chat; **interactive** approvals (not just fire-and-forget notify) |
 | CI/CD | ○ | GH Actions, Jenkins, Azure Pipelines, GitLab CI, ArgoCD: trigger + monitor + gate |
 | Cloud (GCP/AWS/Azure) | ○ | IaC gen, IAM/cost/resource analysis |
@@ -54,8 +54,8 @@ Coverage is scored ● full · ◐ partial/stub · ○ none.
 | Vector DBs | ◐ | SQLite works; Qdrant is a stub; add Chroma/Pinecone/Milvus/Weaviate/FAISS |
 | Graph DBs | ● | Neo4j done; Memgraph is Bolt-compatible (near-free) |
 | **Per-purpose storage config** | ○ | Memory→PG, RAG→Qdrant, Graph→Neo4j, Cache→Redis — needs a storage *purpose* map |
-| Knowledge management | ◐ | Repo knowledge exists; add org/personal/team stores + "save any AI response to memory" |
-| Prompt management | ○ | Library, templates+variables, versioning/rollback, testing/compare, sharing/approval |
+| Knowledge management | ● | Repo + org/personal/team stores, save-any-response-to-memory, chat citations |
+| Prompt management | ◐ | Library/templates/versioning/rollback/testing done; add compare + sharing/approval |
 | Visual workflow designer | ○ | Drag-and-drop node/edge editor over the existing engine; 18 node types; versioning |
 | Workflow library | ○ | Built-in templates (Build Feature, Fix Bug, Code/Security/Perf Review, …) |
 | Multi-agent system | ◐ | Have 7 agents; add Architect, Security, Perf, DevOps, Data, DB, Cloud, Release; **collaborate via workflow** |
@@ -133,11 +133,17 @@ config/UI; a new connector or document/cache backend is a single registered
 class. (Also fixed: incremental sync now indexes working-tree changes for
 local-path repos, not just commits.)
 
-**Phase 2 — Knowledge & prompts**
-Multi-scope knowledge stores + "save any AI response to memory" · document
-connectors (Confluence, Notion, local Markdown, PDF) into RAG · prompt library
-with templates/variables/versioning/rollback and a source-control-style editor.
-*Exit:* answers cite org docs; prompts are reusable, versioned artifacts.
+**Phase 2 — Knowledge & prompts _(shipped 2026-07-08)_**
+Multi-scope knowledge stores (personal/team/org) + "save any AI response to
+memory" ✅ (`codeforge/knowledge.py`, chat cites `[KB:scope:title]`, save
+button in chat UI) · document connectors ✅ (Confluence + Notion with
+manifests, local Markdown/RST/TXT/PDF folder ingestion; upsert-by-external-id
+so re-syncs update instead of duplicate) · prompt library ✅
+(`codeforge/prompts.py`: {{variable}} templates, immutable version history,
+rollback-as-new-version, live LLM test runs, import/export, editor UI) · SDK
+`remember/recall/ingest_docs/sync_docs/save_prompt/render_prompt/run_prompt` ·
+ADR [0003](adr/0003-knowledge-and-prompts.md). *Exit met:* chat answers cite
+org docs pulled from wikis/folders; prompts are reusable, versioned artifacts.
 
 **Phase 3 — Workflow platform & agents**
 Visual drag-and-drop workflow designer over the current engine (node/edge model,
@@ -165,9 +171,10 @@ is traceable and costed.
 
 ## 5. Recommended next step
 
-Start **Phase 1's storage-purpose abstraction + connector manifest**. It is the
-highest-leverage work: it converts most of the vision's connector/storage list
-from "new subsystems" into "new registry entries," and it is low-risk because
-the registry/factory pattern it generalises is already proven in
-[`container.py`](../codeforge/container.py). Everything in Phases 2–6 gets
-cheaper once these two seams exist.
+Phases 1–2 are shipped. Start **Phase 3: the workflow platform** — a
+node/edge workflow model persisted over the existing 14-state engine, the
+built-in template library, and the specialist agents collaborating through
+workflows. The prompt library (Phase 2) is the natural home for the
+specialist agents' system prompts, and the knowledge stores give every agent
+org context, so Phase 3 composes what already exists rather than adding new
+subsystems.

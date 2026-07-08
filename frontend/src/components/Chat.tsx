@@ -11,10 +11,19 @@ export default function Chat({ repo }: { repo: Repo | null }) {
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const [stage, setStage] = useState("");
+  const [saved, setSaved] = useState<Set<number>>(new Set());
   const bottom = useRef<HTMLDivElement>(null);
 
+  const saveToMemory = async (i: number, content: string) => {
+    try {
+      await api.post("/api/knowledge/save-response",
+        { scope: "personal", content, conversation_id: convoId });
+      setSaved((s) => new Set(s).add(i));
+    } catch (e) { alert(e); }
+  };
+
   useEffect(() => { bottom.current?.scrollIntoView({ behavior: "smooth" }); }, [messages, stage]);
-  useEffect(() => { setConvoId(""); setMessages([]); }, [repo?.id]);
+  useEffect(() => { setConvoId(""); setMessages([]); setSaved(new Set()); }, [repo?.id]);
 
   // While the agent works, stream its real progress (retrieval, tool calls,
   // model turns) from the event bus into the thinking indicator.
@@ -66,7 +75,20 @@ export default function Chat({ repo }: { repo: Repo | null }) {
           {messages.map((m, i) => (
             <div key={i} className={`msg ${m.role}`}>
               {m.role === "assistant"
-                ? <Markdown>{m.content}</Markdown>
+                ? (
+                  <>
+                    <Markdown>{m.content}</Markdown>
+                    {!m.content.startsWith("Error:") && (
+                      <div className="row" style={{ justifyContent: "flex-end", marginTop: 4 }}>
+                        <button className="small" disabled={saved.has(i)}
+                          title="Save this response to your personal knowledge store"
+                          onClick={() => saveToMemory(i, m.content)}>
+                          {saved.has(i) ? "✓ saved to memory" : "Save to memory"}
+                        </button>
+                      </div>
+                    )}
+                  </>
+                )
                 : m.content}
             </div>
           ))}
@@ -83,7 +105,7 @@ export default function Chat({ repo }: { repo: Repo | null }) {
             value={text} onChange={(e) => setText(e.target.value)}
             onKeyDown={(e) => e.key === "Enter" && !busy && send()} />
           <button className="primary" disabled={busy} onClick={send}>Send</button>
-          <button onClick={() => { setConvoId(""); setMessages([]); }}>New</button>
+          <button onClick={() => { setConvoId(""); setMessages([]); setSaved(new Set()); }}>New</button>
         </div>
       </div>
     </div>

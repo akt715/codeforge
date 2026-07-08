@@ -79,6 +79,63 @@ class LLMSettingsUpdate(BaseModel):
         return {k: v for k, v in m.items() if v is not None}
 
 
+class KnowledgeCreate(BaseModel):
+    scope: str = "personal"
+    title: str
+    content: str
+    tags: list[str] = []
+
+
+class KnowledgeSearchBody(BaseModel):
+    query: str
+    scopes: list[str] | None = None
+    k: int = 6
+
+
+class SaveResponseBody(BaseModel):
+    scope: str = "personal"
+    content: str
+    title: str = ""
+    conversation_id: str = ""
+    tags: list[str] = []
+
+
+class IngestFolderBody(BaseModel):
+    scope: str = "org"
+    folder: str
+
+
+class DocSyncBody(BaseModel):
+    scope: str = "org"
+    options: dict[str, str] = {}
+
+
+class PromptCreate(BaseModel):
+    name: str
+    template: str
+    category: str = "general"
+    description: str = ""
+    tags: list[str] = []
+
+
+class PromptUpdate(BaseModel):
+    name: str | None = None
+    template: str | None = None
+    category: str | None = None
+    description: str | None = None
+    tags: list[str] | None = None
+    change_note: str = ""
+
+
+class RollbackBody(BaseModel):
+    version: int
+
+
+class PromptRunBody(BaseModel):
+    variables: dict[str, str] = {}
+    max_tokens: int = 1000
+
+
 class BackendSettingsUpdate(BaseModel):
     graph_backend: str | None = None
     vector_backend: str | None = None
@@ -364,6 +421,157 @@ def create_app(container: Container | None = None) -> FastAPI:
             return c.chat.send(conversation_id, body.text)
         except KeyError as exc:
             raise HTTPException(404, str(exc)) from exc
+
+    # ---------------- knowledge ----------------------------------------------
+    @app.post("/api/knowledge/search", dependencies=dep)
+    def knowledge_search(body: KnowledgeSearchBody) -> list[dict]:
+        try:
+            return c.knowledge.search(body.query, scopes=body.scopes, k=body.k)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @app.post("/api/knowledge/save-response", dependencies=dep, status_code=201)
+    def knowledge_save_response(body: SaveResponseBody) -> dict:
+        """'Save this AI response to memory' — from chat or any client."""
+        try:
+            return c.knowledge.save_message(body.scope, body.content, title=body.title,
+                                            conversation_id=body.conversation_id,
+                                            tags=body.tags or None)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @app.post("/api/knowledge/ingest-folder", dependencies=dep)
+    def knowledge_ingest_folder(body: IngestFolderBody) -> dict:
+        """Index a local folder of Markdown/RST/TXT/PDF documents into a scope."""
+        try:
+            return c.knowledge.ingest_folder(body.scope, body.folder)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @app.post("/api/knowledge/sync/{connector_id}", dependencies=dep)
+    def knowledge_sync(connector_id: str, body: DocSyncBody) -> dict:
+        """Pull pages from a configured document connector (Confluence, Notion)
+        and upsert them into a knowledge scope."""
+        conn = next((d for d in c.doc_connectors if d.name == connector_id), None)
+        if conn is None:
+            raise HTTPException(404, f"document connector '{connector_id}' is not "
+                                     "configured (set its credentials in Settings)")
+        try:
+            docs = conn.fetch(**body.options)
+        except Exception as exc:  # noqa: BLE001 — remote API failures → 502
+            raise HTTPException(502, f"{connector_id} fetch failed: {exc}") from exc
+        try:
+            return c.knowledge.sync_documents(body.scope, docs, connector=connector_id)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @app.post("/api/knowledge", dependencies=dep, status_code=201)
+    def knowledge_add(body: KnowledgeCreate) -> dict:
+        try:
+            return c.knowledge.add(body.scope, body.title, body.content,
+                                   tags=body.tags or None)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @app.get("/api/knowledge/{scope}", dependencies=dep)
+    def knowledge_list(scope: str, limit: int = 200) -> list[dict]:
+        from codeforge.knowledge import SCOPES
+        if scope not in SCOPES:
+            raise HTTPException(422, f"unknown scope '{scope}'; allowed: {list(SCOPES)}")
+        return c.knowledge.list(scope, limit=limit)
+
+    @app.get("/api/knowledge/{scope}/{entry_id}", dependencies=dep)
+    def knowledge_get(scope: str, entry_id: str) -> dict:
+        try:
+            return c.knowledge.get(scope, entry_id)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+    @app.delete("/api/knowledge/{scope}/{entry_id}", dependencies=dep)
+    def knowledge_delete(scope: str, entry_id: str) -> dict:
+        if not c.knowledge.delete(scope, entry_id):
+            raise HTTPException(404, f"knowledge entry {entry_id} not found in {scope}")
+        return {"deleted": entry_id, "scope": scope}
+
+    # ---------------- prompt library ------------------------------------------
+    @app.get("/api/prompts", dependencies=dep)
+    def prompts_list(category: str | None = None) -> list[dict]:
+        return c.prompts.list(category=category)
+
+    @app.post("/api/prompts", dependencies=dep, status_code=201)
+    def prompts_create(body: PromptCreate) -> dict:
+        try:
+            return c.prompts.create(body.name, body.template, category=body.category,
+                                    description=body.description, tags=body.tags)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @app.get("/api/prompts/export", dependencies=dep)
+    def prompts_export() -> list[dict]:
+        return c.prompts.export_bundle()
+
+    @app.post("/api/prompts/import", dependencies=dep)
+    def prompts_import(bundle: list[dict]) -> dict:
+        return c.prompts.import_bundle(bundle)
+
+    @app.get("/api/prompts/{prompt_id}", dependencies=dep)
+    def prompts_get(prompt_id: str) -> dict:
+        try:
+            return c.prompts.get(prompt_id)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+    @app.put("/api/prompts/{prompt_id}", dependencies=dep)
+    def prompts_update(prompt_id: str, body: PromptUpdate) -> dict:
+        try:
+            return c.prompts.update(prompt_id, template=body.template, name=body.name,
+                                    category=body.category, description=body.description,
+                                    tags=body.tags, change_note=body.change_note)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @app.delete("/api/prompts/{prompt_id}", dependencies=dep)
+    def prompts_delete(prompt_id: str) -> dict:
+        try:
+            c.prompts.delete(prompt_id)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        return {"deleted": prompt_id}
+
+    @app.get("/api/prompts/{prompt_id}/versions", dependencies=dep)
+    def prompts_versions(prompt_id: str) -> list[dict]:
+        try:
+            return c.prompts.versions(prompt_id)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+    @app.post("/api/prompts/{prompt_id}/rollback", dependencies=dep)
+    def prompts_rollback(prompt_id: str, body: RollbackBody) -> dict:
+        try:
+            return c.prompts.rollback(prompt_id, body.version)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+    @app.post("/api/prompts/{prompt_id}/render", dependencies=dep)
+    def prompts_render(prompt_id: str, body: PromptRunBody) -> dict:
+        try:
+            return {"rendered": c.prompts.render(prompt_id, body.variables)}
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @app.post("/api/prompts/{prompt_id}/test", dependencies=dep)
+    def prompts_test(prompt_id: str, body: PromptRunBody) -> dict:
+        """Render with the given variables and run against the live LLM."""
+        try:
+            return c.prompts.test(prompt_id, body.variables, max_tokens=body.max_tokens)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
 
     # ---------------- workflows ----------------------------------------------
     @app.post("/api/workflows", dependencies=dep, status_code=201)

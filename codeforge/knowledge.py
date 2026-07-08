@@ -55,7 +55,7 @@ class KnowledgeService:
 
     # ---- entries -----------------------------------------------------------
     def add(self, scope: str, title: str, content: str, tags: list[str] | None = None,
-            source: dict[str, Any] | None = None) -> dict:
+            source: dict[str, Any] | None = None, external_id: str = "") -> dict:
         if scope not in SCOPES:
             raise ValueError(f"unknown scope {scope!r}; allowed: {list(SCOPES)}")
         if not title.strip() or not content.strip():
@@ -65,7 +65,8 @@ class KnowledgeService:
         chunk_ids = [f"{kid}#c{i}" for i in range(len(chunks))]
         doc = self.store.put(scope, kid, {
             "scope": scope, "title": title, "content": content,
-            "tags": tags or [], "source": source or {}, "chunk_ids": chunk_ids})
+            "tags": tags or [], "source": source or {}, "chunk_ids": chunk_ids,
+            "external_id": external_id})
         texts = [f"{title}\n{c}" for c in chunks]
         vecs = self.embedder.embed(texts)
         self.vectors.upsert(_vector_repo(scope),
@@ -95,6 +96,42 @@ class KnowledgeService:
         return self.add(scope, title, content, tags=tags or ["saved-response"],
                         source={"type": "chat", "conversation_id": conversation_id,
                                 "saved_at": time.time()})
+
+    # ---- external document sync ---------------------------------------------
+    def upsert_external(self, scope: str, external_id: str, title: str, content: str,
+                        tags: list[str] | None = None,
+                        source: dict[str, Any] | None = None) -> tuple[dict, str]:
+        """Insert or refresh a document identified by its external system id.
+        Returns (doc, 'added'|'updated'|'unchanged')."""
+        existing = self.store.find(scope, filters={"external_id": external_id}, limit=1)
+        if existing:
+            old = existing[0]
+            if old.get("title") == title and old.get("content") == content:
+                return old, "unchanged"
+            self.vectors.delete(_vector_repo(scope), old.get("chunk_ids", []))
+            self.store.delete(scope, old["id"])
+            doc = self.add(scope, title, content, tags=tags or old.get("tags"),
+                           source=source, external_id=external_id)
+            return doc, "updated"
+        doc = self.add(scope, title, content, tags=tags, source=source,
+                       external_id=external_id)
+        return doc, "added"
+
+    def sync_documents(self, scope: str, docs: list[dict], connector: str) -> dict:
+        """Upsert a batch of connector-fetched pages ({external_id, title,
+        content, url}) into `scope`. Pages with empty content are skipped."""
+        counts = {"added": 0, "updated": 0, "unchanged": 0, "skipped": 0}
+        for page in docs:
+            if not (page.get("external_id") and str(page.get("content", "")).strip()):
+                counts["skipped"] += 1
+                continue
+            _, outcome = self.upsert_external(
+                scope, page["external_id"], page.get("title") or page["external_id"],
+                page["content"], tags=[connector],
+                source={"type": connector, "url": page.get("url", ""),
+                        "synced_at": time.time()})
+            counts[outcome] += 1
+        return {"scope": scope, "connector": connector, "total": len(docs), **counts}
 
     # ---- search --------------------------------------------------------------
     def search(self, query: str, scopes: list[str] | None = None, k: int = 6) -> list[dict]:
@@ -152,8 +189,9 @@ class KnowledgeService:
                     continue
                 if not text.strip():
                     continue
-                self.add(scope, title=rel, content=text,
-                         tags=["ingested"], source={"type": "file", "path": str(full)})
+                self.upsert_external(scope, f"file:{full}", title=rel, content=text,
+                                     tags=["ingested"],
+                                     source={"type": "file", "path": str(full)})
                 added.append(rel)
         return {"scope": scope, "folder": str(root),
                 "added": len(added), "files": added[:100], "skipped": skipped[:20]}

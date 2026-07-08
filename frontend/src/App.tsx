@@ -7,6 +7,8 @@ import Files from "./components/Files";
 import Chat from "./components/Chat";
 import Workflows from "./components/Workflows";
 import Search from "./components/Search";
+import Knowledge from "./components/Knowledge";
+import Prompts from "./components/Prompts";
 import Logs from "./components/Logs";
 import Settings from "./components/Settings";
 
@@ -18,6 +20,8 @@ const PAGES = [
   ["search", "Search"],
   ["chat", "Agent Chat"],
   ["workflows", "Workflows"],
+  ["knowledge", "Knowledge"],
+  ["prompts", "Prompt Library"],
   ["logs", "Logs"],
   ["settings", "Settings"],
 ] as const;
@@ -71,6 +75,8 @@ export default function App() {
         {page === "search" && <Search repo={repo} />}
         {page === "chat" && <Chat repo={repo} />}
         {page === "workflows" && <Workflows repo={repo} />}
+        {page === "knowledge" && <Knowledge />}
+        {page === "prompts" && <Prompts />}
         {page === "logs" && <Logs />}
         {page === "settings" && <Settings />}
       </div>

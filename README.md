@@ -45,6 +45,16 @@ wf = agent.plan(repo["id"], "Fix ticket ABC-123")   # blocks until the plan gate
 wf = agent.approve_plan(wf["id"])                    # edit → validate → review → diff gate
 wf = agent.approve_diff(wf["id"])                    # commit → PR draft → PR gate
 wf = agent.raise_pr(wf["id"])                        # push branch + open the PR
+
+# knowledge & memory (personal / team / org scopes; chat cites [KB:scope:title])
+agent.remember("Deploys use blue/green.", scope="team", title="Deploy notes")
+agent.recall("how do we deploy?")                    # semantic search across scopes
+agent.ingest_docs("~/company-docs", scope="org")     # Markdown/RST/TXT/PDF folders
+agent.sync_docs("confluence", scope="org")           # or "notion" — upserts by page id
+
+# prompt library (versioned {{variable}} templates)
+p = agent.save_prompt("Explainer", "Explain {{topic}} to a new engineer.")
+agent.run_prompt(p["id"], {"topic": "the event bus"})  # render + live LLM test
 ```
 
 `CodingAgentClient` mirrors the same surface over HTTP, so switching from in-process to a
@@ -77,7 +87,10 @@ codeforge/
 ├── agents/           # retriever, planner, generator, validator, reviewer,
 │                     # pr_manager, chat, executor (isolated git workspaces)
 ├── orchestrator/     # workflow state machine with approval gates + crash recovery
-├── integrations/     # GitHub/GitLab, Jira/Linear, Slack/Teams webhooks
+├── integrations/     # GitHub/GitLab, Jira/Linear, Slack/Teams, Confluence/Notion
+├── storage/          # DocumentStore/CacheStore + purpose router (ADR 0002)
+├── knowledge.py      # personal/team/org knowledge stores + doc ingestion (ADR 0003)
+├── prompts.py        # versioned prompt library with rollback + LLM test runs
 └── api/              # FastAPI app; UI consumes only these endpoints
 ```
 
@@ -122,7 +135,9 @@ Interactive docs at `http://127.0.0.1:8100/docs` once the server is up. Highligh
 - `POST /api/repos/{id}/search` → hybrid graph+vector retrieval
 - `GET  /api/repos/{id}/graph` → subgraph for visualization
 - `POST /api/workflows` → start an agent workflow; `POST /api/workflows/{id}/approve-*`
-- `POST /api/conversations` + `/messages` → repo-aware chat
+- `POST /api/conversations` + `/messages` → repo-aware chat (cites knowledge entries)
+- `POST /api/knowledge` + `/search`, `/save-response`, `/ingest-folder`, `/sync/{connector}`
+- `GET/POST /api/prompts` + `/{id}/versions`, `/rollback`, `/render`, `/test`, export/import
 - `GET  /api/events`, `/api/logs`, `/api/metrics`, `/metrics` (Prometheus)
 - `POST /webhooks/github` → auto-triggers incremental re-index on push
 
