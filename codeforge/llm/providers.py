@@ -1,4 +1,4 @@
-"""Built-in LLM providers: Anthropic, OpenAI, Bridge (VS Code), Mock (offline)."""
+"""Built-in LLM providers: Anthropic, OpenAI, Bridge/Codex (VS Code), Mock (offline)."""
 
 from __future__ import annotations
 
@@ -12,6 +12,11 @@ from codeforge.llm.base import LLMProvider, register_llm, with_retries
 @register_llm("anthropic")
 class AnthropicProvider(LLMProvider):
     name = "anthropic"
+    # Current Anthropic model IDs, offered as suggestions in the settings UI.
+    known_models = [
+        "claude-opus-4-8", "claude-sonnet-5", "claude-haiku-4-5",
+        "claude-opus-4-7", "claude-sonnet-4-6", "claude-fable-5",
+    ]
 
     def __init__(self, settings=None):
         self.api_key = settings.anthropic_api_key
@@ -37,6 +42,9 @@ class AnthropicProvider(LLMProvider):
 @register_llm("openai")
 class OpenAIProvider(LLMProvider):
     name = "openai"
+    known_models = [
+        "gpt-4o", "gpt-4o-mini", "gpt-4.1", "gpt-4.1-mini", "o3", "o3-mini",
+    ]
 
     def __init__(self, settings=None):
         self.api_key = settings.openai_api_key
@@ -58,6 +66,40 @@ class OpenAIProvider(LLMProvider):
         return with_retries(call)
 
 
+@register_llm("codex")
+class CodexProvider(LLMProvider):
+    """VS Code Codex Bridge: route through the signed-in Codex extension/CLI."""
+
+    name = "codex"
+    known_models = ["codex"]
+
+    def __init__(self, settings=None):
+        self.base_url = (settings.bridge_url or "http://localhost:3999").rstrip("/")
+        self.model = settings.llm_model or "codex"
+        if self.model == "claude-sonnet-5":
+            self.model = "codex"
+        elif not self.model.startswith("codex"):
+            self.model = f"codex:{self.model}"
+
+    @staticmethod
+    def _flatten(messages: list[dict[str, str]]) -> list[dict[str, str]]:
+        return BridgeProvider._flatten(messages)
+
+    def complete(self, system, messages, max_tokens=4096, temperature=0.2) -> str:
+        def call() -> str:
+            resp = httpx.post(
+                f"{self.base_url}/v1/messages",
+                headers={"anthropic-version": "2023-06-01"},
+                json={"model": self.model, "max_tokens": max_tokens,
+                      "system": system, "messages": self._flatten(messages)},
+                timeout=300,
+            )
+            resp.raise_for_status()
+            blocks = resp.json().get("content", [])
+            return "".join(b["text"] for b in blocks if b.get("type") == "text")
+        return with_retries(call)
+
+
 @register_llm("bridge")
 class BridgeProvider(LLMProvider):
     """VS Code Claude Bridge: Anthropic Messages shape on localhost, no API key.
@@ -70,6 +112,10 @@ class BridgeProvider(LLMProvider):
     """
 
     name = "bridge"
+    known_models = [
+        "claude-opus-4-8", "claude-sonnet-5", "claude-haiku-4-5",
+        "claude-opus-4-7", "claude-sonnet-4-6", "claude-fable-5",
+    ]
 
     def __init__(self, settings=None):
         self.base_url = (settings.bridge_url or "http://localhost:3999").rstrip("/")
@@ -110,6 +156,7 @@ class MockProvider(LLMProvider):
     """
 
     name = "mock"
+    known_models = ["mock"]
 
     def __init__(self, settings=None):
         self.settings = settings

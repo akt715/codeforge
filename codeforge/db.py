@@ -63,6 +63,7 @@ CREATE TABLE IF NOT EXISTS workflows (
     branch TEXT,
     error TEXT,
     attempts INTEGER DEFAULT 0,
+    context_sources_json TEXT,
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL
 );
@@ -105,6 +106,13 @@ CREATE TABLE IF NOT EXISTS kv_settings (
 );
 """
 
+# Columns added after a table's original CREATE TABLE shipped. `CREATE TABLE
+# IF NOT EXISTS` only guards table creation, not column additions, so an
+# existing DB file needs an explicit (idempotent) ALTER TABLE.
+_ADDED_COLUMNS = [
+    ("workflows", "context_sources_json", "TEXT"),
+]
+
 
 class Database:
     """Thread-safe SQLite wrapper (WAL mode, one connection per thread)."""
@@ -118,6 +126,11 @@ class Database:
         with self._init_lock:
             conn = self.conn()
             conn.executescript(SCHEMA)
+            for table, col, coltype in _ADDED_COLUMNS:
+                try:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {coltype}")
+                except sqlite3.OperationalError:
+                    pass  # column already exists
             conn.commit()
 
     def conn(self) -> sqlite3.Connection:

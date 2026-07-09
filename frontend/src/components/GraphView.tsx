@@ -1,11 +1,22 @@
 import { useEffect, useRef, useState } from "react";
 import { api, GraphData, Repo } from "../api";
 
-const KIND_COLORS: Record<string, string> = {
-  Repository: "#f778ba", Folder: "#8b949e", File: "#58a6ff", Class: "#bc8cff",
-  Interface: "#d2a8ff", Function: "#3fb950", Method: "#56d364", Variable: "#d29922",
-  ExternalModule: "#484f58",
+/* Node colors come from the theme's CSS variables so the canvas matches
+   light and dark mode; kinds without a semantic hue reuse neutral tokens. */
+const KIND_VARS: Record<string, string> = {
+  Repository: "--cyan", Folder: "--muted", File: "--primary", Class: "--purple",
+  Interface: "--purple", Function: "--green", Method: "--green",
+  Variable: "--yellow", ExternalModule: "--divider",
 };
+
+function themeColors(el: HTMLElement) {
+  const style = getComputedStyle(el);
+  const v = (name: string) => style.getPropertyValue(name).trim();
+  return {
+    kind: (kind: string) => v(KIND_VARS[kind] ?? "--muted") || "#94A3B8",
+    edge: v("--border"), edgeSoft: v("--divider"), label: v("--fg2"),
+  };
+}
 
 interface SimNode { id: string; kind: string; name: string; x: number; y: number;
   vx: number; vy: number; }
@@ -62,19 +73,22 @@ export default function GraphView({ repo }: { repo: Repo | null }) {
       }
       for (const n of nodes) { n.x += n.vx; n.y += n.vy; }
 
+      const theme = themeColors(canvas);
       ctx.clearRect(0, 0, W, H);
       ctx.lineWidth = 1;
       for (const e of edges) {
         const s = byId.get(e.src)!, t = byId.get(e.dst)!;
-        ctx.strokeStyle = e.kind === "CONTAINS" ? "#21262d" : "#30363d88";
+        ctx.strokeStyle = e.kind === "CONTAINS" ? theme.edge : theme.edgeSoft;
+        ctx.globalAlpha = e.kind === "CONTAINS" ? 1 : 0.55;
         ctx.beginPath(); ctx.moveTo(s.x, s.y); ctx.lineTo(t.x, t.y); ctx.stroke();
       }
+      ctx.globalAlpha = 1;
       for (const n of nodes) {
         const r = n.kind === "Repository" ? 14 : n.kind === "File" ? 9 : 6;
-        ctx.fillStyle = KIND_COLORS[n.kind] ?? "#8b949e";
+        ctx.fillStyle = theme.kind(n.kind);
         ctx.beginPath(); ctx.arc(n.x, n.y, r, 0, Math.PI * 2); ctx.fill();
         if (["Repository", "File", "Class"].includes(n.kind) || nodes.length < 60) {
-          ctx.fillStyle = "#8b949e"; ctx.font = "18px monospace";
+          ctx.fillStyle = theme.label; ctx.font = "18px monospace";
           ctx.fillText(n.name.slice(0, 24), n.x + r + 4, n.y + 5);
         }
       }
@@ -104,8 +118,9 @@ export default function GraphView({ repo }: { repo: Repo | null }) {
         <span className="muted small">{data?.nodes.length ?? 0} nodes · {data?.edges.length ?? 0} edges</span>
       </div>
       <div className="row" style={{ gap: 10, marginBottom: 8 }}>
-        {Object.entries(KIND_COLORS).map(([kind, color]) => (
-          <span key={kind} className="small" style={{ color }}>&#9679; {kind}</span>
+        {Object.entries(KIND_VARS).map(([kind, cssVar]) => (
+          <span key={kind} className="small" style={{ color: `var(${cssVar})` }}>
+            &#9679; {kind}</span>
         ))}
       </div>
       <canvas ref={canvasRef} className="graph" onClick={onClick} />

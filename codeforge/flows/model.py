@@ -86,6 +86,24 @@ def topological_order(nodes: list[dict], edges: list[dict]) -> list[str]:
     return order
 
 
+CONTEXT_KINDS = ("repo", "kb_scope", "note", "doc")
+
+
+def validate_context(context: list[dict]) -> None:
+    """Workflow-level context sources: the same shape ContextAggregator
+    consumes — {kind, ref, enabled?, priority?, label?, origin?, url?}."""
+    if not isinstance(context, list):
+        raise ValueError("context must be a list of source objects")
+    for src in context:
+        if not isinstance(src, dict):
+            raise ValueError("each context source must be an object")
+        if src.get("kind") not in CONTEXT_KINDS:
+            raise ValueError(f"unknown context source kind {src.get('kind')!r}; "
+                             f"allowed: {list(CONTEXT_KINDS)}")
+        if not str(src.get("ref", "")).strip():
+            raise ValueError(f"context source ({src['kind']}) needs a ref")
+
+
 def validate_definition(nodes: list[dict], edges: list[dict]) -> None:
     from codeforge.flows.nodes import NODE_SPECS
     if not nodes:
@@ -93,6 +111,8 @@ def validate_definition(nodes: list[dict], edges: list[dict]) -> None:
     ids = [n.get("id", "") for n in nodes]
     if len(set(ids)) != len(ids) or not all(ids):
         raise ValueError("node ids must be unique and non-empty")
+    if "flow" in ids:
+        raise ValueError("node id 'flow' is reserved for workflow-level context")
     for n in nodes:
         if n.get("type") not in NODE_SPECS:
             raise ValueError(f"unknown node type {n.get('type')!r} (node {n['id']})")
@@ -119,27 +139,33 @@ class FlowStore:
         self.store = store
 
     def create(self, name: str, nodes: list[dict], edges: list[dict],
-               description: str = "", tags: list[str] | None = None) -> dict:
+               description: str = "", tags: list[str] | None = None,
+               context: list[dict] | None = None) -> dict:
         if not name.strip():
             raise ValueError("flow name is required")
         validate_definition(nodes, edges)
+        validate_context(context or [])
         fid = uuid.uuid4().hex[:12]
         return self._write(fid, name=name, description=description, tags=tags or [],
-                           nodes=nodes, edges=edges, version=1, change_note="created")
+                           nodes=nodes, edges=edges, context=context or [],
+                           version=1, change_note="created")
 
     def update(self, flow_id: str, name: str | None = None, nodes: list[dict] | None = None,
                edges: list[dict] | None = None, description: str | None = None,
-               tags: list[str] | None = None, change_note: str = "") -> dict:
+               tags: list[str] | None = None, context: list[dict] | None = None,
+               change_note: str = "") -> dict:
         head = self.get(flow_id)
         nodes = nodes if nodes is not None else head["nodes"]
         edges = edges if edges is not None else head["edges"]
+        context = context if context is not None else head.get("context", [])
         validate_definition(nodes, edges)
+        validate_context(context)
         return self._write(
             flow_id,
             name=name if name is not None else head["name"],
             description=description if description is not None else head["description"],
             tags=tags if tags is not None else head["tags"],
-            nodes=nodes, edges=edges,
+            nodes=nodes, edges=edges, context=context,
             version=head["version"] + 1,
             change_note=change_note or "edited")
 
@@ -178,4 +204,5 @@ class FlowStore:
             raise KeyError(f"flow {flow_id} has no version {version}")
         return self.update(flow_id, name=snapshot["name"], nodes=snapshot["nodes"],
                            edges=snapshot["edges"], description=snapshot["description"],
-                           tags=snapshot["tags"], change_note=f"rollback to v{version}")
+                           tags=snapshot["tags"], context=snapshot.get("context", []),
+                           change_note=f"rollback to v{version}")

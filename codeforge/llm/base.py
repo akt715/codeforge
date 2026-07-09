@@ -112,6 +112,16 @@ def available_llm_providers() -> list[str]:
     return sorted(_PROVIDERS)
 
 
+def known_models_by_provider() -> dict[str, list[str]]:
+    """Suggested model IDs per registered provider, for the settings UI.
+
+    Each provider class exposes its own `known_models`; the model field
+    itself stays free-text since new IDs ship faster than this list.
+    """
+    import codeforge.llm.providers  # noqa: F401 — registers built-ins
+    return {name: list(getattr(cls, "known_models", [])) for name, cls in _PROVIDERS.items()}
+
+
 def create_llm(settings) -> LLMProvider:
     import codeforge.llm.providers  # noqa: F401 — registers built-ins
     name = settings.llm_provider

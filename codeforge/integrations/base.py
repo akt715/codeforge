@@ -107,6 +107,17 @@ def create_git_provider(settings) -> GitProvider | None:
     return None
 
 
+def github_provider_for(settings):
+    """GitHub provider for repo-scoped browsing (issues/PRs/labels/milestones/
+    releases). Separate from create_git_provider: that picks ONE provider for
+    PR creation, while browsing specifically needs GitHub regardless of which
+    provider is active."""
+    _load_builtins()
+    if settings.github_token:
+        return _GIT["github"](settings=settings)
+    return None
+
+
 def create_issue_tracker(settings) -> IssueTracker | None:
     _load_builtins()
     if settings.jira_base_url and settings.jira_api_token:

@@ -22,7 +22,9 @@ def _slug(repo_url: str) -> str:
 @register_git_provider("github")
 @connector(ConnectorManifest(
     id="github", kind="git", title="GitHub",
-    capabilities=("create_pull_request", "get_issue", "repo_slug"),
+    capabilities=("create_pull_request", "get_issue", "repo_slug",
+                  "list_issues", "list_pull_requests", "list_labels",
+                  "list_milestones", "list_releases"),
     config=(ConfigField("github_token", secret=True),)))
 class GitHubProvider(GitProvider):
     name = "github"
@@ -62,6 +64,67 @@ class GitHubProvider(GitProvider):
         return {"key": f"#{number}", "title": data.get("title", ""),
                 "description": data.get("body") or "", "status": data.get("state", ""),
                 "url": data.get("html_url", "")}
+
+    def _get_list(self, slug: str, path: str, params: dict) -> list[dict]:
+        resp = httpx.get(f"{self.api}/repos/{slug}/{path}", headers=self._headers(),
+                         params=params, timeout=30)
+        resp.raise_for_status()
+        return resp.json()
+
+    def list_issues(self, repo_url: str, state: str = "open", labels: str = "",
+                    limit: int = 30) -> list[dict]:
+        slug = self.repo_slug(repo_url)
+        params = {"state": state, "per_page": min(limit, 100)}
+        if labels:
+            params["labels"] = labels
+        data = self._get_list(slug, "issues", params)
+        # GitHub's /issues endpoint returns PRs too — a PR is an issue with a
+        # `pull_request` key; drop those so this is issues-only.
+        return [{"number": i["number"], "title": i.get("title", ""),
+                 "state": i.get("state", ""), "url": i.get("html_url", ""),
+                 "labels": [lb["name"] for lb in i.get("labels", [])],
+                 "author": (i.get("user") or {}).get("login", ""),
+                 "comments": i.get("comments", 0),
+                 "created_at": i.get("created_at", "")}
+                for i in data if "pull_request" not in i][:limit]
+
+    def list_pull_requests(self, repo_url: str, state: str = "open",
+                           limit: int = 30) -> list[dict]:
+        slug = self.repo_slug(repo_url)
+        data = self._get_list(slug, "pulls", {"state": state, "per_page": min(limit, 100)})
+        return [{"number": p["number"], "title": p.get("title", ""),
+                 "state": p.get("state", ""), "url": p.get("html_url", ""),
+                 "author": (p.get("user") or {}).get("login", ""),
+                 "head": (p.get("head") or {}).get("ref", ""),
+                 "base": (p.get("base") or {}).get("ref", ""),
+                 "draft": p.get("draft", False),
+                 "created_at": p.get("created_at", "")} for p in data][:limit]
+
+    def list_labels(self, repo_url: str, limit: int = 100) -> list[dict]:
+        slug = self.repo_slug(repo_url)
+        data = self._get_list(slug, "labels", {"per_page": min(limit, 100)})
+        return [{"name": lb["name"], "color": lb.get("color", ""),
+                 "description": lb.get("description") or ""} for lb in data][:limit]
+
+    def list_milestones(self, repo_url: str, state: str = "open",
+                        limit: int = 50) -> list[dict]:
+        slug = self.repo_slug(repo_url)
+        data = self._get_list(slug, "milestones", {"state": state,
+                                                   "per_page": min(limit, 100)})
+        return [{"number": m["number"], "title": m.get("title", ""),
+                 "state": m.get("state", ""), "url": m.get("html_url", ""),
+                 "open_issues": m.get("open_issues", 0),
+                 "closed_issues": m.get("closed_issues", 0),
+                 "due_on": m.get("due_on") or ""} for m in data][:limit]
+
+    def list_releases(self, repo_url: str, limit: int = 20) -> list[dict]:
+        slug = self.repo_slug(repo_url)
+        data = self._get_list(slug, "releases", {"per_page": min(limit, 100)})
+        return [{"tag": r.get("tag_name", ""), "name": r.get("name") or "",
+                 "url": r.get("html_url", ""), "draft": r.get("draft", False),
+                 "prerelease": r.get("prerelease", False),
+                 "published_at": r.get("published_at") or "",
+                 "notes": (r.get("body") or "")[:2000]} for r in data][:limit]
 
 
 @register_git_provider("gitlab")

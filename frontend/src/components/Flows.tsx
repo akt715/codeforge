@@ -1,19 +1,47 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { api, FlowDef, FlowEdge, FlowNode, FlowRun, FlowTemplate, NodeType } from "../api";
+import { api, BusEvent, ContextConfig, ContextSource, FlowDef, FlowEdge, FlowNode,
+  FlowRun, FlowTemplate, NodeType, NodeTypeField, Repo, ResolveResult,
+  Workflow } from "../api";
+import FlowCanvas, { CanvasHandle, NodeMeta } from "./FlowCanvas";
+import { CommandPalette, ContextMenu, EmptyState, Icon, MenuItem, Modal,
+  PaletteAction, Skeleton, toast, useLocalStorage } from "./ui";
+import WorkflowDetail, { WF_STATE_BADGE } from "./WorkflowDetail";
 
-/* Workflow Studio: flow list + template gallery, a drag-and-drop designer over
-   the node/edge model, and a live run monitor with approval gates.
-   All logic lives server-side; this file only edits and displays the graph. */
+/* Workflow Studio: flow list + template gallery, a zoomable drag-and-drop
+   designer (undo/redo, multi-select, command palette, smart paste), a live
+   run monitor with approval gates, and the code change console. All business
+   logic lives server-side. */
 
 type View = { kind: "list" } | { kind: "edit"; flowId: string }
-  | { kind: "run"; runId: string };
+  | { kind: "run"; runId: string } | { kind: "workflow"; workflowId: string };
 
 const CATEGORY_ORDER = ["flow", "agent", "code", "knowledge", "connector"];
+
+const CATEGORY_ICONS: Record<string, string> = {
+  flow: "zap", agent: "cpu", code: "code", knowledge: "book", connector: "link",
+};
+const TYPE_ICONS: Record<string, string> = {
+  start: "play", end: "flag", approval: "user-check", condition: "git-branch",
+  transform: "terminal", delay: "clock", ticket_fetch: "tag", ticket_comment: "message",
+  github_issues: "github", github_issue_fetch: "github", notify: "bell",
+  webhook: "globe", context_gather: "layout", kb_search: "search", kb_save: "bookmark",
+  prompt: "terminal", code_search: "search", coding_workflow: "code",
+};
 
 const statusBadge: Record<string, string> = {
   completed: "green", running: "blue", waiting_approval: "yellow",
   failed: "red", rejected: "red", cancelled: "",
 };
+
+const JSON_FIELDS = new Set(["sources", "variables", "payload"]);
+
+function metaFor(nodeTypes: NodeType[]): (type: string) => NodeMeta {
+  return (type) => {
+    const t = nodeTypes.find((x) => x.type === type);
+    return { icon: TYPE_ICONS[type] ?? CATEGORY_ICONS[t?.category ?? ""] ?? "box",
+             title: t?.title ?? type };
+  };
+}
 
 export default function Flows() {
   const [view, setView] = useState<View>({ kind: "list" });
@@ -29,23 +57,43 @@ export default function Flows() {
       onRun={(runId) => setView({ kind: "run", runId })} />;
   if (view.kind === "run")
     return <RunMonitor runId={view.runId} nodeTypes={nodeTypes}
-      onBack={() => setView({ kind: "list" })} />;
+      onBack={() => setView({ kind: "list" })}
+      onRun={(runId) => setView({ kind: "run", runId })} />;
+  if (view.kind === "workflow")
+    return (
+      <div>
+        <div className="row" style={{ marginBottom: 10 }}>
+          <button onClick={() => setView({ kind: "list" })}>
+            <Icon name="arrow-left" /> Back</button>
+          <h1 style={{ margin: 0 }}>Code change</h1>
+        </div>
+        <WorkflowDetail workflowId={view.workflowId}
+          onRestarted={(id) => setView({ kind: "workflow", workflowId: id })} />
+      </div>
+    );
   return <FlowList onEdit={(id) => setView({ kind: "edit", flowId: id })}
-    onRun={(runId) => setView({ kind: "run", runId })} />;
+    onRun={(runId) => setView({ kind: "run", runId })}
+    onWorkflow={(id) => setView({ kind: "workflow", workflowId: id })} />;
 }
 
-/* ---------------- list + templates + runs ---------------- */
+/* ================= list + templates + runs ================= */
 
-function FlowList({ onEdit, onRun }: {
+function FlowList({ onEdit, onRun, onWorkflow }: {
   onEdit: (flowId: string) => void; onRun: (runId: string) => void;
+  onWorkflow: (workflowId: string) => void;
 }) {
   const [flows, setFlows] = useState<FlowDef[]>([]);
   const [templates, setTemplates] = useState<FlowTemplate[]>([]);
   const [runs, setRuns] = useState<FlowRun[]>([]);
+  const [workflows, setWorkflows] = useState<Workflow[]>([]);
+  const [loaded, setLoaded] = useState(false);
+  const [query, setQuery] = useState("");
 
   const refresh = () => {
-    api.get<FlowDef[]>("/api/flows").then(setFlows).catch(() => {});
+    api.get<FlowDef[]>("/api/flows").then((f) => { setFlows(f); setLoaded(true); })
+      .catch(() => setLoaded(true));
     api.get<FlowRun[]>("/api/flow-runs").then(setRuns).catch(() => {});
+    api.get<Workflow[]>("/api/workflows").then(setWorkflows).catch(() => {});
   };
   useEffect(() => {
     refresh();
@@ -57,184 +105,534 @@ function FlowList({ onEdit, onRun }: {
   const install = async (tid: string) => {
     try {
       const flow = await api.post<FlowDef>(`/api/flows/library/${tid}/install`);
+      toast("Template installed — it's yours to edit now.", "success");
       onEdit(flow.id);
-    } catch (e) { alert(e); }
+    } catch (e) { toast(e, "error"); }
   };
 
   const create = async () => {
     try {
       const flow = await api.post<FlowDef>("/api/flows", {
         name: "New workflow",
-        nodes: [{ id: "start", type: "start", label: "Start", x: 60, y: 200, config: {} },
-                { id: "end", type: "end", label: "End", x: 460, y: 200, config: {} }],
+        nodes: [{ id: "start", type: "start", label: "Start", x: 80, y: 220, config: {} },
+                { id: "end", type: "end", label: "End", x: 520, y: 220, config: {} }],
         edges: [{ source: "start", target: "end" }],
       });
       onEdit(flow.id);
-    } catch (e) { alert(e); }
+    } catch (e) { toast(e, "error"); }
   };
 
   const remove = async (f: FlowDef) => {
     if (!confirm(`Delete workflow "${f.name}" and its history?`)) return;
-    try { await api.del(`/api/flows/${f.id}`); refresh(); } catch (e) { alert(e); }
+    try { await api.del(`/api/flows/${f.id}`); toast(`Deleted "${f.name}"`); refresh(); }
+    catch (e) { toast(e, "error"); }
   };
+
+  const q = query.trim().toLowerCase();
+  const shownFlows = flows.filter((f) => !q || f.name.toLowerCase().includes(q)
+    || (f.description ?? "").toLowerCase().includes(q));
+  const shownTemplates = templates.filter((t) => !q || t.name.toLowerCase().includes(q)
+    || t.description.toLowerCase().includes(q));
 
   return (
     <div>
       <div className="row spread">
-        <h1>Workflow Studio</h1>
-        <button className="primary" onClick={create}>+ New workflow</button>
+        <h1 style={{ margin: 0 }}>Workflow Studio</h1>
+        <div className="row">
+          <div className="search-box">
+            <Icon name="search" size={13} />
+            <input placeholder="Search workflows…" value={query}
+              onChange={(e) => setQuery(e.target.value)} />
+          </div>
+          <button className="primary" onClick={create}>
+            <Icon name="plus" /> New workflow</button>
+        </div>
       </div>
 
-      {flows.length > 0 && <>
+      {!loaded && (
+        <div className="grid cols3" style={{ marginTop: 16 }}>
+          {[0, 1, 2].map((i) => (
+            <div key={i} className="card">
+              <Skeleton h={16} w="60%" /><Skeleton h={12} style={{ margin: "10px 0" }} />
+              <Skeleton h={28} w={120} />
+            </div>
+          ))}
+        </div>
+      )}
+
+      {loaded && flows.length === 0 && !q && (
+        <EmptyState icon="git-branch" title="No workflows yet"
+          actions={<>
+            <button className="primary" onClick={create}><Icon name="plus" /> New workflow</button>
+          </>}>
+          Build automations visually — fetch a ticket, gather context, run the
+          coding engine, notify the team. Start from scratch or install a
+          template below.
+        </EmptyState>
+      )}
+
+      {shownFlows.length > 0 && <>
         <h2>Your workflows</h2>
         <div className="grid cols3">
-          {flows.map((f) => (
-            <div key={f.id} className="card">
+          {shownFlows.map((f) => (
+            <div key={f.id} className="card hoverable" onClick={() => onEdit(f.id)}>
               <div className="row spread">
-                <strong>{f.name}</strong>
+                <span className="row" style={{ gap: 8 }}>
+                  <span className="tile-icon"><Icon name="git-branch" /></span>
+                  <strong>{f.name}</strong>
+                </span>
                 <span className="badge blue">v{f.version}</span>
               </div>
-              <div className="small muted" style={{ margin: "6px 0" }}>
+              <div className="small muted" style={{ margin: "8px 0" }}>
                 {f.description || `${f.node_count} node(s)`}
               </div>
-              <div className="row">
-                <button className="primary" onClick={() => onEdit(f.id)}>Open</button>
-                <button onClick={() => remove(f)}>Delete</button>
+              <div className="row spread">
+                <span className="small muted">{f.node_count} nodes</span>
+                <button className="ghost danger" title="delete"
+                  onClick={(e) => { e.stopPropagation(); remove(f); }}>
+                  <Icon name="trash" /></button>
               </div>
             </div>
           ))}
         </div>
       </>}
 
-      <h2>Template library</h2>
-      <div className="grid cols3">
-        {templates.map((t) => (
-          <div key={t.id} className="card">
-            <strong>{t.name}</strong>
-            <div className="small muted" style={{ margin: "6px 0" }}>{t.description}</div>
-            <div className="row spread">
-              <span className="small muted">
-                inputs: {t.inputs.join(", ") || "none"} · {t.node_count} nodes
-              </span>
-              <button onClick={() => install(t.id)}>Install</button>
+      {shownTemplates.length > 0 && <>
+        <h2>Template library</h2>
+        <div className="grid cols3">
+          {shownTemplates.map((t) => (
+            <div key={t.id} className="card">
+              <div className="row" style={{ gap: 8 }}>
+                <span className="tile-icon alt"><Icon name="zap" /></span>
+                <strong>{t.name}</strong>
+              </div>
+              <div className="small muted" style={{ margin: "8px 0" }}>{t.description}</div>
+              <div className="row spread">
+                <span className="small muted">
+                  inputs: {t.inputs.join(", ") || "none"} · {t.node_count} nodes
+                </span>
+                <button onClick={() => install(t.id)}><Icon name="plus" /> Install</button>
+              </div>
             </div>
-          </div>
-        ))}
-      </div>
+          ))}
+        </div>
+      </>}
 
       {runs.length > 0 && <>
         <h2>Recent runs</h2>
         {runs.map((r) => (
-          <div key={r.id} className="card" style={{ cursor: "pointer" }}
-            onClick={() => onRun(r.id)}>
+          <div key={r.id} className="card hoverable" onClick={() => onRun(r.id)}>
             <div className="row spread">
               <span><strong>{r.flow_name}</strong>
                 <span className="small muted"> v{r.flow_version} · {r.id}</span></span>
               <span className="row">
                 <span className="small muted">{r.nodes_done}/{r.nodes_total} nodes</span>
                 <span className={`badge ${statusBadge[r.status] ?? ""}`}>{r.status}</span>
+                {["completed", "failed", "rejected", "cancelled"].includes(r.status) && (
+                  <button className="ghost" title="restart with the same inputs"
+                    onClick={async (e) => {
+                      e.stopPropagation();
+                      try {
+                        const nr = await api.post<FlowRun>(`/api/flows/${r.flow_id}/run`,
+                          { inputs: r.inputs ?? {} });
+                        toast("Run restarted", "success");
+                        onRun(nr.id);
+                      } catch (err) { toast(err, "error"); }
+                    }}><Icon name="redo" /></button>
+                )}
               </span>
             </div>
             {r.error && <div className="small error-text">{r.error}</div>}
           </div>
         ))}
       </>}
+
+      <h2>Code changes</h2>
+      <NewCodeChange onCreated={(id) => { refresh(); onWorkflow(id); }} />
+      {workflows.map((w) => (
+        <div key={w.id} className="card hoverable" onClick={() => onWorkflow(w.id)}>
+          <div className="row spread">
+            <span>{w.goal.slice(0, 90)}
+              <span className="small muted"> · {w.id}</span></span>
+            <span className={`badge ${WF_STATE_BADGE[w.state] ?? "blue"}`}>{w.state}</span>
+          </div>
+        </div>
+      ))}
+      {workflows.length === 0 && <div className="muted small">
+        No code changes yet — describe a goal above, or run a flow with a
+        Coding workflow node.</div>}
     </div>
   );
 }
 
-/* ---------------- shared canvas ---------------- */
+/* Standalone code change: paste a ticket/issue and go — the goal and
+   description are framed automatically from what it fetches. The optional
+   text box is only for extra guidance (or the whole ask when there is no
+   ticket). */
+function NewCodeChange({ onCreated }: { onCreated: (workflowId: string) => void }) {
+  const [repos, setRepos] = useState<Repo[]>([]);
+  const [configs, setConfigs] = useState<ContextConfig[]>([]);
+  const [repoId, setRepoId] = useState("");
+  const [ticket, setTicket] = useState("");
+  const [instructions, setInstructions] = useState("");
+  const [configId, setConfigId] = useState("");
+  const [busy, setBusy] = useState(false);
 
-function edgePath(a: FlowNode, b: FlowNode): string {
-  const x1 = a.x + 170, y1 = a.y + 28, x2 = b.x, y2 = b.y + 28;
-  const dx = Math.max(40, Math.abs(x2 - x1) / 2);
-  return `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
-}
+  useEffect(() => {
+    api.get<Repo[]>("/api/repos").then((r) => {
+      setRepos(r);
+      setRepoId((cur) => cur || (r[0]?.id ?? ""));
+    }).catch(() => {});
+    api.get<ContextConfig[]>("/api/context-configs").then(setConfigs).catch(() => {});
+  }, []);
 
-function Canvas({ nodes, edges, selected, states, onSelect, onMove, connecting,
-  onPortClick, onNodeClickForConnect, onEdgeClick }: {
-  nodes: FlowNode[]; edges: FlowEdge[]; selected: string;
-  states?: Record<string, { status: string }>;
-  onSelect: (id: string) => void;
-  onMove?: (id: string, x: number, y: number) => void;
-  connecting?: string;
-  onPortClick?: (id: string) => void;
-  onNodeClickForConnect?: (id: string) => void;
-  onEdgeClick?: (index: number) => void;
-}) {
-  const drag = useRef<{ id: string; dx: number; dy: number } | null>(null);
-  const canvasRef = useRef<HTMLDivElement>(null);
-
-  const pointerMove = (e: React.PointerEvent) => {
-    if (!drag.current || !onMove || !canvasRef.current) return;
-    const rect = canvasRef.current.getBoundingClientRect();
-    onMove(drag.current.id,
-      Math.max(0, e.clientX - rect.left - drag.current.dx),
-      Math.max(0, e.clientY - rect.top - drag.current.dy));
+  const create = async () => {
+    setBusy(true);
+    try {
+      const wf = await api.post<Workflow>("/api/workflows", {
+        repo_id: repoId, ticket_key: ticket, instructions,
+        context_config_id: configId,
+      });
+      setTicket(""); setInstructions("");
+      toast("Workflow created — planning has started.", "success");
+      onCreated(wf.id);
+    } catch (e) { toast(e, "error"); } finally { setBusy(false); }
   };
 
   return (
-    <div className="flow-canvas-wrap">
-      <div className="flow-canvas" ref={canvasRef}
-        onPointerMove={pointerMove}
-        onPointerUp={() => { drag.current = null; }}
-        onClick={(e) => { if (e.target === canvasRef.current) onSelect(""); }}>
-        <svg width="2000" height="1400"
-          style={{ position: "absolute", inset: 0, pointerEvents: "none" }}>
-          {edges.map((e, i) => {
-            const a = nodes.find((n) => n.id === e.source);
-            const b = nodes.find((n) => n.id === e.target);
-            if (!a || !b) return null;
-            const mx = (a.x + 170 + b.x) / 2, my = (a.y + b.y) / 2 + 24;
-            return (
-              <g key={i} style={{ pointerEvents: onEdgeClick ? "stroke" : "none" }}>
-                <path d={edgePath(a, b)} fill="none"
-                  stroke={e.when === "true" ? "var(--green)"
-                    : e.when === "false" ? "var(--red)" : "var(--border)"}
-                  strokeWidth={onEdgeClick ? 6 : 1.5} strokeOpacity={onEdgeClick ? 0 : 1}
-                  style={{ cursor: "pointer", pointerEvents: "stroke" }}
-                  onClick={() => onEdgeClick && onEdgeClick(i)} />
-                <path d={edgePath(a, b)} fill="none"
-                  stroke={e.when === "true" ? "var(--green)"
-                    : e.when === "false" ? "var(--red)" : "var(--fg2)"}
-                  strokeWidth={1.5} />
-                {e.when && <text className="edge-label" x={mx} y={my}>{e.when}</text>}
-              </g>
-            );
-          })}
-        </svg>
-        {nodes.map((n) => {
-          const st = states?.[n.id]?.status ?? "";
-          return (
-            <div key={n.id}
-              className={`flow-node ${selected === n.id ? "selected" : ""} ${st ? `st-${st}` : ""}`}
-              style={{ left: n.x, top: n.y }}
-              onPointerDown={(e) => {
-                if (!onMove) return;
-                const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
-                drag.current = { id: n.id, dx: e.clientX - rect.left, dy: e.clientY - rect.top };
-              }}
-              onClick={(e) => {
-                e.stopPropagation();
-                if (connecting && onNodeClickForConnect) onNodeClickForConnect(n.id);
-                else onSelect(n.id);
-              }}>
-              <div className="nt">{n.type}{st && ` · ${st}`}</div>
-              <div className="nl">{n.label || n.id}</div>
-              {onPortClick && n.type !== "end" && (
-                <div className={`flow-port ${connecting === n.id ? "connecting" : ""}`}
-                  title="connect to…"
-                  onClick={(e) => { e.stopPropagation(); onPortClick(n.id); }}>→</div>
-              )}
-            </div>
-          );
-        })}
+    <div className="card">
+      <div className="row" style={{ flexWrap: "wrap", alignItems: "flex-end" }}>
+        <div className="fcol">
+          <label>Repository</label>
+          <select value={repoId} onChange={(e) => setRepoId(e.target.value)}>
+            {repos.length === 0 && <option value="">no repositories indexed</option>}
+            {repos.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
+          </select>
+        </div>
+        <div className="fcol" style={{ flex: 2, minWidth: 240 }}>
+          <label>Jira ticket or GitHub issue</label>
+          <input placeholder="Paste a link or key — e.g. ABC-123 or github.com/…/issues/42"
+            value={ticket} onChange={(e) => setTicket(e.target.value)} />
+        </div>
+        <div className="fcol" style={{ flex: 2, minWidth: 220 }}>
+          <label>Anything extra? <span className="muted">(optional)</span></label>
+          <input placeholder="Only if there's no ticket, or to add guidance"
+            value={instructions} onChange={(e) => setInstructions(e.target.value)} />
+        </div>
+        {configs.length > 0 && (
+          <div className="fcol">
+            <label>Context preset</label>
+            <select value={configId} onChange={(e) => setConfigId(e.target.value)}>
+              <option value="">none</option>
+              {configs.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+            </select>
+          </div>
+        )}
+        <button className="primary"
+          disabled={busy || !repoId || (!ticket.trim() && !instructions.trim())}
+          onClick={create}>
+          {busy ? <Icon name="loader" spin /> : <Icon name="play" />} Plan</button>
+      </div>
+      <div className="muted small" style={{ marginTop: 8 }}>
+        The goal and description are framed automatically from the ticket or
+        issue. The agent gathers context and produces a plan — nothing is
+        edited until you approve each gate.
       </div>
     </div>
   );
 }
 
-/* ---------------- designer ---------------- */
+/* ================= context section ================= */
+
+const CTX_META: Record<string, { icon: string; label: string }> = {
+  repo: { icon: "github", label: "Code repo" },
+  kb_scope: { icon: "database", label: "Knowledge" },
+  doc: { icon: "file", label: "Document" },
+  note: { icon: "pin", label: "Note" },
+};
+const CTX_ORIGIN_ICONS: Record<string, string> = { confluence: "book", url: "globe" };
+
+function ctxIcon(s: ContextSource): string {
+  const origin = (s as ContextSource & { origin?: string }).origin ?? "";
+  return CTX_ORIGIN_ICONS[origin] ?? CTX_META[s.kind]?.icon ?? "box";
+}
+
+/* Read-only chips (run monitor). */
+export function ContextChips({ sources }: { sources: ContextSource[] }) {
+  return (
+    <div className="ctx-chips">
+      {sources.map((s) => (
+        <span key={`${s.kind}:${s.ref}`} className="ctx-chip" title={`${s.kind}: ${s.ref}`}>
+          <Icon name={ctxIcon(s)} size={12} />
+          <span className="ctx-label">{s.label || s.ref}</span>
+        </span>
+      ))}
+      {sources.length === 0 && <span className="small muted">no context attached</span>}
+    </div>
+  );
+}
+
+/* The Context section at the bottom of the designer: reusable context for the
+   whole workflow — paste or drop a GitHub repo / Confluence page / docs URL /
+   knowledge id, pick indexed repos and knowledge scopes, or write a note.
+   Context-aware nodes (Gather context, Coding workflow) consume these
+   automatically. */
+function ContextPanel({ sources, repos, onChange, collapsed, onToggle }: {
+  sources: ContextSource[]; repos: Repo[];
+  onChange: (next: ContextSource[]) => void;
+  collapsed: boolean; onToggle: () => void;
+}) {
+  const [paste, setPaste] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [focus, setFocus] = useState(false);
+  const [noteOpen, setNoteOpen] = useState(false);
+  const [statuses, setStatuses] = useState<Record<string, string>>({});
+
+  const add = (s: ContextSource, status?: string) => {
+    if (sources.some((x) => x.kind === s.kind && x.ref === s.ref)) {
+      toast("Already attached.", "info");
+      return;
+    }
+    onChange([...sources, { enabled: true, priority: 3, ...s }]);
+    if (status) setStatuses((cur) => ({ ...cur, [`${s.kind}:${s.ref}`]: status }));
+  };
+
+  const resolveInput = async (input: string) => {
+    input = input.trim();
+    if (!input) return;
+    setBusy(true);
+    try {
+      const r = await api.post<ResolveResult>("/api/resolve", { input });
+      if (["repo", "kb_scope", "doc", "note"].includes(r.kind) && r.ref) {
+        add({ kind: r.kind, ref: r.ref, label: r.label || r.ref,
+              ...(r.origin ? { origin: r.origin } : {}) } as ContextSource, r.status);
+        setPaste("");
+        if (r.status === "ingesting")
+          toast(`"${r.label}" registered — indexing runs in the background.`, "success");
+        else if (r.origin) toast(`"${r.label}" saved to the knowledge store.`, "success");
+      } else if (r.kind === "ticket" || r.kind === "github_issue") {
+        toast("That's an issue link — paste it into a Jira/GitHub node instead.", "info");
+      } else {
+        toast(`Could not attach "${input}".`, "error");
+      }
+    } catch (e) { toast(e, "error"); } finally { setBusy(false); }
+  };
+
+  const saveNote = async (title: string, content: string) => {
+    try {
+      const entry = await api.post<{ id: string; title: string }>("/api/knowledge",
+        { scope: "org", title, content, tags: ["note", "workflow"] });
+      add({ kind: "note", ref: entry.id, label: entry.title });
+      setNoteOpen(false);
+      toast("Note pinned to workflow context.", "success");
+    } catch (e) { toast(e, "error"); }
+  };
+
+  // suggestions under the smart input
+  const q = paste.trim().toLowerCase();
+  const repoSuggestions = repos
+    .filter((r) => !sources.some((s) => s.kind === "repo" && s.ref === r.id))
+    .filter((r) => !q || r.name.toLowerCase().includes(q) || r.url.toLowerCase().includes(q))
+    .slice(0, 5);
+  const scopeSuggestions = ["personal", "team", "org"]
+    .filter((s) => !sources.some((x) => x.kind === "kb_scope" && x.ref === s))
+    .filter((s) => !q || s.includes(q));
+
+  const patch = (i: number, p: Partial<ContextSource>) =>
+    onChange(sources.map((s, j) => (j === i ? { ...s, ...p } : s)));
+
+  return (
+    <div className={`card flow-context ${collapsed ? "collapsed" : ""}`}
+      onDragOver={(e) => e.preventDefault()}
+      onDrop={(e) => {
+        e.preventDefault();
+        const text = e.dataTransfer.getData("text/uri-list")
+          || e.dataTransfer.getData("text/plain");
+        if (text) resolveInput(text.split("\n")[0]);
+      }}>
+      <div className="row spread ctx-head" onClick={onToggle}>
+        <span className="row" style={{ gap: 8 }}>
+          <Icon name={collapsed ? "chevron-right" : "chevron-down"} size={14} />
+          <strong>Context</strong>
+          <span className="badge">{sources.length}</span>
+        </span>
+        <span className="small muted">
+          reusable context for the whole workflow — repos, docs, pages, and
+          notes every context-aware node includes automatically
+        </span>
+      </div>
+
+      {!collapsed && <>
+        <div className="ctx-cards">
+          {sources.map((s, i) => (
+            <div key={`${s.kind}:${s.ref}`}
+              className={`ctxc ${s.enabled === false ? "off" : ""}`}>
+              <span className="ctxc-icon"><Icon name={ctxIcon(s)} /></span>
+              <span className="ctxc-main">
+                <span className="ctxc-title">{s.label || s.ref}</span>
+                <span className="ctxc-sub">
+                  {CTX_META[s.kind]?.label ?? s.kind}
+                  {statuses[`${s.kind}:${s.ref}`] === "ingesting" &&
+                    <span className="badge yellow" style={{ marginLeft: 6 }}>indexing…</span>}
+                </span>
+              </span>
+              <select value={s.priority ?? 3} title="priority (1–5)"
+                onChange={(e) => patch(i, { priority: Number(e.target.value) })}>
+                {[1, 2, 3, 4, 5].map((p) => <option key={p} value={p}>p{p}</option>)}
+              </select>
+              <button className={`switch ${s.enabled === false ? "" : "on"}`}
+                title={s.enabled === false ? "enable" : "disable"}
+                onClick={() => patch(i, { enabled: s.enabled === false })}>
+                <span /></button>
+              <button className="ghost" title="remove"
+                onClick={() => onChange(sources.filter((_, j) => j !== i))}>
+                <Icon name="x" size={13} /></button>
+            </div>
+          ))}
+          {sources.length === 0 && (
+            <div className="muted small" style={{ padding: "4px 2px" }}>
+              Nothing attached yet — paste a link below, drop a URL anywhere on
+              this panel, or pick an indexed repo.
+            </div>
+          )}
+        </div>
+
+        <div className="row ctx-add">
+          <div className="search-box" style={{ flex: 2, minWidth: 280, position: "relative" }}>
+            {busy ? <Icon name="loader" spin size={13} /> : <Icon name="link" size={13} />}
+            <input value={paste} disabled={busy}
+              placeholder="Paste a GitHub repo, Confluence page, docs URL, or knowledge id…"
+              onChange={(e) => setPaste(e.target.value)}
+              onFocus={() => setFocus(true)}
+              onBlur={() => setTimeout(() => setFocus(false), 150)}
+              onKeyDown={(e) => { if (e.key === "Enter") resolveInput(paste); }} />
+            {focus && (repoSuggestions.length > 0 || scopeSuggestions.length > 0 || q) && (
+              <div className="suggest">
+                {q && (
+                  <div className="suggest-row" onMouseDown={() => resolveInput(paste)}>
+                    <Icon name="link" size={13} />
+                    <span>Resolve “{paste.trim().slice(0, 60)}”</span>
+                    <span className="kbd">↵</span>
+                  </div>
+                )}
+                {repoSuggestions.map((r) => (
+                  <div key={r.id} className="suggest-row"
+                    onMouseDown={() => add({ kind: "repo", ref: r.id, label: r.name })}>
+                    <Icon name="github" size={13} />
+                    <span>{r.name}</span>
+                    <span className="small muted">indexed repo</span>
+                  </div>
+                ))}
+                {scopeSuggestions.map((s) => (
+                  <div key={s} className="suggest-row"
+                    onMouseDown={() => add({ kind: "kb_scope", ref: s, label: `${s} knowledge` })}>
+                    <Icon name="database" size={13} />
+                    <span>{s} knowledge</span>
+                    <span className="small muted">RAG scope</span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+          <button disabled={busy || !paste.trim()} onClick={() => resolveInput(paste)}>
+            <Icon name="plus" /> Add</button>
+          <button onClick={() => setNoteOpen(true)}><Icon name="pin" /> New note</button>
+        </div>
+      </>}
+
+      {noteOpen && <NoteModal onClose={() => setNoteOpen(false)} onSave={saveNote} />}
+    </div>
+  );
+}
+
+function NoteModal({ onClose, onSave }: {
+  onClose: () => void; onSave: (title: string, content: string) => void;
+}) {
+  const [title, setTitle] = useState("");
+  const [content, setContent] = useState("");
+  return (
+    <Modal title="Pin a note to this workflow" onClose={onClose}>
+      <label>Title</label>
+      <input autoFocus value={title} onChange={(e) => setTitle(e.target.value)}
+        placeholder="e.g. Release constraints" />
+      <label>Note</label>
+      <textarea rows={5} value={content} onChange={(e) => setContent(e.target.value)}
+        placeholder="Anything the agents must always see — conventions, constraints, links…" />
+      <div className="row" style={{ justifyContent: "flex-end", marginTop: 12 }}>
+        <button onClick={onClose}>Cancel</button>
+        <button className="primary" disabled={!title.trim() || !content.trim()}
+          onClick={() => onSave(title.trim(), content.trim())}>
+          <Icon name="pin" /> Pin note</button>
+      </div>
+    </Modal>
+  );
+}
+
+/* ================= context-source builder (inline JSON helper) ============ */
+
+function SourceBuilder({ value, onChange }: {
+  value: string; onChange: (next: string) => void;
+}) {
+  const [kind, setKind] = useState("kb_scope");
+  const [ref, setRef] = useState("org");
+  const [priority, setPriority] = useState(3);
+
+  const add = () => {
+    if (!ref.trim()) return;
+    let list: unknown[];
+    try { list = JSON.parse(value || "[]"); } catch { list = []; }
+    if (!Array.isArray(list)) list = [];
+    list.push({ kind, ref: ref.trim(), priority });
+    onChange(JSON.stringify(list));
+  };
+
+  return (
+    <div className="row" style={{ marginTop: 4, flexWrap: "wrap", gap: 4 }}>
+      <select value={kind} style={{ width: 100 }}
+        onChange={(e) => {
+          setKind(e.target.value);
+          setRef(e.target.value === "kb_scope" ? "org" : "");
+        }}>
+        <option value="kb_scope">KB scope</option>
+        <option value="repo">repo</option>
+        <option value="doc">document</option>
+        <option value="note">note</option>
+      </select>
+      {kind === "kb_scope" ? (
+        <select value={ref} style={{ width: 100 }} onChange={(e) => setRef(e.target.value)}>
+          <option value="personal">personal</option>
+          <option value="team">team</option>
+          <option value="org">org</option>
+        </select>
+      ) : (
+        <input style={{ flex: 1, minWidth: 90 }} value={ref}
+          placeholder={kind === "repo" ? "repo id" : "knowledge entry id"}
+          onChange={(e) => setRef(e.target.value)} />
+      )}
+      <select value={priority} style={{ width: 60 }} title="priority (1-5)"
+        onChange={(e) => setPriority(Number(e.target.value))}>
+        {[1, 2, 3, 4, 5].map((p) => <option key={p} value={p}>p{p}</option>)}
+      </select>
+      <button onClick={add}><Icon name="plus" size={12} /> source</button>
+    </div>
+  );
+}
+
+/* ================= designer ================= */
+
+interface Snap { nodes: FlowNode[]; edges: FlowEdge[]; context: ContextSource[]; name: string }
+
+function fieldError(f: NodeTypeField, node: FlowNode): string {
+  const s = String(node.config[f.name] ?? "").trim();
+  if (f.required && !s) return "required";
+  if (!s || s.includes("{{")) return "";
+  if (JSON_FIELDS.has(f.name)) {
+    try { JSON.parse(s); } catch { return "invalid JSON"; }
+  }
+  if (f.kind === "number" && !/^-?\d+(\.\d+)?$/.test(s) && !s.includes("://"))
+    return "number or {{template}}";
+  return "";
+}
 
 function Designer({ flowId, nodeTypes, onBack, onRun }: {
   flowId: string; nodeTypes: NodeType[];
@@ -243,212 +641,813 @@ function Designer({ flowId, nodeTypes, onBack, onRun }: {
   const [flow, setFlow] = useState<FlowDef | null>(null);
   const [nodes, setNodes] = useState<FlowNode[]>([]);
   const [edges, setEdges] = useState<FlowEdge[]>([]);
+  const [context, setContext] = useState<ContextSource[]>([]);
   const [name, setName] = useState("");
-  const [selected, setSelected] = useState("");
+  const [repos, setRepos] = useState<Repo[]>([]);
+  const [selected, setSelected] = useState<string[]>([]);
   const [connecting, setConnecting] = useState("");
   const [dirty, setDirty] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [showRunDialog, setShowRunDialog] = useState(false);
-  const [runInputs, setRunInputs] = useState("{}");
+  const [runOpen, setRunOpen] = useState(false);
+  const [cmdOpen, setCmdOpen] = useState(false);
+  const [paletteQuery, setPaletteQuery] = useState("");
+  const [menu, setMenu] = useState<{ x: number; y: number; items: MenuItem[] } | null>(null);
+  const [ctxCollapsed, setCtxCollapsed] = useLocalStorage("cf-ctx-collapsed", "0");
+
+  const canvasRef = useRef<CanvasHandle>(null);
+  const past = useRef<Snap[]>([]);
+  const future = useRef<Snap[]>([]);
+  const dragSnap = useRef<Snap | null>(null);
+  const clip = useRef<{ nodes: FlowNode[]; edges: FlowEdge[] } | null>(null);
+
+  const stateRef = useRef<Snap>({ nodes, edges, context, name });
+  stateRef.current = { nodes, edges, context, name };
+  const snap = (): Snap => JSON.parse(JSON.stringify(stateRef.current));
 
   useEffect(() => {
     api.get<FlowDef>(`/api/flows/${flowId}`).then((f) => {
       setFlow(f); setNodes(f.nodes); setEdges(f.edges); setName(f.name);
-    }).catch((e) => alert(e));
+      setContext(f.context ?? []);
+    }).catch((e) => toast(e, "error"));
+    api.get<Repo[]>("/api/repos").then(setRepos).catch(() => {});
   }, [flowId]);
 
-  const byCategory = useMemo(() => {
-    const groups: Record<string, NodeType[]> = {};
-    nodeTypes.forEach((t) => { (groups[t.category] ??= []).push(t); });
-    return groups;
-  }, [nodeTypes]);
+  const nodeMeta = useMemo(() => metaFor(nodeTypes), [nodeTypes]);
 
-  const spec = nodeTypes.find((t) => t.type === nodes.find((n) => n.id === selected)?.type);
-  const node = nodes.find((n) => n.id === selected);
+  /* ---- history ---- */
+  const applySnap = (s: Snap) => {
+    setNodes(s.nodes); setEdges(s.edges); setContext(s.context); setName(s.name);
+    setDirty(true);
+    setSelected((sel) => sel.filter((id) => s.nodes.some((n) => n.id === id)));
+  };
+  const commit = (patch: Partial<Snap>) => {
+    past.current.push(snap());
+    future.current = [];
+    applySnap({ ...snap(), ...patch });
+  };
+  const undo = () => {
+    const s = past.current.pop();
+    if (!s) return;
+    future.current.push(snap());
+    applySnap(s);
+  };
+  const redo = () => {
+    const s = future.current.pop();
+    if (!s) return;
+    past.current.push(snap());
+    applySnap(s);
+  };
 
-  const addNode = (t: NodeType) => {
-    const base = t.type.replace("agent.", "");
+  /* ---- node operations ---- */
+  const freshId = (base: string, taken: Set<string>) => {
     let id = base, i = 2;
-    while (nodes.some((n) => n.id === id)) id = `${base}${i++}`;
+    while (taken.has(id)) id = `${base}${i++}`;
+    return id;
+  };
+
+  const addNode = (t: NodeType, at?: { x: number; y: number }) => {
+    const taken = new Set(stateRef.current.nodes.map((n) => n.id));
+    const id = freshId(t.type.replace("agent.", ""), taken);
     const config: Record<string, unknown> = {};
     t.fields.forEach((f) => { if (f.default !== "") config[f.name] = f.default; });
-    setNodes([...nodes, { id, type: t.type, label: t.title, x: 260, y: 80, config }]);
-    setSelected(id);
-    setDirty(true);
+    const c = at ?? canvasRef.current?.centerWorld() ?? { x: 300, y: 160 };
+    commit({ nodes: [...stateRef.current.nodes,
+      { id, type: t.type, label: t.title, x: Math.round(c.x / 10) * 10,
+        y: Math.round(c.y / 10) * 10, config }] });
+    setSelected([id]);
   };
 
-  const patchNode = (patch: Partial<FlowNode>) => {
-    setNodes(nodes.map((n) => (n.id === selected ? { ...n, ...patch } : n)));
-    setDirty(true);
+  const deleteSel = () => {
+    const doomed = new Set(stateRef.current.nodes
+      .filter((n) => selected.includes(n.id) && n.type !== "start").map((n) => n.id));
+    if (!doomed.size) return;
+    commit({
+      nodes: stateRef.current.nodes.filter((n) => !doomed.has(n.id)),
+      edges: stateRef.current.edges.filter((e) => !doomed.has(e.source) && !doomed.has(e.target)),
+    });
+    setSelected([]);
   };
 
-  const patchConfig = (key: string, value: unknown) => {
-    if (!node) return;
-    patchNode({ config: { ...node.config, [key]: value } });
+  const cloneSelection = (offset: number): { nodes: FlowNode[]; edges: FlowEdge[] } | null => {
+    const src = stateRef.current.nodes.filter((n) => selected.includes(n.id) && n.type !== "start");
+    if (!src.length) return null;
+    const taken = new Set(stateRef.current.nodes.map((n) => n.id));
+    const idMap = new Map<string, string>();
+    const cloned = src.map((n) => {
+      const nid = freshId(n.id.replace(/\d+$/, ""), taken);
+      taken.add(nid);
+      idMap.set(n.id, nid);
+      return { ...n, id: nid, x: n.x + offset, y: n.y + offset,
+               config: { ...n.config } };
+    });
+    const clonedEdges = stateRef.current.edges
+      .filter((e) => idMap.has(e.source) && idMap.has(e.target))
+      .map((e) => ({ ...e, source: idMap.get(e.source)!, target: idMap.get(e.target)! }));
+    return { nodes: cloned, edges: clonedEdges };
   };
 
-  const removeNode = () => {
-    setNodes(nodes.filter((n) => n.id !== selected));
-    setEdges(edges.filter((e) => e.source !== selected && e.target !== selected));
-    setSelected("");
-    setDirty(true);
+  const duplicateSel = () => {
+    const c = cloneSelection(28);
+    if (!c) return;
+    commit({ nodes: [...stateRef.current.nodes, ...c.nodes],
+             edges: [...stateRef.current.edges, ...c.edges] });
+    setSelected(c.nodes.map((n) => n.id));
   };
 
-  const connect = (target: string) => {
-    if (connecting && connecting !== target
-        && !edges.some((e) => e.source === connecting && e.target === target)) {
-      setEdges([...edges, { source: connecting, target }]);
-      setDirty(true);
+  const copySel = () => {
+    const src = stateRef.current.nodes.filter((n) => selected.includes(n.id) && n.type !== "start");
+    if (!src.length) return;
+    clip.current = {
+      nodes: JSON.parse(JSON.stringify(src)),
+      edges: stateRef.current.edges.filter((e) =>
+        src.some((n) => n.id === e.source) && src.some((n) => n.id === e.target)),
+    };
+    toast(`Copied ${src.length} node(s)`);
+  };
+
+  const pasteClip = (at?: { x: number; y: number }) => {
+    if (!clip.current) return;
+    const taken = new Set(stateRef.current.nodes.map((n) => n.id));
+    const idMap = new Map<string, string>();
+    const base = at ?? canvasRef.current?.centerWorld() ?? { x: 300, y: 160 };
+    const minX = Math.min(...clip.current.nodes.map((n) => n.x));
+    const minY = Math.min(...clip.current.nodes.map((n) => n.y));
+    const cloned = clip.current.nodes.map((n) => {
+      const nid = freshId(n.id.replace(/\d+$/, ""), taken);
+      taken.add(nid);
+      idMap.set(n.id, nid);
+      return { ...n, id: nid, x: base.x + (n.x - minX), y: base.y + (n.y - minY),
+               config: { ...n.config } };
+    });
+    const clonedEdges = clip.current.edges.map((e) =>
+      ({ ...e, source: idMap.get(e.source)!, target: idMap.get(e.target)! }));
+    commit({ nodes: [...stateRef.current.nodes, ...cloned],
+             edges: [...stateRef.current.edges, ...clonedEdges] });
+    setSelected(cloned.map((n) => n.id));
+  };
+
+  const autoLayout = () => {
+    const s = stateRef.current;
+    const depth = new Map<string, number>();
+    const incoming = new Map(s.nodes.map((n) => [n.id, 0]));
+    s.edges.forEach((e) => incoming.set(e.target, (incoming.get(e.target) ?? 0) + 1));
+    const queue = s.nodes.filter((n) => (incoming.get(n.id) ?? 0) === 0)
+      .map((n) => ({ id: n.id, d: 0 }));
+    while (queue.length) {
+      const { id, d } = queue.shift()!;
+      if ((depth.get(id) ?? -1) >= d) continue;
+      depth.set(id, d);
+      s.edges.filter((e) => e.source === id)
+        .forEach((e) => queue.push({ id: e.target, d: d + 1 }));
+    }
+    const maxD = Math.max(0, ...depth.values());
+    s.nodes.forEach((n) => { if (!depth.has(n.id)) depth.set(n.id, maxD + 1); });
+    const cols = new Map<number, FlowNode[]>();
+    s.nodes.forEach((n) => {
+      const d = depth.get(n.id)!;
+      (cols.get(d) ?? cols.set(d, []).get(d)!).push(n);
+    });
+    const placed = new Map<string, { x: number; y: number }>();
+    for (const [d, col] of cols) {
+      col.sort((a, b) => a.y - b.y);
+      col.forEach((n, i) => placed.set(n.id, { x: 80 + d * 250, y: 80 + i * 110 }));
+    }
+    commit({ nodes: s.nodes.map((n) => ({ ...n, ...placed.get(n.id)! })) });
+    setTimeout(() => canvasRef.current?.fit(), 0);
+  };
+
+  const nudge = (key: string, step: number) => {
+    const dx = key === "ArrowLeft" ? -step : key === "ArrowRight" ? step : 0;
+    const dy = key === "ArrowUp" ? -step : key === "ArrowDown" ? step : 0;
+    commit({ nodes: stateRef.current.nodes.map((n) =>
+      selected.includes(n.id) ? { ...n, x: n.x + dx, y: n.y + dy } : n) });
+  };
+
+  const connect = (source: string, target: string) => {
+    if (source !== target
+        && !stateRef.current.edges.some((e) => e.source === source && e.target === target)) {
+      commit({ edges: [...stateRef.current.edges, { source, target }] });
     }
     setConnecting("");
   };
 
-  const editEdge = (index: number) => {
-    const e = edges[index];
-    const when = prompt(
-      `Edge ${e.source} → ${e.target}\n\nCondition label ("true", "false", or empty = always).\nType "delete" to remove the edge.`,
-      e.when || "");
-    if (when === null) return;
-    if (when.trim().toLowerCase() === "delete") {
-      setEdges(edges.filter((_, i) => i !== index));
-    } else {
-      setEdges(edges.map((x, i) => (i === index ? { ...x, when: when.trim() } : x)));
-    }
+  /* ---- persistence ---- */
+  const save = async () => {
+    if (busy || !dirty) return;
+    setBusy(true);
+    try {
+      const s = stateRef.current;
+      const saved = await api.put<FlowDef>(`/api/flows/${flowId}`,
+        { name: s.name, nodes: s.nodes, edges: s.edges, context: s.context,
+          change_note: "designer edit" });
+      setFlow(saved);
+      setDirty(false);
+      toast(`Saved v${saved.version}`, "success");
+    } catch (e) { toast(e, "error"); } finally { setBusy(false); }
+  };
+
+  const startRun = async (inputs: Record<string, string>) => {
+    setBusy(true);
+    try {
+      if (dirty) {
+        const s = stateRef.current;
+        const saved = await api.put<FlowDef>(`/api/flows/${flowId}`,
+          { name: s.name, nodes: s.nodes, edges: s.edges, context: s.context,
+            change_note: "designer edit" });
+        setFlow(saved); setDirty(false);
+      }
+      const r = await api.post<FlowRun>(`/api/flows/${flowId}/run`, { inputs });
+      onRun(r.id);
+    } catch (e) { toast(e, "error"); } finally { setBusy(false); }
+  };
+
+  /* ---- smart paste on config fields ---- */
+  const smartResolve = async (nodeId: string, fieldName: string, value: string) => {
+    if (!/^(https?:\/\/|git@)/.test(value.trim())) return;
+    if (!["repo_id", "key", "number"].includes(fieldName)) return;
+    const apply = (patch: Record<string, unknown>) => {
+      setNodes((ns) => ns.map((n) =>
+        n.id === nodeId ? { ...n, config: { ...n.config, ...patch } } : n));
+      setDirty(true);
+    };
+    try {
+      const r = await api.post<ResolveResult>("/api/resolve", { input: value.trim() });
+      if (fieldName === "repo_id" && r.kind === "repo" && r.ref) {
+        apply({ repo_id: r.ref });
+        toast(r.status === "ingesting"
+          ? `Repository "${r.label}" registered — indexing in the background.`
+          : `Linked indexed repo "${r.label}".`, "success");
+      } else if (r.kind === "github_issue") {
+        const fields = nodeTypes.find((t) =>
+          t.type === stateRef.current.nodes.find((n) => n.id === nodeId)?.type)?.fields ?? [];
+        const patch: Record<string, unknown> = {};
+        if (r.number && fields.some((f) => f.name === "number")) patch.number = r.number;
+        if (fields.some((f) => f.name === "repo_id"))
+          patch.repo_id = r.repo_id || r.repo_url || value.trim();
+        apply(patch);
+        toast(`Filled from issue link${r.number ? ` #${r.number}` : ""}.`, "success");
+      } else if (fieldName === "key" && r.kind === "ticket" && r.ref) {
+        apply({ key: r.ref });
+        toast(`Extracted ticket key ${r.ref}.`, "success");
+      }
+    } catch { /* leave the raw value — connector nodes accept URLs */ }
+  };
+
+  /* ---- keyboard shortcuts ---- */
+  useEffect(() => {
+    const h = (e: KeyboardEvent) => {
+      const t = e.target as HTMLElement;
+      const typing = ["INPUT", "TEXTAREA", "SELECT"].includes(t.tagName) || t.isContentEditable;
+      const mod = e.metaKey || e.ctrlKey;
+      if (mod && e.key.toLowerCase() === "k") { e.preventDefault(); setCmdOpen((o) => !o); return; }
+      if (mod && e.key.toLowerCase() === "s") { e.preventDefault(); save(); return; }
+      if (typing) return;
+      if (mod && !e.shiftKey && e.key.toLowerCase() === "z") { e.preventDefault(); undo(); }
+      else if (mod && (e.key.toLowerCase() === "y" || (e.shiftKey && e.key.toLowerCase() === "z"))) {
+        e.preventDefault(); redo();
+      }
+      else if (mod && e.key.toLowerCase() === "d") { e.preventDefault(); duplicateSel(); }
+      else if (mod && e.key.toLowerCase() === "c") copySel();
+      else if (mod && e.key.toLowerCase() === "v") pasteClip();
+      else if (mod && e.key.toLowerCase() === "a") {
+        e.preventDefault(); setSelected(stateRef.current.nodes.map((n) => n.id));
+      }
+      else if (e.key === "Delete" || e.key === "Backspace") { e.preventDefault(); deleteSel(); }
+      else if (e.key === "Escape") {
+        setConnecting(""); setMenu(null); setCmdOpen(false); setRunOpen(false);
+        setSelected([]);
+      }
+      else if (e.key === "0") canvasRef.current?.fit();
+      else if (e.key === "=" || e.key === "+") canvasRef.current?.zoomBy(1.2);
+      else if (e.key === "-") canvasRef.current?.zoomBy(1 / 1.2);
+      else if (e.key.startsWith("Arrow") && selected.length) {
+        e.preventDefault(); nudge(e.key, e.shiftKey ? 20 : 10);
+      }
+    };
+    window.addEventListener("keydown", h);
+    return () => window.removeEventListener("keydown", h);
+  });
+
+  /* ---- derived ---- */
+  const byCategory = useMemo(() => {
+    const q = paletteQuery.trim().toLowerCase();
+    const groups: Record<string, NodeType[]> = {};
+    nodeTypes
+      .filter((t) => !q || t.title.toLowerCase().includes(q)
+        || t.type.toLowerCase().includes(q) || t.description.toLowerCase().includes(q))
+      .forEach((t) => { (groups[t.category] ??= []).push(t); });
+    return groups;
+  }, [nodeTypes, paletteQuery]);
+
+  const node = selected.length === 1 ? nodes.find((n) => n.id === selected[0]) : undefined;
+  const spec = node ? nodeTypes.find((t) => t.type === node.type) : undefined;
+
+  // typing edits (label/config) skip the undo history so keystrokes don't
+  // flood it — undo/redo tracks structural changes
+  const patchNode = (patch: Partial<FlowNode>) => {
+    if (!node) return;
+    setNodes((ns) => ns.map((n) => (n.id === node.id ? { ...n, ...patch } : n)));
+    setDirty(true);
+  };
+  const patchConfig = (key: string, value: unknown) => {
+    if (!node) return;
+    setNodes((ns) => ns.map((n) =>
+      n.id === node.id ? { ...n, config: { ...n.config, [key]: value } } : n));
     setDirty(true);
   };
 
-  const save = async () => {
-    setBusy(true);
-    try {
-      const saved = await api.put<FlowDef>(`/api/flows/${flowId}`,
-        { name, nodes, edges, change_note: "designer edit" });
-      setFlow(saved);
-      setDirty(false);
-    } catch (e) { alert(e); } finally { setBusy(false); }
+  const cmdActions: PaletteAction[] = [
+    { id: "run", title: "Run workflow…", section: "Actions", icon: "play",
+      hint: "⏎", run: () => setRunOpen(true) },
+    { id: "save", title: "Save", section: "Actions", icon: "save", hint: "⌘S", run: save },
+    { id: "layout", title: "Auto-layout", section: "Actions", icon: "layout", run: autoLayout },
+    { id: "fit", title: "Zoom to fit", section: "Actions", icon: "fit", hint: "0",
+      run: () => canvasRef.current?.fit() },
+    { id: "undo", title: "Undo", section: "Actions", icon: "undo", hint: "⌘Z", run: undo },
+    { id: "redo", title: "Redo", section: "Actions", icon: "redo", hint: "⇧⌘Z", run: redo },
+    { id: "dup", title: "Duplicate selection", section: "Actions", icon: "copy",
+      hint: "⌘D", run: duplicateSel },
+    { id: "del", title: "Delete selection", section: "Actions", icon: "trash",
+      hint: "⌫", run: deleteSel },
+    { id: "ctx", title: "Toggle context panel", section: "Actions", icon: "database",
+      run: () => setCtxCollapsed(ctxCollapsed === "1" ? "0" : "1") },
+    { id: "back", title: "Back to workflows", section: "Actions", icon: "arrow-left", run: onBack },
+    ...nodeTypes.map((t) => ({
+      id: `add-${t.type}`, title: `Add node: ${t.title}`, section: "Add node",
+      icon: TYPE_ICONS[t.type] ?? CATEGORY_ICONS[t.category] ?? "box",
+      run: () => addNode(t),
+    })),
+  ];
+
+  const edgeMenu = (index: number, at: { x: number; y: number }) => {
+    const e = stateRef.current.edges[index];
+    const setWhen = (when: string) => commit({
+      edges: stateRef.current.edges.map((x, i) => (i === index ? { ...x, when } : x)) });
+    setMenu({
+      x: at.x, y: at.y, items: [
+        { label: `${e.source} → ${e.target}`, icon: "git-branch", disabled: true, run: () => {} },
+        { label: "Always follow", icon: "check", run: () => setWhen("") },
+        { label: "Only when true", icon: "check", run: () => setWhen("true") },
+        { label: "Only when false", icon: "x", run: () => setWhen("false") },
+        { label: "Delete edge", icon: "trash", danger: true, run: () =>
+          commit({ edges: stateRef.current.edges.filter((_, i) => i !== index) }) },
+      ],
+    });
   };
 
-  const run = async () => {
-    let inputs: Record<string, string>;
-    try { inputs = JSON.parse(runInputs || "{}"); }
-    catch { alert("Inputs must be valid JSON"); return; }
-    setBusy(true);
-    try {
-      if (dirty) await save();
-      const r = await api.post<FlowRun>(`/api/flows/${flowId}/run`, { inputs });
-      onRun(r.id);
-    } catch (e) { alert(e); } finally { setBusy(false); }
+  const nodeMenu = (id: string, at: { x: number; y: number }) => {
+    const n = stateRef.current.nodes.find((x) => x.id === id);
+    setMenu({
+      x: at.x, y: at.y, items: [
+        { label: "Duplicate", icon: "copy", run: duplicateSel,
+          disabled: n?.type === "start" },
+        { label: "Copy", icon: "copy", run: copySel, disabled: n?.type === "start" },
+        { label: "Connect from here", icon: "git-branch", run: () => setConnecting(id),
+          disabled: n?.type === "end" },
+        { label: "Delete", icon: "trash", danger: true, run: deleteSel,
+          disabled: n?.type === "start" },
+      ],
+    });
   };
 
-  if (!flow) return <div className="muted">Loading…</div>;
+  const canvasMenu = (at: { x: number; y: number }, world: { x: number; y: number }) => {
+    setMenu({
+      x: at.x, y: at.y, items: [
+        { label: "Add node…", icon: "plus", run: () => setCmdOpen(true) },
+        { label: "Paste here", icon: "copy", disabled: !clip.current,
+          run: () => pasteClip(world) },
+        { label: "Auto-layout", icon: "layout", run: autoLayout },
+        { label: "Zoom to fit", icon: "fit", run: () => canvasRef.current?.fit() },
+      ],
+    });
+  };
+
+  if (!flow) {
+    return (
+      <div>
+        <div className="row" style={{ marginBottom: 12 }}><Skeleton h={30} w={340} /></div>
+        <div className="flow-shell"><Skeleton h={420} /></div>
+      </div>
+    );
+  }
 
   return (
-    <div>
-      <div className="row" style={{ marginBottom: 10 }}>
-        <button onClick={onBack}>← Back</button>
-        <input style={{ flex: 1, fontWeight: 600 }} value={name}
+    <div className="studio">
+      <div className="studio-bar">
+        <button className="ghost" onClick={onBack} title="back to workflows">
+          <Icon name="arrow-left" /></button>
+        <input className="studio-name" value={name}
           onChange={(e) => { setName(e.target.value); setDirty(true); }} />
         <span className="badge blue">v{flow.version}</span>
-        <button className="primary" disabled={busy || !dirty} onClick={save}>
-          {dirty ? "Save" : "Saved"}
-        </button>
-        <button className="success" disabled={busy}
-          onClick={() => setShowRunDialog(!showRunDialog)}>Run…</button>
+        {dirty && <span className="unsaved" title="unsaved changes">
+          <span className="dot" /> Unsaved</span>}
+        <span style={{ flex: 1 }} />
+        <button className="ghost" title="undo (⌘Z)" disabled={past.current.length === 0}
+          onClick={undo}><Icon name="undo" /></button>
+        <button className="ghost" title="redo (⇧⌘Z)" disabled={future.current.length === 0}
+          onClick={redo}><Icon name="redo" /></button>
+        <button className="ghost" title="auto-layout" onClick={autoLayout}>
+          <Icon name="layout" /></button>
+        <button className="ghost" title="command palette (⌘K)" onClick={() => setCmdOpen(true)}>
+          <Icon name="command" /></button>
+        <button disabled={busy || !dirty} onClick={save} title="save (⌘S)">
+          <Icon name="save" /> {dirty ? "Save" : "Saved"}</button>
+        <button className="primary" disabled={busy} onClick={() => setRunOpen(true)}>
+          <Icon name="play" /> Run</button>
       </div>
 
-      {showRunDialog && (
-        <div className="card">
-          <div className="row">
-            <span className="small muted">Inputs (JSON):</span>
-            <input style={{ flex: 1 }} className="mono" value={runInputs}
-              onChange={(e) => setRunInputs(e.target.value)}
-              placeholder='{"repo_id": "…", "goal": "…"}' />
-            <button className="success" disabled={busy} onClick={run}>Start run</button>
-          </div>
-        </div>
-      )}
       {connecting && (
-        <div className="callout warn" style={{ marginBottom: 8 }}>
-          Connecting from <strong>{connecting}</strong> — click a target node,
-          or <button className="small" onClick={() => setConnecting("")}>cancel</button>
+        <div className="callout warn row spread" style={{ marginBottom: 8 }}>
+          <span>Connecting from <strong>{connecting}</strong> — click a target node</span>
+          <button onClick={() => setConnecting("")}>Cancel (esc)</button>
         </div>
       )}
 
-      <div className="flow-shell">
+      <div className={`flow-shell ${ctxCollapsed === "1" ? "" : "with-context"}`}>
         <div className="flow-palette">
+          <div className="search-box" style={{ marginBottom: 8 }}>
+            <Icon name="search" size={13} />
+            <input placeholder="Search nodes…" value={paletteQuery}
+              onChange={(e) => setPaletteQuery(e.target.value)} />
+          </div>
           {CATEGORY_ORDER.filter((c) => byCategory[c]).map((cat) => (
             <div key={cat}>
               <h4>{cat}</h4>
               {byCategory[cat].map((t) => (
                 <div key={t.type} className="palette-item" title={t.description}
-                  onClick={() => addNode(t)}>{t.title}</div>
+                  draggable
+                  onDragStart={(e) =>
+                    e.dataTransfer.setData("application/x-flow-node", t.type)}
+                  onClick={() => addNode(t)}>
+                  <Icon name={TYPE_ICONS[t.type] ?? CATEGORY_ICONS[t.category] ?? "box"} size={13} />
+                  {t.title}
+                </div>
               ))}
             </div>
           ))}
+          {Object.keys(byCategory).length === 0 && (
+            <div className="muted small">No matching nodes</div>
+          )}
         </div>
 
-        <Canvas nodes={nodes} edges={edges} selected={selected}
+        <FlowCanvas ref={canvasRef} nodes={nodes} edges={edges} selected={selected}
+          connecting={connecting} nodeMeta={nodeMeta}
+          hint="Drag nodes from the palette, or press ⌘K to add one. Scroll to pan, pinch or ⌘-scroll to zoom."
           onSelect={setSelected}
-          onMove={(id, x, y) => {
-            setNodes((ns) => ns.map((n) => (n.id === id ? { ...n, x, y } : n)));
+          onMove={(pos) => {
+            if (!dragSnap.current) dragSnap.current = snap();
+            setNodes((ns) => ns.map((n) => pos[n.id] ? { ...n, ...pos[n.id] } : n));
+          }}
+          onMoveEnd={() => {
+            if (dragSnap.current) {
+              past.current.push(dragSnap.current);
+              future.current = [];
+              dragSnap.current = null;
+            }
             setDirty(true);
           }}
-          connecting={connecting}
           onPortClick={(id) => setConnecting(connecting === id ? "" : id)}
-          onNodeClickForConnect={connect}
-          onEdgeClick={editEdge} />
+          onConnect={connect}
+          onCancelConnect={() => setConnecting("")}
+          onEdgeClick={edgeMenu}
+          onNodeMenu={nodeMenu}
+          onCanvasMenu={canvasMenu}
+          onDropNode={(type, world) => {
+            const t = nodeTypes.find((x) => x.type === type);
+            if (t) addNode(t, world);
+          }} />
 
         <div className="flow-config">
-          {!node && <div className="muted small">
-            Select a node to configure it.<br /><br />
-            · Click a palette entry to add a node<br />
-            · Drag nodes to arrange them<br />
-            · Click a node's → port, then a target, to connect<br />
-            · Click an edge to label it (true/false) or delete it
-          </div>}
+          {selected.length === 0 && (
+            <div className="config-empty">
+              <div className="muted small" style={{ marginBottom: 12 }}>
+                Select a node to configure it, or drag from the palette to add one.
+              </div>
+              <h4>Shortcuts</h4>
+              {[["⌘K", "command palette"], ["⌘S", "save"], ["⌘Z / ⇧⌘Z", "undo / redo"],
+                ["⌘D", "duplicate"], ["⌘C / ⌘V", "copy / paste"], ["⌫", "delete selection"],
+                ["shift-click / drag", "multi-select"], ["space + drag", "pan"],
+                ["⌘ scroll", "zoom"], ["0", "zoom to fit"]].map(([k, v]) => (
+                <div key={k} className="row spread small" style={{ margin: "4px 0" }}>
+                  <span className="muted">{v}</span><span className="kbd">{k}</span>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {selected.length > 1 && (
+            <div>
+              <strong>{selected.length} nodes selected</strong>
+              <div className="row" style={{ marginTop: 10 }}>
+                <button onClick={duplicateSel}><Icon name="copy" /> Duplicate</button>
+                <button className="danger" onClick={deleteSel}>
+                  <Icon name="trash" /> Delete</button>
+              </div>
+              <div className="muted small" style={{ marginTop: 10 }}>
+                Drag any selected node to move the group; arrow keys nudge.
+              </div>
+            </div>
+          )}
+
           {node && spec && <>
             <div className="row spread">
-              <strong>{spec.title}</strong>
-              <button className="danger" onClick={removeNode}
-                disabled={node.type === "start"}>Delete</button>
+              <span className="row" style={{ gap: 8 }}>
+                <span className="tile-icon">
+                  <Icon name={TYPE_ICONS[node.type] ?? CATEGORY_ICONS[spec.category] ?? "box"} /></span>
+                <strong>{spec.title}</strong>
+              </span>
+              <span className="row" style={{ gap: 2 }}>
+                <button className="ghost" title="duplicate (⌘D)" onClick={duplicateSel}
+                  disabled={node.type === "start"}><Icon name="copy" /></button>
+                <button className="ghost danger" title="delete (⌫)" onClick={deleteSel}
+                  disabled={node.type === "start"}><Icon name="trash" /></button>
+              </span>
             </div>
-            <div className="small muted">{spec.description}</div>
+            <div className="small muted" style={{ margin: "4px 0 2px" }}>{spec.description}</div>
+            <div className="small muted mono">id: {node.id}</div>
+
             <label>Label</label>
             <input value={node.label}
               onChange={(e) => patchNode({ label: e.target.value })} />
-            {spec.fields.map((f) => (
-              <div key={f.name}>
-                <label>{f.label}{f.required ? " *" : ""}</label>
-                {f.kind === "textarea"
-                  ? <textarea rows={3} value={String(node.config[f.name] ?? "")}
-                      onChange={(e) => patchConfig(f.name, e.target.value)} />
-                  : f.kind === "bool"
-                  ? <select value={String(node.config[f.name] ?? f.default)}
-                      onChange={(e) => patchConfig(f.name, e.target.value === "true")}>
-                      <option value="true">yes</option>
-                      <option value="false">no</option>
-                    </select>
-                  : <input type={f.kind === "number" ? "number" : "text"}
-                      value={String(node.config[f.name] ?? "")}
-                      onChange={(e) => patchConfig(f.name,
-                        f.kind === "number" ? Number(e.target.value) : e.target.value)} />}
-                {f.help && <div className="small muted">{f.help}</div>}
-              </div>
-            ))}
+
+            {spec.fields.filter((f) => f.required).map((f) =>
+              <ConfigField key={f.name} f={f} node={node} repos={repos}
+                patchConfig={patchConfig} smartResolve={smartResolve} />)}
+
+            {spec.fields.some((f) => !f.required) && (
+              <details className="advanced" open={spec.fields.every((f) => !f.required)}>
+                <summary><Icon name="sliders" size={13} /> Advanced</summary>
+                {spec.fields.filter((f) => !f.required).map((f) =>
+                  <ConfigField key={f.name} f={f} node={node} repos={repos}
+                    patchConfig={patchConfig} smartResolve={smartResolve} />)}
+              </details>
+            )}
           </>}
         </div>
       </div>
+
+      <ContextPanel sources={context} repos={repos}
+        collapsed={ctxCollapsed === "1"}
+        onToggle={() => setCtxCollapsed(ctxCollapsed === "1" ? "0" : "1")}
+        onChange={(next) => commit({ context: next })} />
+
+      {runOpen && (
+        <RunModal flowId={flowId} nodes={nodes} repos={repos} busy={busy}
+          onClose={() => setRunOpen(false)} onStart={startRun} />
+      )}
+      {cmdOpen && <CommandPalette actions={cmdActions} onClose={() => setCmdOpen(false)} />}
+      {menu && <ContextMenu x={menu.x} y={menu.y} items={menu.items}
+        onClose={() => setMenu(null)} />}
     </div>
   );
 }
 
-/* ---------------- run monitor ---------------- */
+/* One config field with live validation + smart behaviors (repo dropdown,
+   URL paste resolution, JSON source builder). */
+function ConfigField({ f, node, repos, patchConfig, smartResolve }: {
+  f: NodeTypeField; node: FlowNode; repos: Repo[];
+  patchConfig: (key: string, value: unknown) => void;
+  smartResolve: (nodeId: string, field: string, value: string) => void;
+}) {
+  const err = fieldError(f, node);
+  const value = String(node.config[f.name] ?? "");
+  return (
+    <div className={err ? "field invalid" : "field"}>
+      <label>{f.label}{f.required ? " *" : ""}
+        {err && <span className="field-err">{err}</span>}</label>
+      {f.kind === "textarea" ? <>
+        <textarea rows={3} className={JSON_FIELDS.has(f.name) ? "mono" : ""}
+          value={value} onChange={(e) => patchConfig(f.name, e.target.value)} />
+        {f.name === "sources" && (
+          <SourceBuilder value={value || "[]"}
+            onChange={(next) => patchConfig(f.name, next)} />
+        )}
+      </> : f.kind === "bool" ? (
+        <select value={String(node.config[f.name] ?? f.default)}
+          onChange={(e) => patchConfig(f.name, e.target.value === "true")}>
+          <option value="true">yes</option>
+          <option value="false">no</option>
+        </select>
+      ) : <>
+        {/* text even for number fields so URLs and {{templates}} paste cleanly */}
+        <input type="text" value={value}
+          onChange={(e) => patchConfig(f.name,
+            f.kind === "number" && /^-?\d+(\.\d+)?$/.test(e.target.value)
+              ? Number(e.target.value) : e.target.value)}
+          onBlur={(e) => smartResolve(node.id, f.name, e.target.value)}
+          onPaste={(e) => {
+            const text = e.clipboardData.getData("text");
+            setTimeout(() => smartResolve(node.id, f.name, text), 0);
+          }} />
+        {f.name === "repo_id" && repos.length > 0 && (
+          <select value="" className="small" title="fill with an indexed repository"
+            onChange={(e) => e.target.value && patchConfig(f.name, e.target.value)}>
+            <option value="">use indexed repo…</option>
+            {repos.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
+          </select>
+        )}
+      </>}
+      {f.help && <div className="small muted">{f.help}</div>}
+    </div>
+  );
+}
 
-function RunMonitor({ runId, nodeTypes, onBack }: {
+/* Run dialog: detects {{start.*}} inputs used by the flow and renders one
+   labeled field per input (repo inputs become a repo picker); values are
+   remembered per flow. Raw JSON stays available for anything unusual. */
+function RunModal({ flowId, nodes, repos, busy, onClose, onStart }: {
+  flowId: string; nodes: FlowNode[]; repos: Repo[]; busy: boolean;
+  onClose: () => void; onStart: (inputs: Record<string, string>) => void;
+}) {
+  const keys = useMemo(() => {
+    const found = new Set<string>();
+    const re = /\{\{\s*start\.([A-Za-z_][\w]*)/g;
+    const text = JSON.stringify(nodes.map((n) => n.config));
+    for (let m = re.exec(text); m; m = re.exec(text)) found.add(m[1]);
+    return [...found];
+  }, [nodes]);
+
+  const storageKey = `cf-run-${flowId}`;
+  const [vals, setVals] = useState<Record<string, string>>(() => {
+    try { return JSON.parse(localStorage.getItem(storageKey) ?? "{}"); } catch { return {}; }
+  });
+  const [rawMode, setRawMode] = useState(keys.length === 0);
+  const [raw, setRaw] = useState("{}");
+
+  const start = () => {
+    let inputs: Record<string, string>;
+    if (rawMode) {
+      try { inputs = JSON.parse(raw || "{}"); }
+      catch { toast("Inputs must be valid JSON", "error"); return; }
+    } else {
+      inputs = Object.fromEntries(keys.map((k) => [k, vals[k] ?? ""]));
+      localStorage.setItem(storageKey, JSON.stringify(inputs));
+    }
+    onStart(inputs);
+  };
+
+  return (
+    <Modal title="Run workflow" onClose={onClose}>
+      {!rawMode && keys.map((k) => (
+        <div key={k}>
+          <label>{k.replace(/_/g, " ")}</label>
+          {k.toLowerCase().includes("repo") && repos.length > 0 ? (
+            <select value={vals[k] ?? ""}
+              onChange={(e) => setVals({ ...vals, [k]: e.target.value })}>
+              <option value="">choose a repository…</option>
+              {repos.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
+            </select>
+          ) : (
+            <input value={vals[k] ?? ""} placeholder={`{{start.${k}}}`}
+              onChange={(e) => setVals({ ...vals, [k]: e.target.value })} />
+          )}
+        </div>
+      ))}
+      {!rawMode && keys.length === 0 && (
+        <div className="muted small">This flow takes no inputs.</div>
+      )}
+      {rawMode && <>
+        <label>Inputs (JSON)</label>
+        <textarea rows={4} className="mono" value={raw}
+          onChange={(e) => setRaw(e.target.value)}
+          placeholder='{"repo_id": "…", "goal": "…"}' />
+      </>}
+      <div className="row spread" style={{ marginTop: 14 }}>
+        <button className="ghost small" onClick={() => setRawMode(!rawMode)}>
+          {rawMode ? "Use form" : "Edit as JSON"}</button>
+        <span className="row">
+          <button onClick={onClose}>Cancel</button>
+          <button className="primary" disabled={busy} onClick={start}>
+            <Icon name="play" /> Start run</button>
+        </span>
+      </div>
+    </Modal>
+  );
+}
+
+/* ================= run activity console ================= */
+
+interface ActivityLine { id: string; ts: number; kind: "ok" | "err" | "warn" | "info"; text: string }
+
+/* One event-bus item → one human log line. flow.* events are matched to this
+   run; workflow.* (the inner coding engine) transitions that fire while the
+   run executes are shown too, tagged with their workflow id. */
+function describeEvent(e: BusEvent, runId: string, startedAt: number): ActivityLine | null {
+  const line = (kind: ActivityLine["kind"], text: string): ActivityLine =>
+    ({ id: e.id, ts: e.ts, kind, text });
+  if (e.topic.startsWith("flow.")) {
+    if (e.run_id !== runId) return null;
+    if (e.topic === "flow.started") return line("info", `run started — ${e.flow_name ?? ""}`);
+    if (e.topic === "flow.node.started") return line("info", `${e.node_id} started (${e.type})`);
+    if (e.topic === "flow.node.finished")
+      return line("ok", `${e.node_id} ${e.status ?? "done"}${e.detail ? ` — ${e.detail}` : ""}`);
+    if (e.topic === "flow.awaiting_approval")
+      return line("warn", `waiting for approval — ${e.message || e.node_id}`);
+    if (e.topic === "flow.finished")
+      return line(e.status === "completed" ? "ok" : "err",
+        `run ${e.status}${e.error ? ` — ${e.error}` : ""}`);
+    return null;
+  }
+  if (e.topic.startsWith("workflow.") && e.ts >= startedAt) {
+    const wf = `coding workflow ${e.workflow_id ?? ""}`;
+    if (e.topic === "workflow.transition") {
+      const kind = e.to_state === "FAILED" ? "err"
+        : e.to_state === "COMPLETED" ? "ok"
+        : (e.to_state ?? "").startsWith("AWAITING") ? "warn" : "info";
+      return line(kind, `${wf}: ${e.to_state}${e.detail ? ` — ${e.detail}` : ""}`);
+    }
+    if (e.topic === "workflow.awaiting_approval")
+      return line("warn", `${wf}: awaiting ${e.gate} approval`);
+    if (e.topic === "workflow.completed") return line("ok", `${wf}: completed`);
+  }
+  return null;
+}
+
+function ActivityLog({ run }: { run: FlowRun }) {
+  const [events, setEvents] = useState<BusEvent[]>([]);
+  const [open, setOpen] = useLocalStorage("cf-activity-open", "1");
+  const boxRef = useRef<HTMLDivElement>(null);
+  const pinned = useRef(true);
+
+  const live = !["completed", "failed", "rejected", "cancelled"].includes(run.status);
+
+  useEffect(() => {
+    const load = () =>
+      api.get<BusEvent[]>("/api/events?limit=300").then(setEvents).catch(() => {});
+    load();
+    if (!live) return;
+    const t = setInterval(load, 1000);
+    return () => clearInterval(t);
+  }, [run.id, live]);
+
+  const lines = useMemo(() => {
+    const out: ActivityLine[] = [];
+    const seen = new Set<string>();
+    for (const e of events) {
+      const l = describeEvent(e, run.id, run.started_at);
+      if (l && !seen.has(l.id)) { seen.add(l.id); out.push(l); }
+    }
+    return out.sort((a, b) => a.ts - b.ts);
+  }, [events, run.id, run.started_at]);
+
+  // stay pinned to the newest line unless the user scrolled up
+  useEffect(() => {
+    const el = boxRef.current;
+    if (el && pinned.current) el.scrollTop = el.scrollHeight;
+  }, [lines.length, open]);
+
+  return (
+    <div className={`card activity ${open === "1" ? "" : "collapsed"}`}>
+      <div className="row spread ctx-head" onClick={() => setOpen(open === "1" ? "0" : "1")}>
+        <span className="row" style={{ gap: 8 }}>
+          <Icon name={open === "1" ? "chevron-down" : "chevron-right"} size={14} />
+          <strong>Activity</strong>
+          {live && <Icon name="loader" spin size={13} />}
+          <span className="badge">{lines.length}</span>
+        </span>
+        <span className="small muted">live log of every node and coding-workflow step</span>
+      </div>
+      {open === "1" && (
+        <div className="activity-box" ref={boxRef}
+          onScroll={(e) => {
+            const el = e.currentTarget;
+            pinned.current = el.scrollHeight - el.scrollTop - el.clientHeight < 32;
+          }}>
+          {lines.map((l) => (
+            <div key={l.id} className={`activity-line ${l.kind}`}>
+              <span className="ts">{new Date(l.ts * 1000).toLocaleTimeString()}</span>
+              <span className="dot" />
+              <span className="txt">{l.text}</span>
+            </div>
+          ))}
+          {lines.length === 0 && (
+            <div className="muted small" style={{ padding: 6 }}>
+              {live ? "Waiting for activity…" : "No recorded activity for this run — the "
+                + "event feed keeps the most recent 500 events."}
+            </div>
+          )}
+          {live && lines.length > 0 && (
+            <div className="activity-line info">
+              <span className="ts" /><Icon name="loader" spin size={11} />
+              <span className="txt muted">working…</span>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ================= run monitor ================= */
+
+function RunMonitor({ runId, nodeTypes, onBack, onRun }: {
   runId: string; nodeTypes: NodeType[]; onBack: () => void;
+  onRun: (runId: string) => void;
 }) {
   const [run, setRun] = useState<FlowRun | null>(null);
-  const [selected, setSelected] = useState("");
+  const [selected, setSelected] = useState<string[]>([]);
   const [note, setNote] = useState("");
+  const nodeMeta = useMemo(() => metaFor(nodeTypes), [nodeTypes]);
 
   useEffect(() => {
     const load = () =>
@@ -458,20 +1457,39 @@ function RunMonitor({ runId, nodeTypes, onBack }: {
     return () => clearInterval(t);
   }, [runId]);
 
-  if (!run) return <div className="muted">Loading…</div>;
-  const output = selected ? run.context[selected] : null;
+  if (!run) {
+    return <div><Skeleton h={30} w={340} /><div style={{ marginTop: 12 }}>
+      <Skeleton h={420} /></div></div>;
+  }
+  const sel = selected[0] ?? "";
+  const output = sel ? run.context[sel] : null;
+  // a coding_workflow node's output points at the inner engine run — render
+  // the full approval console (plan/diff/PR gates) inline instead of raw JSON
+  const workflowId = output && typeof output.workflow_id === "string"
+    ? output.workflow_id : "";
 
   return (
     <div>
-      <div className="row" style={{ marginBottom: 10 }}>
-        <button onClick={onBack}>← Back</button>
+      <div className="studio-bar">
+        <button className="ghost" onClick={onBack}><Icon name="arrow-left" /></button>
         <strong>{run.flow_name}</strong>
         <span className="small muted">run {run.id} · v{run.flow_version}</span>
         <span className={`badge ${statusBadge[run.status] ?? ""}`}>{run.status}</span>
         <span style={{ flex: 1 }} />
-        {!["completed", "failed", "rejected", "cancelled"].includes(run.status) && (
+        {!["completed", "failed", "rejected", "cancelled"].includes(run.status) ? (
           <button className="danger"
-            onClick={() => api.post(`/api/flow-runs/${runId}/cancel`)}>Cancel</button>
+            onClick={() => api.post(`/api/flow-runs/${runId}/cancel`)
+              .then(() => toast("Run cancelled")).catch((e) => toast(e, "error"))}>
+            Cancel</button>
+        ) : (
+          <button onClick={async () => {
+            try {
+              const r = await api.post<FlowRun>(`/api/flows/${run.flow_id}/run`,
+                { inputs: run.inputs });
+              toast("Run restarted with the same inputs", "success");
+              onRun(r.id);
+            } catch (e) { toast(e, "error"); }
+          }}><Icon name="redo" /> Restart</button>
         )}
       </div>
 
@@ -485,40 +1503,60 @@ function RunMonitor({ runId, nodeTypes, onBack }: {
             <input style={{ flex: 1 }} placeholder="note (optional)" value={note}
               onChange={(e) => setNote(e.target.value)} />
             <button className="success"
-              onClick={() => api.post(`/api/flow-runs/${runId}/approve`, { note })}>
-              Approve
-            </button>
+              onClick={() => api.post(`/api/flow-runs/${runId}/approve`, { note })
+                .catch((e) => toast(e, "error"))}>
+              <Icon name="check" /> Approve</button>
             <button className="danger"
-              onClick={() => api.post(`/api/flow-runs/${runId}/reject`,
-                { reason: note })}>Reject</button>
+              onClick={() => api.post(`/api/flow-runs/${runId}/reject`, { reason: note })
+                .catch((e) => toast(e, "error"))}>Reject</button>
           </div>
         </div>
       )}
 
-      <div className="flow-shell">
-        <Canvas nodes={run.nodes} edges={run.edges} selected={selected}
-          states={run.node_states} onSelect={setSelected} />
-        <div className="flow-config">
-          {!selected && <div className="muted small">
+      <div className="flow-shell with-context">
+        <FlowCanvas nodes={run.nodes} edges={run.edges} selected={selected}
+          states={run.node_states} nodeMeta={nodeMeta} readOnly
+          onSelect={(ids) => setSelected(ids.slice(0, 1))} />
+        <div className={`flow-config${workflowId ? " wide" : ""}`}>
+          {!sel && <div className="muted small">
             Click a node to inspect its output. Inputs:
             <pre className="small">{JSON.stringify(run.inputs, null, 2)}</pre>
+            {(run.flow_context?.length ?? 0) > 0 && <>
+              Workflow context:
+              <ContextChips sources={run.flow_context ?? []} />
+            </>}
           </div>}
-          {selected && <>
-            <strong>{selected}</strong>{" "}
-            <span className="badge">{run.node_states[selected]?.status}</span>
-            {run.node_states[selected]?.duration_ms !== undefined && (
-              <span className="small muted"> {run.node_states[selected].duration_ms} ms</span>
+          {sel && <>
+            <strong>{sel}</strong>{" "}
+            <span className="badge">{run.node_states[sel]?.status}</span>
+            {run.node_states[sel]?.duration_ms !== undefined && (
+              <span className="small muted"> {run.node_states[sel].duration_ms} ms</span>
             )}
-            {run.node_states[selected]?.error && (
-              <div className="callout err small">{run.node_states[selected].error}</div>
+            {run.node_states[sel]?.error && (
+              <div className="callout err small">{run.node_states[sel].error}</div>
             )}
-            <pre className="small" style={{ whiteSpace: "pre-wrap", overflow: "auto",
-              maxHeight: 500 }}>
-              {output ? JSON.stringify(output, null, 2) : "(no output yet)"}
-            </pre>
+            {workflowId ? (
+              <>
+                <WorkflowDetail workflowId={workflowId} />
+                <details style={{ marginTop: 8 }}>
+                  <summary className="small muted">raw node output</summary>
+                  <pre className="small" style={{ whiteSpace: "pre-wrap",
+                    overflow: "auto", maxHeight: 300 }}>
+                    {JSON.stringify(output, null, 2)}
+                  </pre>
+                </details>
+              </>
+            ) : (
+              <pre className="small" style={{ whiteSpace: "pre-wrap", overflow: "auto",
+                maxHeight: 500 }}>
+                {output ? JSON.stringify(output, null, 2) : "(no output yet)"}
+              </pre>
+            )}
           </>}
         </div>
       </div>
+
+      <ActivityLog run={run} />
     </div>
   );
 }

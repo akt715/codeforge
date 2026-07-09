@@ -27,7 +27,7 @@ OVERRIDE_FILENAME = "settings.overrides.json"
 # provider is stateless); backend fields only take effect on restart because
 # they own live database state that cannot be migrated on the fly.
 EDITABLE_LLM_FIELDS = frozenset({
-    "llm_provider", "llm_model", "llm_max_tokens",
+    "llm_provider", "llm_model", "chat_model", "llm_max_tokens",
     "bridge_url", "anthropic_api_key", "openai_api_key",
 })
 EDITABLE_BACKEND_FIELDS = frozenset({
@@ -96,8 +96,9 @@ class Settings(BaseSettings):
     openai_api_key: str = ""
 
     # --- LLM -----------------------------------------------------------
-    llm_provider: str = "mock"             # anthropic | openai | bridge | mock
+    llm_provider: str = "mock"             # anthropic | openai | codex | bridge | mock
     llm_model: str = "claude-sonnet-5"
+    chat_model: str = ""                   # faster model for Agent Chat ("" = llm_model)
     llm_max_tokens: int = 8192
     anthropic_api_key: str = ""
     bridge_url: str = "http://localhost:3999"   # VS Code Claude Bridge (no API key)

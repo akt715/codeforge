@@ -25,6 +25,7 @@ PURPOSE_KINDS: dict[str, str] = {
     "memory": "document",      # agent + user memory
     "prompts": "document",     # prompt library
     "knowledge": "document",   # org/personal/team knowledge
+    "context_configs": "document",  # reusable, shareable workflow context presets
     "flows": "document",       # flow definitions + runs
     "audit": "document",       # audit trail
     "cache": "cache",

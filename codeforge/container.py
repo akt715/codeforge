@@ -5,6 +5,7 @@ piece can be swapped (config) or faked (tests)."""
 from __future__ import annotations
 
 from codeforge.agents.chat import ConversationManager
+from codeforge.agents.context_aggregator import ContextAggregator
 from codeforge.agents.executor import ExecutionEngine
 from codeforge.agents.generator import CodeGenerator
 from codeforge.agents.planner import Planner
@@ -19,18 +20,21 @@ from codeforge.config import (BACKEND_CHOICES, EDITABLE_BACKEND_FIELDS,
                               EDITABLE_CONNECTOR_FIELDS, EDITABLE_LLM_FIELDS,
                               SECRET_FIELDS, Settings, load_overrides, load_settings,
                               save_overrides)
+from codeforge.context_configs import ContextConfigService
 from codeforge.db import Database
 from codeforge.events import EventBus
 from codeforge.flows.engine import FlowRunner, FlowServices
 from codeforge.flows.model import FlowStore
 from codeforge.ingestion.pipeline import PipelineService
 from codeforge.integrations.base import (create_doc_connectors, create_git_provider,
-                                         create_issue_tracker, create_notifiers)
-from codeforge.llm.base import available_llm_providers, create_llm
+                                         create_issue_tracker, create_notifiers,
+                                         github_provider_for)
+from codeforge.llm.base import available_llm_providers, create_llm, known_models_by_provider
 from codeforge.knowledge import KnowledgeService
 from codeforge.observability import setup_logging
 from codeforge.orchestrator.workflow import WorkflowEngine
 from codeforge.prompts import PromptLibrary
+from codeforge.resolver import ReferenceResolver
 from codeforge.storage.router import StorageRouter, parse_purpose_overrides
 from codeforge.vector.base import create_embedder
 
@@ -60,9 +64,20 @@ class Container:
 
         self.executor = ExecutionEngine(self.settings.workspaces_dir)
         self.git_provider = create_git_provider(self.settings)
+        self.github_browser = github_provider_for(self.settings)
         self.issue_tracker = create_issue_tracker(self.settings)
         self.notifiers = create_notifiers(self.settings)
         self.doc_connectors = create_doc_connectors(self.settings)
+
+        self.knowledge = KnowledgeService(self.storage.store("knowledge"),
+                                          self.vectors, self.embedder)
+        self.context_configs = ContextConfigService(self.storage.store("context_configs"))
+        self.context_aggregator = ContextAggregator(self.retriever, self.knowledge)
+        self.resolver = ReferenceResolver(
+            self.pipeline, self.knowledge,
+            get_doc_connectors=lambda: self.doc_connectors,
+            on_repo_registered=lambda repo: self.retriever.set_repo_root(
+                repo["id"], repo["local_path"]))
 
         self.workflows = WorkflowEngine(
             db=self.db,
@@ -75,13 +90,12 @@ class Container:
             executor=self.executor,
             bus=self.bus,
             get_repo=self.pipeline.get_repo,
+            context_aggregator=self.context_aggregator,
             max_retries=self.settings.max_generation_retries,
         )
-        self.knowledge = KnowledgeService(self.storage.store("knowledge"),
-                                          self.vectors, self.embedder)
         self.prompts = PromptLibrary(self.storage.store("prompts"), llm=self.llm)
-        self.chat = ConversationManager(self.db, self.llm, self.retriever, self.graph,
-                                        bus=self.bus, knowledge=self.knowledge)
+        self.chat = ConversationManager(self.db, self._chat_llm(), self.retriever,
+                                        self.graph, bus=self.bus, knowledge=self.knowledge)
         self.specialists = SpecialistAgent(self.llm, prompts=self.prompts)
         self.flows = FlowStore(self.storage.store("flows"))
         self.flow_runs = FlowRunner(
@@ -89,9 +103,14 @@ class Container:
             FlowServices(retriever=self.retriever, knowledge=self.knowledge,
                          prompts=self.prompts, specialists=self.specialists,
                          workflows=self.workflows,
-                         # getters: notifiers/tracker are rebuilt on reconfigure
+                         # getters: notifiers/tracker/github are rebuilt on reconfigure
                          get_notifiers=lambda: self.notifiers,
-                         get_tracker=lambda: self.issue_tracker),
+                         get_tracker=lambda: self.issue_tracker,
+                         context_aggregator=self.context_aggregator,
+                         context_configs=self.context_configs,
+                         get_github=lambda: self.github_browser,
+                         get_repo=self.pipeline.get_repo,
+                         resolver=self.resolver),
             self.bus)
 
         self._wire_notifications()
@@ -103,6 +122,14 @@ class Container:
         self.flow_runs.resume_after_restart()
 
     # --- runtime reconfiguration ---------------------------------------
+    def _chat_llm(self):
+        """Agent Chat's provider: same provider, but `chat_model` (when set)
+        swaps in a faster model — chat is latency-sensitive, workflows are not."""
+        if self.settings.chat_model and self.settings.chat_model != self.settings.llm_model:
+            return create_llm(self.settings.model_copy(
+                update={"llm_model": self.settings.chat_model}))
+        return self.llm
+
     @property
     def _llm_holders(self) -> tuple:
         """Every component that caches the LLM provider reference."""
@@ -126,6 +153,7 @@ class Container:
         self.llm = new_llm
         for holder in self._llm_holders:
             holder.llm = new_llm
+        self.chat.llm = self._chat_llm()         # chat may use a faster model
         save_overrides(self.settings.data_dir, changes)
         return self.settings_snapshot()
 
@@ -161,6 +189,7 @@ class Container:
         self.settings = self.settings.model_copy(update=changes)
         self.storage.settings = self.settings
         self.git_provider = create_git_provider(self.settings)
+        self.github_browser = github_provider_for(self.settings)
         self.issue_tracker = create_issue_tracker(self.settings)
         self.notifiers = create_notifiers(self.settings)
         self.doc_connectors = create_doc_connectors(self.settings)
@@ -205,6 +234,7 @@ class Container:
             "storage_purposes": s.storage_purposes,
             "storage": self.storage.describe(),
             "llm_provider": s.llm_provider, "llm_model": s.llm_model,
+            "chat_model": s.chat_model,
             "llm_max_tokens": s.llm_max_tokens, "bridge_url": s.bridge_url,
             "data_dir": str(s.data_dir),
             "pipeline_concurrency": s.pipeline_concurrency,
@@ -222,6 +252,7 @@ class Container:
             "auth_enabled": bool(s.auth_token),
             "catalog": {
                 "llm_providers": available_llm_providers(),
+                "llm_models": known_models_by_provider(),
                 "graph_backends": list(BACKEND_CHOICES["graph_backend"]),
                 "vector_backends": list(BACKEND_CHOICES["vector_backend"]),
                 "embedding_providers": list(BACKEND_CHOICES["embedding_provider"]),

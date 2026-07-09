@@ -5,13 +5,13 @@ import Pipeline from "./components/Pipeline";
 import GraphView from "./components/GraphView";
 import Files from "./components/Files";
 import Chat from "./components/Chat";
-import Workflows from "./components/Workflows";
 import Flows from "./components/Flows";
 import Search from "./components/Search";
 import Knowledge from "./components/Knowledge";
 import Prompts from "./components/Prompts";
 import Logs from "./components/Logs";
 import Settings from "./components/Settings";
+import { Toaster } from "./components/ui";
 
 const PAGES = [
   ["dashboard", "Dashboard"],
@@ -20,7 +20,6 @@ const PAGES = [
   ["files", "File Explorer"],
   ["search", "Search"],
   ["chat", "Agent Chat"],
-  ["workflows", "Workflows"],
   ["flows", "Workflow Studio"],
   ["knowledge", "Knowledge"],
   ["prompts", "Prompt Library"],
@@ -79,13 +78,13 @@ export default function App() {
         {page === "files" && <Files repo={repo} />}
         {page === "search" && <Search repo={repo} />}
         {page === "chat" && <Chat repo={repo} />}
-        {page === "workflows" && <Workflows repo={repo} />}
         {page === "flows" && <Flows />}
         {page === "knowledge" && <Knowledge />}
         {page === "prompts" && <Prompts />}
         {page === "logs" && <Logs />}
         {page === "settings" && <Settings />}
       </div>
+      <Toaster />
     </div>
   );
 }

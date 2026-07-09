@@ -18,6 +18,33 @@ def _e(source: str, target: str, when: str = "") -> dict:
 
 TEMPLATES: list[dict] = [
     {
+        "id": "github-issue-to-pr",
+        "name": "GitHub issue → PR",
+        "description": "Fetches a GitHub issue, gathers context from the repo and "
+                       "org knowledge, implements the fix via the coding workflow, "
+                       "and notifies when the PR is up.",
+        "inputs": ["repo_id", "issue_number"],
+        "nodes": [
+            _n("start", "start", "Inputs", 40, 160),
+            _n("issue", "github_issue_fetch", "Fetch issue", 230, 160,
+               repo_id="{{start.repo_id}}", number="{{start.issue_number}}"),
+            _n("gather", "context_gather", "Gather context", 440, 160,
+               repo_id="{{start.repo_id}}", query="{{issue.title}}",
+               sources='[{"kind": "kb_scope", "ref": "org", "priority": 4}]', k=10),
+            _n("code", "coding_workflow", "Fix & raise PR", 660, 160,
+               repo_id="{{start.repo_id}}",
+               goal="Fix GitHub issue {{issue.key}}: {{issue.title}}",
+               ticket_text="{{issue.description}}\n\nRELEVANT CONTEXT:\n{{gather.context}}",
+               auto_approve=True),
+            _n("notify", "notify", "Notify", 900, 160,
+               title="PR ready for issue {{issue.key}}",
+               message="{{code.summary}}", url="{{code.pr_url}}"),
+            _n("end", "end", "Done", 1100, 160, output="{{code.pr_url}}"),
+        ],
+        "edges": [_e("start", "issue"), _e("issue", "gather"), _e("gather", "code"),
+                  _e("code", "notify"), _e("notify", "end")],
+    },
+    {
         "id": "jira-story-to-pr",
         "name": "Jira story → PR → notify → update Jira",
         "description": "Fetches a ticket, implements it via the coding workflow, "

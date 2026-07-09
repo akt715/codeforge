@@ -20,6 +20,7 @@ embeddings, and a deterministic mock LLM. Point it at a real model with two env 
 
 ```bash
 CODEFORGE_LLM_PROVIDER=anthropic CODEFORGE_ANTHROPIC_API_KEY=sk-... codeforge-server
+CODEFORGE_LLM_PROVIDER=codex CODEFORGE_LLM_MODEL=codex codeforge-server
 ```
 
 No API key? If the **Claude Code Bridge** VS Code extension is running (status bar
@@ -70,6 +71,20 @@ cd frontend && npm install && npm run dev        # http://localhost:5180, proxie
 `npm run build` emits `frontend/dist/`, which the API server auto-serves when present —
 one process serves both API and UI in production.
 
+#### Workflow Studio context & smart paste
+
+Every workflow has a **Context** section at the bottom of the designer: reusable
+context for the whole flow — code repos, knowledge scopes (RAG), documents, and
+pinned notes. Paste a GitHub repo URL, Confluence page, docs/Medium article, or a
+knowledge-entry id and `POST /api/resolve` turns it into a structured source:
+unknown repos are auto-registered and indexed into the graph DB; web/Confluence
+pages are ingested into the knowledge store. Context-aware nodes (Gather context,
+Coding workflow) merge these sources automatically — no Gather-context shape is
+needed just to attach them; node-level sources override presets, which override
+workflow context. Connector fields are paste-friendly too: Jira/Linear fields
+accept full issue URLs, GitHub fields accept repo or issue URLs (an issue URL
+fills both repository and number).
+
 ## Architecture
 
 ```
@@ -83,7 +98,7 @@ codeforge/
 ├── parsing/          # language parsers → nodes/edges
 ├── graph/            # GraphStore contract: sqlite (default) | neo4j/memgraph
 ├── vector/           # EmbeddingModel + VectorStore contracts: local | openai, sqlite
-├── llm/              # LLMProvider: anthropic | openai | mock
+├── llm/              # LLMProvider: anthropic | openai | codex | mock
 ├── agents/           # retriever, planner, generator, validator, reviewer,
 │                     # pr_manager, chat, executor, 8 specialist agents
 ├── orchestrator/     # workflow state machine with approval gates + crash recovery
@@ -118,7 +133,7 @@ Everything is a `Settings` field, settable via env with the `CODEFORGE_` prefix 
 | --- | --- | --- |
 | `CODEFORGE_DATA_DIR` | `./data` | SQLite DB, cloned repos, workspaces |
 | `CODEFORGE_GRAPH_BACKEND` | `sqlite` | `sqlite` \| `neo4j` \| `memgraph` |
-| `CODEFORGE_LLM_PROVIDER` | `mock` | `anthropic` \| `openai` \| `bridge` \| `mock` |
+| `CODEFORGE_LLM_PROVIDER` | `mock` | `anthropic` \| `openai` \| `codex` \| `bridge` \| `mock` |
 | `CODEFORGE_LLM_MODEL` | `claude-sonnet-5` | model id for the provider |
 | `CODEFORGE_BRIDGE_URL` | `http://localhost:3999` | VS Code Claude Bridge endpoint (`bridge` provider) |
 | `CODEFORGE_EMBEDDING_PROVIDER` | `local` | `local` (offline hash) \| `openai` |

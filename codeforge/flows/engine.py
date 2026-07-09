@@ -33,8 +33,8 @@ TERMINAL = {"completed", "failed", "rejected", "cancelled"}
 
 @dataclass
 class FlowServices:
-    """Everything node executors may touch. Notifiers/tracker are getters
-    because the container rebuilds them on runtime reconfiguration."""
+    """Everything node executors may touch. Notifiers/tracker/github are
+    getters because the container rebuilds them on runtime reconfiguration."""
     retriever: object
     knowledge: object
     prompts: object
@@ -42,6 +42,11 @@ class FlowServices:
     workflows: object
     get_notifiers: Callable[[], list]
     get_tracker: Callable[[], object | None]
+    context_aggregator: object = None
+    context_configs: object = None
+    get_github: Callable[[], object | None] = lambda: None
+    get_repo: Callable[[str], dict] | None = None
+    resolver: object = None
 
 
 class FlowRunner:
@@ -59,15 +64,22 @@ class FlowRunner:
         definition = self.flows.get(flow_id)
         order = topological_order(definition["nodes"], definition["edges"])
         run_id = uuid.uuid4().hex[:12]
+        # Workflow-level context (the designer's Context section) rides along
+        # under the reserved 'flow' context key: context-aware nodes merge
+        # these sources automatically, and templates may reference
+        # {{flow.context_sources}}.
+        flow_context = [s for s in definition.get("context", [])
+                        if s.get("enabled", True)]
         run = {
             "flow_id": flow_id, "flow_name": definition["name"],
             "flow_version": definition["version"],
             "status": "running", "error": "", "waiting": None,
-            "inputs": inputs or {},
+            "inputs": inputs or {}, "flow_context": flow_context,
             "nodes": definition["nodes"], "edges": definition["edges"],
             "order": order, "position": 0,
             "node_states": {nid: {"status": "pending"} for nid in order},
-            "context": {"start": inputs or {}},
+            "context": {"start": inputs or {},
+                        "flow": {"context_sources": flow_context}},
             "started_at": time.time(), "finished_at": None,
         }
         self.store.put(RUNS, run_id, run)
@@ -89,7 +101,8 @@ class FlowRunner:
         for r in rows:
             slim.append({k: r[k] for k in
                          ("id", "flow_id", "flow_name", "flow_version", "status",
-                          "error", "waiting", "started_at", "finished_at") if k in r}
+                          "error", "waiting", "inputs", "started_at", "finished_at")
+                         if k in r}
                         | {"nodes_done": sum(1 for s in r["node_states"].values()
                                              if s["status"] == "done"),
                            "nodes_total": len(r["node_states"])})
@@ -212,24 +225,32 @@ class FlowRunner:
                 output = EXECUTORS[node_def["type"]](config, run["context"],
                                                      self.services, node_def)
             except Exception as exc:  # noqa: BLE001 — node failure ends the run
+                run = self.get(run_id)   # a cancel may have landed mid-execution
                 run["node_states"][node_id] = {
                     "status": "failed", "error": str(exc)[:800],
                     "duration_ms": round((time.time() - started) * 1000)}
-                run["status"] = "failed"
-                run["error"] = f"node '{node_def.get('label') or node_id}': {str(exc)[:500]}"
-                run["finished_at"] = time.time()
+                if run["status"] == "running":
+                    run["status"] = "failed"
+                    run["error"] = f"node '{node_def.get('label') or node_id}': {str(exc)[:500]}"
+                    run["finished_at"] = time.time()
+                    self.bus.publish("flow.finished", run_id=run_id, status="failed",
+                                     node_id=node_id, error=str(exc)[:300])
                 self.store.put(RUNS, run_id, run)
-                self.bus.publish("flow.finished", run_id=run_id, status="failed",
-                                 node_id=node_id, error=str(exc)[:300])
                 return
 
             output = output if isinstance(output, dict) else {"value": output}
+            # re-read before writing back: a cancel/reject may have landed while
+            # the node executed — the stale copy must not resurrect the run
+            run = self.get(run_id)
             run["context"][node_id] = output
             if node_def["type"] == "start":
                 run["context"]["start"] = output
             run["node_states"][node_id] = {
                 "status": "done", "output": output,
                 "duration_ms": round((time.time() - started) * 1000)}
+            if run["status"] != "running":
+                self.store.put(RUNS, run_id, run)   # keep the terminal status
+                return
             run["position"] += 1
             self.store.put(RUNS, run_id, run)
             self.bus.publish("flow.node.finished", run_id=run_id, node_id=node_id,

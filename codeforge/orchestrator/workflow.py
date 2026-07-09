@@ -26,6 +26,7 @@ import time
 import uuid
 
 from codeforge.agents.chat import ConversationManager  # noqa: F401  (re-export convenience)
+from codeforge.agents.context_aggregator import ContextAggregator
 from codeforge.agents.executor import ExecutionEngine
 from codeforge.agents.generator import CodeGenerator
 from codeforge.agents.planner import Planner
@@ -66,9 +67,10 @@ class WorkflowEngine:
     def __init__(self, db: Database, retriever: Retriever, planner: Planner,
                  generator: CodeGenerator, validator: Validator, reviewer: Reviewer,
                  pr_manager: PRManager, executor: ExecutionEngine, bus: EventBus,
-                 get_repo, max_retries: int = 2):
+                 get_repo, context_aggregator: ContextAggregator, max_retries: int = 2):
         self.db = db
         self.retriever = retriever
+        self.context_aggregator = context_aggregator
         self.planner = planner
         self.generator = generator
         self.validator = validator
@@ -82,13 +84,15 @@ class WorkflowEngine:
         self._global = threading.Lock()
 
     # ------------- public API -------------------------------------------
-    def create(self, repo_id: str, goal: str, ticket_text: str = "") -> dict:
+    def create(self, repo_id: str, goal: str, ticket_text: str = "",
+               context_sources: list[dict] | None = None) -> dict:
         wf_id = uuid.uuid4().hex[:12]
         now = time.time()
         self.db.execute(
-            "INSERT INTO workflows (id, repo_id, goal, state, branch, created_at, updated_at) "
-            "VALUES (?,?,?,?,?,?,?)",
-            (wf_id, repo_id, goal, WF.CREATED, f"codeforge/{wf_id}", now, now))
+            "INSERT INTO workflows (id, repo_id, goal, state, branch, "
+            "context_sources_json, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?)",
+            (wf_id, repo_id, goal, WF.CREATED, f"codeforge/{wf_id}",
+             json.dumps(context_sources or []), now, now))
         self._event(wf_id, None, WF.CREATED, goal[:200])
         if ticket_text:
             self.db.execute("INSERT INTO agent_memory (repo_id, kind, content, created_at) "
@@ -103,6 +107,11 @@ class WorkflowEngine:
         wf = dict(row)
         for col in ("plan_json", "validation_json", "review_json", "pr_json"):
             wf[col.replace("_json", "")] = json.loads(wf.pop(col) or "null")
+        wf["context_sources"] = json.loads(wf.pop("context_sources_json", None) or "[]")
+        ctx_row = self.db.query_one(
+            "SELECT content FROM agent_memory WHERE kind=? ORDER BY id DESC LIMIT 1",
+            (f"context:{wf_id}",))
+        wf["context"] = json.loads(ctx_row["content"]) if ctx_row else None
         wf["timeline"] = [dict(r) for r in self.db.query(
             "SELECT ts, from_state, to_state, detail FROM workflow_events "
             "WHERE workflow_id=? ORDER BY id", (wf_id,))]
@@ -210,13 +219,16 @@ class WorkflowEngine:
         self._set_state(wf["id"], wf["state"], WF.RETRIEVING, "retrieving context")
         repo = self.get_repo(wf["repo_id"])
         self.retriever.set_repo_root(wf["repo_id"], repo["local_path"])
-        ctx = self._with_retry(wf, "retrieve",
-                               lambda: self.retriever.retrieve(wf["repo_id"], wf["goal"], k=10))
+        ctx = self._with_retry(wf, "retrieve", lambda: self.context_aggregator.gather(
+            wf["repo_id"], wf["goal"], wf["context_sources"], k=10))
         self.db.execute("INSERT INTO agent_memory (repo_id, kind, content, created_at) VALUES (?,?,?,?)",
                         (wf["repo_id"], f"context:{wf['id']}",
-                         json.dumps({"files": ctx.file_list()}), time.time()))
+                         json.dumps({"files": ctx.file_list(),
+                                     "sources_consulted": ctx.sources_consulted,
+                                     "confidence": ctx.confidence}), time.time()))
         self._set_state(wf["id"], WF.RETRIEVING, WF.PLANNING,
-                        f"retrieved {len(ctx.snippets)} snippets from {len(ctx.file_list())} files")
+                        f"retrieved {len(ctx.snippets)} snippets from {len(ctx.file_list())} files "
+                        f"across {len(ctx.sources_consulted)} source(s), confidence={ctx.confidence}")
         self._ctx_cache = ctx
 
     def _do_plan(self, wf: dict) -> None:
@@ -224,7 +236,7 @@ class WorkflowEngine:
         if ctx is None or ctx.query != wf["goal"]:
             repo = self.get_repo(wf["repo_id"])
             self.retriever.set_repo_root(wf["repo_id"], repo["local_path"])
-            ctx = self.retriever.retrieve(wf["repo_id"], wf["goal"], k=10)
+            ctx = self.context_aggregator.gather(wf["repo_id"], wf["goal"], wf["context_sources"], k=10)
         ticket = self.db.query_one(
             "SELECT content FROM agent_memory WHERE kind=? ORDER BY id DESC LIMIT 1",
             (f"ticket:{wf['id']}",))
@@ -311,6 +323,10 @@ class WorkflowEngine:
 
     # ------------- persistence helpers ------------------------------------
     def _set_state(self, wf_id: str, from_state: str | None, to_state: str, detail: str = "") -> None:
+        # A step finishing after a cancel/reject must not resurrect the workflow.
+        cur = self.db.query_one("SELECT state FROM workflows WHERE id=?", (wf_id,))
+        if cur and cur["state"] in WF.TERMINAL and to_state not in WF.TERMINAL:
+            return
         self.db.execute("UPDATE workflows SET state=?, updated_at=? WHERE id=?",
                         (to_state, time.time(), wf_id))
         self._event(wf_id, from_state, to_state, detail)

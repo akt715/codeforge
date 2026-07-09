@@ -82,6 +82,15 @@ class KnowledgeService:
     def list(self, scope: str, limit: int = 200) -> list[dict]:
         return self.store.find(scope, limit=limit)
 
+    def get_any(self, entry_id: str) -> dict:
+        """Look up an entry by id without knowing its scope up front — used
+        when pinning a note as a context source, where only the id is stored."""
+        for scope in SCOPES:
+            doc = self.store.get(scope, entry_id)
+            if doc:
+                return doc
+        raise KeyError(f"knowledge entry {entry_id} not found in any scope")
+
     def delete(self, scope: str, entry_id: str) -> bool:
         doc = self.store.get(scope, entry_id)
         if not doc:

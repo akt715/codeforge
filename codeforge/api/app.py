@@ -37,14 +37,48 @@ class PathsBody(BaseModel):
     folder: str | None = None
 
 
+class ContextSourceIn(BaseModel):
+    """One attached context source. kind: repo (another repo's id) |
+    kb_scope (personal/team/org) | note (knowledge entry id, always included) |
+    doc (knowledge entry id — an ingested document/page, normal weight)."""
+    kind: str = Field(pattern="^(repo|kb_scope|note|doc)$")
+    ref: str
+    enabled: bool = True
+    priority: int = Field(3, ge=1, le=5)
+    pinned: bool = False
+    label: str = ""
+
+
 class WorkflowCreate(BaseModel):
+    """`ticket_key` takes a Jira/Linear key or URL, or a GitHub issue URL; the
+    goal is framed automatically from whatever it fetches. `instructions` is
+    the optional free-text box — extra guidance, or the whole goal when no
+    reference is given. `goal` stays accepted for SDK/backward compat."""
     repo_id: str
-    goal: str
+    goal: str = ""
     ticket_key: str = ""
+    instructions: str = ""
+    context_sources: list[ContextSourceIn] = []
+    context_config_id: str = ""
 
 
 class RejectBody(BaseModel):
     reason: str = ""
+
+
+class IssueFixBody(BaseModel):
+    context_sources: list[ContextSourceIn] = []
+    context_config_id: str = ""
+
+
+class ContextConfigCreate(BaseModel):
+    name: str
+    sources: list[ContextSourceIn] = []
+
+
+class ContextConfigUpdate(BaseModel):
+    name: str | None = None
+    sources: list[ContextSourceIn] | None = None
 
 
 class ChatCreate(BaseModel):
@@ -66,6 +100,7 @@ class LLMSettingsUpdate(BaseModel):
     empty API-key strings are ignored so a saved key is never wiped by accident."""
     provider: str | None = None
     model: str | None = None
+    chat_model: str | None = None
     max_tokens: int | None = None
     bridge_url: str | None = None
     anthropic_api_key: str | None = None
@@ -73,6 +108,7 @@ class LLMSettingsUpdate(BaseModel):
 
     def to_changes(self) -> dict:
         m = {"llm_provider": self.provider, "llm_model": self.model,
+             "chat_model": self.chat_model,
              "llm_max_tokens": self.max_tokens, "bridge_url": self.bridge_url,
              "anthropic_api_key": self.anthropic_api_key or None,
              "openai_api_key": self.openai_api_key or None}
@@ -137,6 +173,7 @@ class FlowCreate(BaseModel):
     nodes: list[dict]
     edges: list[dict] = []
     tags: list[str] = []
+    context: list[dict] = []
 
 
 class FlowUpdate(BaseModel):
@@ -145,7 +182,16 @@ class FlowUpdate(BaseModel):
     nodes: list[dict] | None = None
     edges: list[dict] | None = None
     tags: list[str] | None = None
+    context: list[dict] | None = None
     change_note: str = ""
+
+
+class ResolveBody(BaseModel):
+    """Smart-paste resolution: a URL/id/name → a structured reference,
+    ingesting unknown repos and web/Confluence pages along the way."""
+    input: str
+    ingest: bool = True
+    scope: str = "org"
 
 
 class FlowRunCreate(BaseModel):
@@ -628,7 +674,8 @@ def create_app(container: Container | None = None) -> FastAPI:
     def flows_create(body: FlowCreate) -> dict:
         try:
             return c.flows.create(body.name, body.nodes, body.edges,
-                                  description=body.description, tags=body.tags)
+                                  description=body.description, tags=body.tags,
+                                  context=body.context)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
 
@@ -644,7 +691,8 @@ def create_app(container: Container | None = None) -> FastAPI:
         try:
             return c.flows.update(flow_id, name=body.name, nodes=body.nodes,
                                   edges=body.edges, description=body.description,
-                                  tags=body.tags, change_note=body.change_note)
+                                  tags=body.tags, context=body.context,
+                                  change_note=body.change_note)
         except KeyError as exc:
             raise HTTPException(404, str(exc)) from exc
         except ValueError as exc:
@@ -715,17 +763,114 @@ def create_app(container: Container | None = None) -> FastAPI:
         except KeyError as exc:
             raise HTTPException(404, str(exc)) from exc
 
+    # ---------------- context configs (shared workflow context presets) -------
+    @app.get("/api/context-configs", dependencies=dep)
+    def context_configs_list() -> list[dict]:
+        return c.context_configs.list()
+
+    @app.post("/api/context-configs", dependencies=dep, status_code=201)
+    def context_configs_create(body: ContextConfigCreate) -> dict:
+        try:
+            return c.context_configs.create(
+                body.name, [s.model_dump() for s in body.sources])
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @app.get("/api/context-configs/{config_id}", dependencies=dep)
+    def context_configs_get(config_id: str) -> dict:
+        try:
+            return c.context_configs.get(config_id)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+    @app.put("/api/context-configs/{config_id}", dependencies=dep)
+    def context_configs_update(config_id: str, body: ContextConfigUpdate) -> dict:
+        try:
+            return c.context_configs.update(
+                config_id, name=body.name,
+                sources=None if body.sources is None
+                else [s.model_dump() for s in body.sources])
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+    @app.delete("/api/context-configs/{config_id}", dependencies=dep)
+    def context_configs_delete(config_id: str) -> dict:
+        if not c.context_configs.delete(config_id):
+            raise HTTPException(404, f"context config {config_id} not found")
+        return {"deleted": config_id}
+
+    # ---------------- smart-paste resolution ----------------------------------
+    @app.post("/api/resolve", dependencies=dep)
+    def resolve_reference(body: ResolveBody) -> dict:
+        """Paste-anything: repo URLs (auto-registered + indexed when unknown),
+        GitHub issue links, Jira/Linear links, Confluence pages and web URLs
+        (ingested into knowledge), knowledge ids, repo ids/names, kb scopes."""
+        try:
+            return c.resolver.resolve(body.input, ingest=body.ingest,
+                                      scope=body.scope)
+        except (ValueError, KeyError) as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001 — remote fetch/clone failures → 502
+            raise HTTPException(502, f"resolving {body.input!r} failed: {exc}") from exc
+
     # ---------------- workflows ----------------------------------------------
+    def _resolve_context_sources(explicit: list[ContextSourceIn],
+                                 config_id: str) -> list[dict]:
+        """Preset sources first (so explicit picks override on conflict is a
+        UI concern, not silently deduped here), then the explicit ones."""
+        sources: list[dict] = []
+        if config_id:
+            try:
+                sources.extend(c.context_configs.get(config_id)["sources"])
+            except KeyError as exc:
+                raise HTTPException(404, str(exc)) from exc
+        sources.extend(s.model_dump() for s in explicit)
+        return sources
+
     @app.post("/api/workflows", dependencies=dep, status_code=201)
     def create_workflow(body: WorkflowCreate) -> dict:
+        from codeforge.resolver import extract_ticket_key, parse_github_issue
+        ref = body.ticket_key.strip()
+        goal = body.goal.strip()
         ticket_text = ""
-        if body.ticket_key and c.issue_tracker:
-            try:
-                issue = c.issue_tracker.get_issue(body.ticket_key)
-                ticket_text = f"{issue['title']}\n\n{issue['description']}"
-            except Exception as exc:  # noqa: BLE001
-                ticket_text = f"(failed to fetch ticket {body.ticket_key}: {exc})"
-        return c.workflows.create(body.repo_id, body.goal, ticket_text=ticket_text)
+        gh_issue = parse_github_issue(ref) if ref else None
+        if gh_issue:
+            repo_url, number = gh_issue
+            if not c.github_browser:
+                ticket_text = (f"(GitHub is not configured — could not fetch {ref}; "
+                               "set a github_token in Settings → Connectors)")
+            else:
+                try:
+                    issue = c.github_browser.get_issue(repo_url, number)
+                    if not issue.get("title"):
+                        raise ValueError("issue not found or inaccessible")
+                    ticket_text = f"{issue['title']}\n\n{issue['description']}"
+                    goal = goal or f"Fix GitHub issue #{number}: {issue['title']}"
+                except Exception as exc:  # noqa: BLE001
+                    ticket_text = f"(failed to fetch issue {ref}: {exc})"
+        elif ref:
+            key = extract_ticket_key(ref) or ref
+            if c.issue_tracker:
+                try:
+                    issue = c.issue_tracker.get_issue(key)
+                    ticket_text = f"{issue['title']}\n\n{issue['description']}"
+                    goal = goal or f"{key}: {issue['title']}"
+                except Exception as exc:  # noqa: BLE001
+                    ticket_text = f"(failed to fetch ticket {key}: {exc})"
+            else:
+                ticket_text = f"(no issue tracker configured — could not fetch {key})"
+        instructions = body.instructions.strip()
+        if instructions:
+            goal = goal or instructions
+            if goal != instructions:
+                ticket_text = f"{ticket_text}\n\nADDITIONAL INSTRUCTIONS:\n{instructions}".strip()
+        if not goal:
+            hint = f"nothing could be framed automatically from {ref!r} — " if ref else ""
+            raise HTTPException(422, hint + "paste a reachable ticket/issue link "
+                                            "or describe what needs to be done")
+        sources = _resolve_context_sources(body.context_sources, body.context_config_id)
+        return c.workflows.create(body.repo_id, goal, ticket_text=ticket_text,
+                                  context_sources=sources)
 
     @app.get("/api/workflows", dependencies=dep)
     def list_workflows(repo_id: str | None = None) -> list[dict]:
@@ -766,6 +911,80 @@ def create_app(container: Container | None = None) -> FastAPI:
     @app.post("/api/workflows/{wf_id}/cancel", dependencies=dep)
     def cancel_workflow(wf_id: str) -> dict:
         return c.workflows.cancel(wf_id)
+
+    @app.post("/api/workflows/{wf_id}/restart", dependencies=dep, status_code=201)
+    def restart_workflow(wf_id: str) -> dict:
+        """Re-run a finished/cancelled workflow from scratch: a fresh workflow
+        with the same repo, goal, ticket text, and context sources."""
+        try:
+            old = c.workflows.get(wf_id)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        if old["state"] not in ("COMPLETED", "FAILED", "REJECTED", "CANCELLED"):
+            raise HTTPException(409, f"workflow is {old['state']} — cancel it first")
+        ticket = c.db.query_one(
+            "SELECT content FROM agent_memory WHERE kind=? ORDER BY id DESC LIMIT 1",
+            (f"ticket:{wf_id}",))
+        return c.workflows.create(
+            old["repo_id"], old["goal"],
+            ticket_text=ticket["content"] if ticket else "",
+            context_sources=old.get("context_sources") or [])
+
+    # ---------------- GitHub browsing (issues → workflows) --------------------
+    def _github_repo(repo_id: str) -> tuple[dict, object]:
+        try:
+            repo = c.pipeline.get_repo(repo_id)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        if not repo["url"]:
+            raise HTTPException(422, "repository has no remote URL")
+        if not c.github_browser:
+            raise HTTPException(422, "GitHub is not configured — set a github_token "
+                                     "in Settings → Connectors")
+        return repo, c.github_browser
+
+    @app.get("/api/repos/{repo_id}/github/issues", dependencies=dep)
+    def github_issues(repo_id: str, state: str = "open", labels: str = "",
+                      limit: int = 30) -> list[dict]:
+        repo, gh = _github_repo(repo_id)
+        return gh.list_issues(repo["url"], state=state, labels=labels, limit=limit)
+
+    @app.get("/api/repos/{repo_id}/github/pulls", dependencies=dep)
+    def github_pulls(repo_id: str, state: str = "open", limit: int = 30) -> list[dict]:
+        repo, gh = _github_repo(repo_id)
+        return gh.list_pull_requests(repo["url"], state=state, limit=limit)
+
+    @app.get("/api/repos/{repo_id}/github/labels", dependencies=dep)
+    def github_labels(repo_id: str, limit: int = 100) -> list[dict]:
+        repo, gh = _github_repo(repo_id)
+        return gh.list_labels(repo["url"], limit=limit)
+
+    @app.get("/api/repos/{repo_id}/github/milestones", dependencies=dep)
+    def github_milestones(repo_id: str, state: str = "open", limit: int = 50) -> list[dict]:
+        repo, gh = _github_repo(repo_id)
+        return gh.list_milestones(repo["url"], state=state, limit=limit)
+
+    @app.get("/api/repos/{repo_id}/github/releases", dependencies=dep)
+    def github_releases(repo_id: str, limit: int = 20) -> list[dict]:
+        repo, gh = _github_repo(repo_id)
+        return gh.list_releases(repo["url"], limit=limit)
+
+    @app.post("/api/repos/{repo_id}/github/issues/{number}/fix",
+              dependencies=dep, status_code=201)
+    def github_fix_issue(repo_id: str, number: int,
+                         body: IssueFixBody | None = None) -> dict:
+        """Turn a GitHub issue into a workflow: same pipeline as POST
+        /api/workflows, pre-filled from the issue instead of typed by hand."""
+        repo, gh = _github_repo(repo_id)
+        issue = gh.get_issue(repo["url"], number)
+        if not issue.get("title"):
+            raise HTTPException(404, f"issue #{number} not found or inaccessible")
+        body = body or IssueFixBody()
+        sources = _resolve_context_sources(body.context_sources, body.context_config_id)
+        return c.workflows.create(
+            repo_id, goal=f"Fix GitHub issue #{number}: {issue['title']}",
+            ticket_text=f"{issue['title']}\n\n{issue['description']}",
+            context_sources=sources)
 
     # ---------------- webhooks --------------------------------------------
     @app.post("/webhooks/github")

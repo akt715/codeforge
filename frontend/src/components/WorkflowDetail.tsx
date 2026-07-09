@@ -1,0 +1,264 @@
+import { useEffect, useState } from "react";
+import { api, Workflow } from "../api";
+import { Icon, toast } from "./ui";
+
+/* Self-polling detail + approval console for one coding-workflow run:
+   context/explainability, plan, validation, agent review, diff, and PR cards,
+   with the human approval gates. Rendered inside Workflow Studio — both for
+   standalone code changes and embedded in a flow run's node inspector. */
+
+export const WF_STATE_BADGE: Record<string, string> = {
+  COMPLETED: "green", FAILED: "red", REJECTED: "red", CANCELLED: "red",
+  AWAITING_PLAN_APPROVAL: "yellow", AWAITING_DIFF_APPROVAL: "yellow",
+  AWAITING_PR_APPROVAL: "yellow",
+};
+
+function Diff({ text }: { text: string }) {
+  return (
+    <div className="diff">
+      {text.split("\n").map((line, i) => {
+        let cls = "line";
+        if (line.startsWith("+++") || line.startsWith("---") || line.startsWith("diff ")) cls += " file";
+        else if (line.startsWith("@@")) cls += " hunk";
+        else if (line.startsWith("+")) cls += " add";
+        else if (line.startsWith("-")) cls += " del";
+        return <div key={i} className={cls}>{line || " "}</div>;
+      })}
+    </div>
+  );
+}
+
+export default function WorkflowDetail({ workflowId, onRestarted }: {
+  workflowId: string; onRestarted?: (newId: string) => void;
+}) {
+  const [wf, setWf] = useState<Workflow | null>(null);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    const load = () =>
+      api.get<Workflow>(`/api/workflows/${workflowId}`)
+        .then((w) => { setWf(w); setError(""); })
+        .catch((e) => setError(String(e)));
+    load();
+    const t = setInterval(load, 2000);
+    return () => clearInterval(t);
+  }, [workflowId]);
+
+  if (error) return <div className="error-text">{error}</div>;
+  if (!wf) return <div className="muted">Loading workflow…</div>;
+
+  const action = (path: string, body?: unknown) =>
+    api.post(`/api/workflows/${wf.id}/${path}`, body).catch((e) => alert(e));
+
+  return (
+    <>
+      <div className="card">
+        <div className="row spread">
+          <strong>{wf.goal}</strong>
+          <span className={`badge ${WF_STATE_BADGE[wf.state] ?? "blue"}`}>{wf.state}</span>
+        </div>
+        <div className="mono small muted">branch {wf.branch} · id {wf.id}</div>
+        {wf.error && <div className="error-text" style={{ marginTop: 6 }}>{wf.error}</div>}
+        {!["COMPLETED", "FAILED", "REJECTED", "CANCELLED"].includes(wf.state) ? (
+          <div className="row" style={{ marginTop: 8 }}>
+            <button className="danger" onClick={() => {
+              const reason = prompt("Reason (optional)") ?? "";
+              action("reject", { reason });
+            }}>Reject / abort</button>
+          </div>
+        ) : (
+          <div className="row" style={{ marginTop: 8 }}>
+            <button onClick={async () => {
+              try {
+                const nw = await api.post<Workflow>(`/api/workflows/${wf.id}/restart`);
+                toast(`Restarted as ${nw.id}`, "success");
+                onRestarted?.(nw.id);
+              } catch (e) { toast(e, "error"); }
+            }}><Icon name="redo" /> Restart</button>
+          </div>
+        )}
+      </div>
+
+      {(wf.context_sources.length > 0 || wf.context) && (
+        <div className="card">
+          <div className="row spread">
+            <h3 style={{ margin: 0 }}>Context</h3>
+            {wf.context && (
+              <span className="badge blue">confidence: {wf.context.confidence}</span>
+            )}
+          </div>
+          {wf.context_sources.length > 0 && (
+            <div className="small" style={{ marginTop: 6 }}>
+              <span className="muted">Attached: </span>
+              {wf.context_sources.map((s, i) => (
+                <span key={i} className="badge" style={{ marginRight: 4 }}>
+                  {s.kind}:{s.label || s.ref}
+                  {s.pinned ? " 📌" : ""}
+                  {s.enabled === false ? " (off)" : ""}
+                </span>
+              ))}
+            </div>
+          )}
+          {wf.context && wf.context.sources_consulted.length > 0 && (
+            <table style={{ marginTop: 8 }}>
+              <thead><tr><th>Source consulted</th><th>Snippets</th><th>Top score</th></tr></thead>
+              <tbody>
+                {wf.context.sources_consulted.map((s, i) => (
+                  <tr key={i}>
+                    <td><span className="badge">{s.kind}</span> {s.label || s.ref}</td>
+                    <td>{s.count}</td>
+                    <td>{s.top_score}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+      )}
+
+      {wf.plan && (
+        <div className="card">
+          <div className="row spread">
+            <h3 style={{ margin: 0 }}>Implementation plan</h3>
+            <span className="row">
+              <span className="badge purple">complexity: {wf.plan.estimated_complexity}</span>
+              <span className="badge blue">confidence: {wf.plan.confidence}</span>
+            </span>
+          </div>
+          <p>{wf.plan.summary}</p>
+          <table>
+            <thead><tr><th>File</th><th>Action</th><th>Why</th><th>Impact</th></tr></thead>
+            <tbody>
+              {wf.plan.files_to_change.map((f) => (
+                <tr key={f.path}>
+                  <td className="mono">{f.path}</td>
+                  <td><span className="badge">{f.action}</span></td>
+                  <td>{f.reason}</td><td>{f.expected_impact}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <div className="kv" style={{ marginTop: 10 }}>
+            <span className="k">Risks</span><span>{wf.plan.risks?.join("; ") || "—"}</span>
+            <span className="k">Dependencies</span><span>{wf.plan.dependencies?.join("; ") || "—"}</span>
+            <span className="k">Test strategy</span><span>{wf.plan.test_strategy || "—"}</span>
+            <span className="k">Migrations</span><span>{wf.plan.migration_requirements || "—"}</span>
+            <span className="k">Breaking changes</span><span>{wf.plan.breaking_changes?.join("; ") || "None"}</span>
+          </div>
+          {wf.state === "AWAITING_PLAN_APPROVAL" && (
+            <div className="row" style={{ marginTop: 12 }}>
+              <button className="success" onClick={() => action("approve-plan")}>
+                Approve plan — start implementation
+              </button>
+              <button className="danger" onClick={() => {
+                const reason = prompt("Why reject?") ?? "";
+                action("reject", { reason });
+              }}>Reject</button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {wf.validation && (
+        <div className="card">
+          <h3 style={{ marginTop: 0 }}>Validation
+            {" "}<span className={`badge ${wf.validation.passed ? "green" : "red"}`}>
+              {wf.validation.passed ? "passed" : "failed"}</span></h3>
+          {wf.validation.steps.map((s) => (
+            <details key={s.step} style={{ marginBottom: 6 }}>
+              <summary>
+                {s.step} {s.skipped ? <span className="badge">skipped</span>
+                  : <span className={`badge ${s.ok ? "green" : "red"}`}>
+                    {s.ok ? "ok" : `exit ${s.exit_code}`}</span>}
+                {s.duration_s != null && <span className="muted small"> {s.duration_s}s</span>}
+              </summary>
+              {!s.skipped && <pre className="small" style={{ overflow: "auto" }}>
+                {(s.stdout || "") + (s.stderr || "") || "(no output)"}</pre>}
+            </details>
+          ))}
+        </div>
+      )}
+
+      {wf.review && (
+        <div className="card">
+          <h3 style={{ marginTop: 0 }}>Agent review
+            {" "}<span className={`badge ${wf.review.verdict === "approve" ? "green" : "yellow"}`}>
+              {wf.review.verdict} · {wf.review.score}/10</span></h3>
+          <p className="small">{wf.review.summary}</p>
+          {wf.review.findings?.map((f, i) => (
+            <div key={i} className="small" style={{ marginBottom: 4 }}>
+              <span className={`badge ${f.severity === "high" ? "red" : f.severity === "medium" ? "yellow" : ""}`}>
+                {f.severity}</span> <span className="mono">{f.file}</span>: {f.issue}
+              {f.suggestion && <span className="muted"> — {f.suggestion}</span>}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {wf.diff_text && (
+        <div className="card">
+          <h3 style={{ marginTop: 0 }}>Generated diff</h3>
+          <Diff text={wf.diff_text} />
+          {wf.state === "AWAITING_DIFF_APPROVAL" && (
+            <div className="row" style={{ marginTop: 12 }}>
+              <button className="success" onClick={() => action("approve-diff")}>
+                Approve diff — commit changes
+              </button>
+              <button className="danger" onClick={() => {
+                const reason = prompt("Why reject?") ?? "";
+                action("reject", { reason });
+              }}>Reject</button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {wf.pr?.content && (
+        <div className="card">
+          <h3 style={{ marginTop: 0 }}>Pull request</h3>
+          <div className="kv">
+            <span className="k">Title</span><strong>{wf.pr.content.title}</strong>
+            <span className="k">Description</span><span style={{ whiteSpace: "pre-wrap" }}>{wf.pr.content.description}</span>
+            <span className="k">Testing notes</span><span>{wf.pr.content.testing_notes}</span>
+            <span className="k">Rollout</span><span>{wf.pr.content.rollout_notes}</span>
+            <span className="k">Rollback</span><span>{wf.pr.content.rollback_notes}</span>
+            <span className="k">Release notes</span><span>{wf.pr.content.release_notes}</span>
+          </div>
+          {wf.state === "AWAITING_PR_APPROVAL" && (
+            <div className="row" style={{ marginTop: 12 }}>
+              <span>Would you like me to create the Pull Request?</span>
+              <button className="success" onClick={() => action("approve-pr")}>
+                Yes — create PR
+              </button>
+              <button className="danger" onClick={() => {
+                const reason = prompt("Why not?") ?? "";
+                action("reject", { reason });
+              }}>No</button>
+            </div>
+          )}
+          {wf.pr.created && (
+            <div style={{ marginTop: 10 }}>
+              {wf.pr.created.url
+                ? <a href={wf.pr.created.url} target="_blank" style={{ color: "var(--primary)" }}>
+                    PR #{wf.pr.created.number} ↗</a>
+                : <span className="muted">{wf.pr.created.note}</span>}
+            </div>
+          )}
+        </div>
+      )}
+
+      <div className="card">
+        <h3 style={{ marginTop: 0 }}>Execution timeline</h3>
+        <div className="timeline">
+          {wf.timeline.map((t, i) => (
+            <div className="tl-item" key={i}>
+              <div className="tl-time">{new Date(t.ts * 1000).toLocaleTimeString()}</div>
+              <div><strong>{t.to_state}</strong>
+                <span className="muted small"> {t.detail}</span></div>
+            </div>
+          ))}
+        </div>
+      </div>
+    </>
+  );
+}

@@ -54,14 +54,31 @@ export interface ValidationStep {
   stdout?: string; stderr?: string; duration_s?: number; command?: string;
 }
 
+export interface ContextSource {
+  kind: string; ref: string; enabled?: boolean; priority?: number;
+  pinned?: boolean; label?: string;
+}
+
+export interface SourceConsulted {
+  kind: string; ref: string; label: string; count: number; top_score: number;
+}
+
 export interface Workflow {
   id: string; repo_id: string; goal: string; state: string; branch: string; error?: string;
   plan?: Plan | null; diff_text?: string | null;
   validation?: { passed: boolean; steps: ValidationStep[] } | null;
   review?: { verdict: string; score: number; summary: string; findings: { severity: string; file: string; issue: string; suggestion?: string }[] } | null;
   pr?: { content?: Record<string, string>; created?: { url?: string; number?: number; note?: string } } | null;
+  context_sources: ContextSource[];
+  context?: { files: string[]; sources_consulted: SourceConsulted[];
+    confidence: number } | null;
   timeline: { ts: number; from_state: string | null; to_state: string; detail: string }[];
   created_at: number; updated_at: number;
+}
+
+export interface ContextConfig {
+  id: string; name: string; sources: ContextSource[];
+  created_at?: number; updated_at?: number;
 }
 
 export interface GraphData {
@@ -70,6 +87,14 @@ export interface GraphData {
 }
 
 export interface LogEntry { id: string; ts: number; level: string; logger: string; message: string }
+
+/* GET /api/events — recent event-bus items (flow.*, workflow.*, pipeline.*). */
+export interface BusEvent {
+  id: string; topic: string; ts: number;
+  run_id?: string; node_id?: string; type?: string; status?: string; error?: string;
+  message?: string; detail?: string; flow_name?: string;
+  workflow_id?: string; gate?: string; from_state?: string; to_state?: string;
+}
 
 export interface Snippet {
   path: string; start_line: number; end_line: number; text: string; why: string;
@@ -109,7 +134,15 @@ export interface FlowEdge { source: string; target: string; when?: string }
 export interface FlowDef {
   id: string; name: string; description: string; tags: string[];
   nodes: FlowNode[]; edges: FlowEdge[]; version: number; change_note?: string;
+  context?: ContextSource[];
   node_count?: number; created_at?: number; updated_at?: number;
+}
+
+/* POST /api/resolve — smart-paste resolution of URLs/ids/names into
+   structured references (repos auto-ingested, pages saved to knowledge). */
+export interface ResolveResult {
+  kind: string; ref: string; label?: string; url?: string; status?: string;
+  origin?: string; number?: number; repo_id?: string; repo_url?: string;
 }
 
 export interface NodeTypeField {
@@ -127,6 +160,7 @@ export interface FlowRun {
   status: string; error: string;
   waiting: { node_id: string; label: string; message: string } | null;
   inputs: Record<string, string>;
+  flow_context?: ContextSource[];
   nodes: FlowNode[]; edges: FlowEdge[]; order: string[]; position: number;
   node_states: Record<string, { status: string; error?: string; duration_ms?: number;
     output?: Record<string, unknown> }>;

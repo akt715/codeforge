@@ -5,6 +5,7 @@ type SettingsMap = Record<string, string | number | boolean>;
 
 interface Catalog {
   llm_providers: string[];
+  llm_models: Record<string, string[]>;
   graph_backends: string[];
   vector_backends: string[];
   embedding_providers: string[];
@@ -60,6 +61,7 @@ function KvCard({ title, data, note }: { title: string; data: SettingsMap; note?
 function LLMCard({ s, onSaved }: { s: SettingsSnapshot; onSaved: () => void }) {
   const [provider, setProvider] = useState(String(s.llm_provider));
   const [model, setModel] = useState(String(s.llm_model));
+  const [chatModel, setChatModel] = useState(String(s.chat_model ?? ""));
   const [bridgeUrl, setBridgeUrl] = useState(String(s.bridge_url));
   const [apiKey, setApiKey] = useState("");
   const [busy, setBusy] = useState<"" | "test" | "save">("");
@@ -72,8 +74,8 @@ function LLMCard({ s, onSaved }: { s: SettingsSnapshot; onSaved: () => void }) {
     (provider === "openai" && s.openai_key_set);
 
   const payload = () => {
-    const p: Record<string, string> = { provider, model };
-    if (provider === "bridge") p.bridge_url = bridgeUrl;
+    const p: Record<string, string> = { provider, model, chat_model: chatModel };
+    if (provider === "bridge" || provider === "codex") p.bridge_url = bridgeUrl;
     if (needsKey && apiKey) {
       p[provider === "anthropic" ? "anthropic_api_key" : "openai_api_key"] = apiKey;
     }
@@ -112,9 +114,17 @@ function LLMCard({ s, onSaved }: { s: SettingsSnapshot; onSaved: () => void }) {
 
         <label>Model</label>
         <input value={model} onChange={(e) => setModel(e.target.value)}
-          placeholder="e.g. claude-opus-4-8" />
+          list="llm-model-options" placeholder="e.g. claude-opus-4-8" />
+        <datalist id="llm-model-options">
+          {(s.catalog.llm_models[provider] || []).map((m) => <option key={m} value={m} />)}
+        </datalist>
 
-        {provider === "bridge" && (
+        <label>Chat model</label>
+        <input value={chatModel} onChange={(e) => setChatModel(e.target.value)}
+          list="llm-model-options"
+          placeholder="optional faster model for Agent Chat, e.g. claude-haiku-4-5" />
+
+        {(provider === "bridge" || provider === "codex") && (
           <>
             <label>Bridge URL</label>
             <input value={bridgeUrl} onChange={(e) => setBridgeUrl(e.target.value)}
@@ -131,9 +141,9 @@ function LLMCard({ s, onSaved }: { s: SettingsSnapshot; onSaved: () => void }) {
         )}
       </div>
 
-      {provider === "bridge" && (
+      {(provider === "bridge" || provider === "codex") && (
         <div className="muted small" style={{ marginTop: 8 }}>
-          Requires the VS Code Claude Bridge extension running on that port. No API key needed.
+          Requires the local VS Code bridge running on that port. No API key needed.
         </div>
       )}
 

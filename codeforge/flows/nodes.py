@@ -117,27 +117,105 @@ def _delay(config, ctx, svc, node_def):
 
 # ---------------- connectors ---------------------------------------------------
 
+def _ticket_key(value) -> str:
+    """A bare key passes through; a pasted tracker URL (…/browse/ABC-123,
+    linear.app/…/issue/ENG-42/…) yields its key."""
+    from codeforge.resolver import extract_ticket_key
+    raw = str(value)
+    return (extract_ticket_key(raw) or raw) if "://" in raw else raw
+
+
 @node(NodeSpec("ticket_fetch", "Fetch ticket", "connector",
                "Reads an issue from the configured tracker (Jira/Linear).",
-               (field("key", "Ticket key", required=True,
-                      help="e.g. ABC-123 or {{start.ticket_key}}"),)))
+               (field("key", "Ticket key or URL", required=True,
+                      help="e.g. ABC-123, a pasted issue URL, or "
+                           "{{start.ticket_key}}"),)))
 def _ticket_fetch(config, ctx, svc, node_def):
     tracker = svc.get_tracker()
     if tracker is None:
         raise RuntimeError("no issue tracker configured (Settings → Connectors)")
-    return tracker.get_issue(str(config["key"]))
+    return tracker.get_issue(_ticket_key(config["key"]))
 
 
 @node(NodeSpec("ticket_comment", "Comment on ticket", "connector",
                "Writes a comment back to the issue tracker.",
-               (field("key", "Ticket key", required=True),
+               (field("key", "Ticket key or URL", required=True),
                 field("comment", "Comment", "textarea", required=True))))
 def _ticket_comment(config, ctx, svc, node_def):
     tracker = svc.get_tracker()
     if tracker is None:
         raise RuntimeError("no issue tracker configured (Settings → Connectors)")
-    tracker.add_comment(str(config["key"]), str(config["comment"]))
-    return {"ok": True, "key": str(config["key"])}
+    key = _ticket_key(config["key"])
+    tracker.add_comment(key, str(config["comment"]))
+    return {"ok": True, "key": key}
+
+
+def _repo_id(svc, value) -> str:
+    """Repo id for a pasted reference: an id passes through; a remote URL or
+    repo name resolves to the registered repository."""
+    ref = str(value)
+    if svc.resolver is not None:
+        repo = svc.resolver.find_repo(ref)
+        if repo:
+            return repo["id"]
+    return ref
+
+
+def _github(svc, repo_ref: str) -> tuple[dict, object]:
+    gh = svc.get_github()
+    if gh is None:
+        raise RuntimeError("GitHub is not configured (Settings → Connectors)")
+    # A pasted URL works even for unregistered repos (issue browsing only
+    # needs the remote); ids/names go through the registered-repo lookup.
+    repo = svc.resolver.repo_reference(repo_ref) if svc.resolver is not None else None
+    if repo is None:
+        if svc.get_repo is None:
+            raise RuntimeError("repository lookup unavailable")
+        repo = svc.get_repo(repo_ref)
+    if not repo.get("url"):
+        raise RuntimeError(f"repository {repo_ref} has no remote URL")
+    return repo, gh
+
+
+@node(NodeSpec("github_issues", "List GitHub issues", "connector",
+               "Lists issues from the repository's GitHub remote.",
+               (field("repo_id", "Repository", required=True,
+                      help="repo id, name, or pasted GitHub URL — "
+                           "usually {{start.repo_id}}"),
+                field("state", "State", default="open", help="open | closed | all"),
+                field("labels", "Labels", help="comma-separated label filter"),
+                field("limit", "Max issues", "number", default=20))))
+def _github_issues(config, ctx, svc, node_def):
+    repo, gh = _github(svc, str(config["repo_id"]))
+    issues = gh.list_issues(repo["url"], state=str(config.get("state") or "open"),
+                            labels=str(config.get("labels") or ""),
+                            limit=int(config.get("limit") or 20))
+    return {"issues": issues, "count": len(issues)}
+
+
+@node(NodeSpec("github_issue_fetch", "Fetch GitHub issue", "connector",
+               "Reads one GitHub issue; feed its title/description into a "
+               "coding workflow to fix it.",
+               (field("repo_id", "Repository",
+                      help="repo id, name, or pasted GitHub URL — usually "
+                           "{{start.repo_id}}; optional when the issue URL "
+                           "is pasted below"),
+                field("number", "Issue number or URL", required=True,
+                      help="e.g. {{start.issue_number}} or a pasted "
+                           "github.com/…/issues/42 link"))))
+def _github_issue_fetch(config, ctx, svc, node_def):
+    from codeforge.resolver import parse_github_issue
+    repo_ref, raw = str(config.get("repo_id", "")), str(config["number"])
+    parsed = parse_github_issue(raw) if "://" in raw else None
+    if parsed:
+        repo_ref, number = repo_ref or parsed[0], parsed[1]
+    else:
+        number = int(raw)
+    repo, gh = _github(svc, repo_ref)
+    issue = gh.get_issue(repo["url"], number)
+    if not issue.get("title"):
+        raise RuntimeError(f"issue #{number} not found or inaccessible")
+    return issue
 
 
 @node(NodeSpec("notify", "Notify", "connector",
@@ -168,6 +246,55 @@ def _webhook(config, ctx, svc, node_def):
 
 
 # ---------------- knowledge & prompts -----------------------------------------
+
+def _parse_context_sources(config, svc, ctx=None) -> list[dict]:
+    """Attached context sources for a node: the workflow's Context section
+    first, then a saved preset (context_config_id), then an inline JSON list.
+    Duplicate (kind, ref) pairs collapse to the most specific entry — node
+    config overrides preset overrides workflow context."""
+    import json as _json
+    sources: list[dict] = list((ctx or {}).get("flow", {}).get("context_sources", []))
+    config_id = str(config.get("context_config_id") or "").strip()
+    if config_id:
+        if svc.context_configs is None:
+            raise RuntimeError("context configs service unavailable")
+        sources.extend(svc.context_configs.get(config_id)["sources"])
+    inline = config.get("sources", "")
+    if isinstance(inline, str):
+        inline = _json.loads(inline) if inline.strip() else []
+    if not isinstance(inline, list):
+        raise ValueError("sources must be a JSON list of context-source objects")
+    sources.extend(inline)
+    merged = {(s.get("kind"), s.get("ref")): s for s in sources}
+    return list(merged.values())
+
+
+@node(NodeSpec("context_gather", "Gather context", "knowledge",
+               "Hybrid retrieval across the repo plus the workflow's Context "
+               "section and any extra sources — other repos, knowledge scopes, "
+               "documents, and pinned notes — with per-source priority and a "
+               "sources-consulted report.",
+               (field("repo_id", "Repository", required=True,
+                      help="repo id, name, or URL — usually {{start.repo_id}}"),
+                field("query", "Query", required=True),
+                field("sources", "Extra context sources (JSON)", "textarea", default="[]",
+                      help="the workflow's Context section is included "
+                           'automatically; e.g. [{"kind":"kb_scope","ref":"org",'
+                           '"priority":4},{"kind":"note","ref":"<entry id>"}]'),
+                field("context_config_id", "Saved context preset id",
+                      help="id from /api/context-configs; merged before inline sources"),
+                field("k", "Max results", "number", default=10))))
+def _context_gather(config, ctx, svc, node_def):
+    if svc.context_aggregator is None:
+        raise RuntimeError("context aggregator unavailable")
+    sources = _parse_context_sources(config, svc, ctx)
+    actx = svc.context_aggregator.gather(_repo_id(svc, config["repo_id"]),
+                                         str(config["query"]),
+                                         sources, k=int(config.get("k") or 10))
+    return {"context": actx.as_prompt(max_chars=10000), "files": actx.file_list(),
+            "sources_consulted": actx.sources_consulted,
+            "confidence": actx.confidence}
+
 
 @node(NodeSpec("kb_search", "Search knowledge", "knowledge",
                "Semantic search over the personal/team/org knowledge stores.",
@@ -216,12 +343,12 @@ def _prompt(config, ctx, svc, node_def):
 
 @node(NodeSpec("code_search", "Search code", "code",
                "Hybrid graph+vector retrieval over an indexed repository.",
-               (field("repo_id", "Repository id", required=True,
-                      help="usually {{start.repo_id}}"),
+               (field("repo_id", "Repository", required=True,
+                      help="repo id, name, or URL — usually {{start.repo_id}}"),
                 field("query", "Query", required=True),
                 field("k", "Max results", "number", default=8))))
 def _code_search(config, ctx, svc, node_def):
-    rctx = svc.retriever.retrieve(str(config["repo_id"]), str(config["query"]),
+    rctx = svc.retriever.retrieve(_repo_id(svc, config["repo_id"]), str(config["query"]),
                                   k=int(config.get("k") or 8))
     return {"context": rctx.as_prompt(max_chars=10000), "files": rctx.file_list(),
             "snippets": rctx.snippets[:8]}
@@ -229,15 +356,23 @@ def _code_search(config, ctx, svc, node_def):
 
 @node(NodeSpec("coding_workflow", "Coding workflow", "code",
                "Runs the full plan→edit→validate→review→PR engine.",
-               (field("repo_id", "Repository id", required=True),
+               (field("repo_id", "Repository", required=True,
+                      help="repo id, name, or URL of an indexed repository"),
                 field("goal", "Goal", "textarea", required=True),
                 field("ticket_text", "Ticket text", "textarea"),
+                field("sources", "Extra context sources (JSON)", "textarea", default="[]",
+                      help="the workflow's Context section is included "
+                           'automatically; e.g. [{"kind":"kb_scope","ref":"org"}]'),
+                field("context_config_id", "Saved context preset id",
+                      help="id from /api/context-configs"),
                 field("auto_approve", "Auto-approve gates", "bool", default=True,
-                      help="off: the run pauses at the engine's own approval gates"),
+                      help="off: the engine pauses at its approval gates — review "
+                           "them by selecting this node in the run monitor"),
                 field("timeout_s", "Timeout (s)", "number", default=600))))
 def _coding_workflow(config, ctx, svc, node_def):
-    wf = svc.workflows.create(str(config["repo_id"]), str(config["goal"]),
-                              ticket_text=str(config.get("ticket_text", "")))
+    wf = svc.workflows.create(_repo_id(svc, config["repo_id"]), str(config["goal"]),
+                              ticket_text=str(config.get("ticket_text", "")),
+                              context_sources=_parse_context_sources(config, svc, ctx))
     auto = config.get("auto_approve", True) in (True, "true", "True", 1, "1")
     deadline = time.time() + float(config.get("timeout_s") or 600)
     approve = {"AWAITING_PLAN_APPROVAL": svc.workflows.approve_plan,
@@ -250,7 +385,7 @@ def _coding_workflow(config, ctx, svc, node_def):
             break
         if state in approve:
             if not auto:
-                break                      # leave it gated in the Workflows page
+                break     # leave it gated — approve via this node in the run monitor
             approve[state](wf["id"])
         time.sleep(0.2)
     else:
