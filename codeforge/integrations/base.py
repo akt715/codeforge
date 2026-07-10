@@ -32,8 +32,21 @@ class IssueTracker(ABC):
         """Returns {key, title, description, status, url}."""
 
     def add_comment(self, key: str, body: str) -> dict:
-        """Write-back (optional capability; full PM write-back lands in Phase 4)."""
+        """Write-back (optional capability)."""
         raise NotImplementedError(f"{self.name} does not support comments yet")
+
+    def update_issue(self, key: str, fields: dict) -> dict:
+        """Updates issue fields (title/description/...). Optional capability."""
+        raise NotImplementedError(f"{self.name} does not support updates yet")
+
+    def list_transitions(self, key: str) -> list[dict]:
+        """Available status transitions: [{id, name}]. Optional capability."""
+        raise NotImplementedError(f"{self.name} does not support transitions yet")
+
+    def transition_issue(self, key: str, transition: str, comment: str = "") -> dict:
+        """Moves the issue to a new status (by transition/state name or id).
+        Optional capability."""
+        raise NotImplementedError(f"{self.name} does not support transitions yet")
 
 
 class Notifier(ABC):
@@ -41,6 +54,33 @@ class Notifier(ABC):
 
     @abstractmethod
     def notify(self, title: str, message: str, url: str = "") -> bool: ...
+
+    def notify_approval(self, title: str, message: str, approve_url: str,
+                        reject_url: str, details_url: str = "") -> bool:
+        """Interactive approval request. Channels with native buttons override
+        this; everyone else gets the links appended to a plain notification."""
+        body = (f"{message}\n\nApprove: {approve_url}\nReject: {reject_url}")
+        return self.notify(title, body, url=details_url)
+
+
+class CICDProvider(ABC):
+    """Triggers and monitors CI/CD pipelines so flows can gate on real builds.
+
+    `run_status` must return {run_id, status, url, result} where `result` is
+    "" while running and "success"/"failure"/... once finished — flows branch
+    on it via edge `when` labels.
+    """
+
+    name: str = "base"
+
+    @abstractmethod
+    def trigger(self, pipeline: str, ref: str = "", inputs: dict | None = None,
+                repo_url: str = "") -> dict:
+        """Starts a pipeline; returns {run_id, url, status}."""
+
+    @abstractmethod
+    def run_status(self, run_id: str, repo_url: str = "") -> dict:
+        """Returns {run_id, status, url, result}."""
 
 
 class DocConnector(ABC):
@@ -61,6 +101,7 @@ _GIT: dict[str, Callable] = {}
 _TRACKERS: dict[str, Callable] = {}
 _NOTIFIERS: dict[str, Callable] = {}
 _DOCS: dict[str, Callable] = {}
+_CICD: dict[str, Callable] = {}
 
 
 def register_git_provider(name: str):
@@ -91,7 +132,15 @@ def register_doc_connector(name: str):
     return deco
 
 
+def register_cicd_provider(name: str):
+    def deco(cls):
+        _CICD[name] = cls
+        return cls
+    return deco
+
+
 def _load_builtins() -> None:
+    import codeforge.integrations.cicd             # noqa: F401
     import codeforge.integrations.doc_connectors   # noqa: F401
     import codeforge.integrations.git_providers    # noqa: F401
     import codeforge.integrations.issue_trackers   # noqa: F401
@@ -122,6 +171,10 @@ def create_issue_tracker(settings) -> IssueTracker | None:
     _load_builtins()
     if settings.jira_base_url and settings.jira_api_token:
         return _TRACKERS["jira"](settings=settings)
+    if settings.azure_boards_org_url and settings.azure_boards_pat:
+        return _TRACKERS["azure_boards"](settings=settings)
+    if settings.servicenow_instance_url and settings.servicenow_password:
+        return _TRACKERS["servicenow"](settings=settings)
     if settings.linear_api_key:
         return _TRACKERS["linear"](settings=settings)
     return None
@@ -134,7 +187,22 @@ def create_notifiers(settings) -> list[Notifier]:
         out.append(_NOTIFIERS["slack"](settings=settings))
     if settings.teams_webhook_url:
         out.append(_NOTIFIERS["teams"](settings=settings))
+    if settings.google_chat_webhook_url:
+        out.append(_NOTIFIERS["google_chat"](settings=settings))
+    if settings.smtp_host and settings.smtp_to:
+        out.append(_NOTIFIERS["email"](settings=settings))
     return out
+
+
+def create_cicd_provider(settings) -> CICDProvider | None:
+    _load_builtins()
+    # Jenkins first: configuring it is an explicit opt-in, while a GitHub
+    # token is usually present anyway for PR creation.
+    if settings.jenkins_base_url and settings.jenkins_api_token:
+        return _CICD["jenkins"](settings=settings)
+    if settings.github_token:
+        return _CICD["github_actions"](settings=settings)
+    return None
 
 
 def create_doc_connectors(settings) -> list[DocConnector]:

@@ -9,6 +9,8 @@ import Flows from "./components/Flows";
 import Search from "./components/Search";
 import Knowledge from "./components/Knowledge";
 import Prompts from "./components/Prompts";
+import Agents from "./components/Agents";
+import Admin from "./components/Admin";
 import Logs from "./components/Logs";
 import Settings from "./components/Settings";
 import { Toaster } from "./components/ui";
@@ -21,9 +23,11 @@ const PAGES = [
   ["search", "Search"],
   ["chat", "Agent Chat"],
   ["flows", "Workflow Studio"],
+  ["agents", "Agents"],
   ["knowledge", "Knowledge"],
   ["prompts", "Prompt Library"],
   ["logs", "Logs"],
+  ["admin", "Admin"],
   ["settings", "Settings"],
 ] as const;
 
@@ -79,9 +83,11 @@ export default function App() {
         {page === "search" && <Search repo={repo} />}
         {page === "chat" && <Chat repo={repo} />}
         {page === "flows" && <Flows />}
+        {page === "agents" && <Agents />}
         {page === "knowledge" && <Knowledge />}
         {page === "prompts" && <Prompts />}
         {page === "logs" && <Logs />}
+        {page === "admin" && <Admin />}
         {page === "settings" && <Settings />}
       </div>
       <Toaster />

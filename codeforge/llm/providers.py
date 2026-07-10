@@ -212,6 +212,12 @@ class MockProvider(LLMProvider):
                               "issue": "Mock finding for demonstration purposes.",
                               "recommendation": "No action required."}],
                 "risks": ["Mock provider does not analyze real semantics."]})
+        if "TASK:testgen" in system:
+            return json.dumps({
+                "files": [{"path": "tests/test_codeforge_generated.py",
+                           "content": "def test_generated_by_mock():\n"
+                                      "    assert True\n"}],
+                "notes": "Mock test generation (llm_provider=mock)."})
         if "TASK:chat" in system:
             return ("(mock) Based on the retrieved context, here is what I found:\n\n"
                     + user_text[:500])

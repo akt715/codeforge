@@ -1,0 +1,230 @@
+"""Agents v2: per-agent LLM routing (profiles + per-node overrides), domain
+guardrails (out_of_domain verdicts), availability toggles, and the test
+agent — detect / run / generate against real workspaces, offline."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from codeforge.agents.specialists import ROLES, SpecialistAgent
+from codeforge.agents.test_agent import TestAgent
+
+
+def _n(nid, ntype, **config):
+    return {"id": nid, "type": ntype, "label": nid, "x": 0, "y": 0, "config": config}
+
+
+def _e(source, target, when=""):
+    return {"source": source, "target": target, "when": when}
+
+
+def _wait_run(client, wait_until, run_id, statuses=("completed",), timeout=60):
+    return wait_until(
+        lambda: (r := client.get(f"/api/flow-runs/{run_id}").json())["status"]
+        in statuses and r, timeout=timeout)
+
+
+class FakeLLM:
+    name = "fake"
+
+    def __init__(self, reply: dict):
+        self.reply = reply
+        self.calls: list[tuple[str, str]] = []
+
+    def complete(self, system, messages, max_tokens=4096, temperature=0.2):
+        return json.dumps(self.reply)
+
+    def complete_json(self, system, messages, max_tokens=4096, retries=2):
+        self.calls.append((system, messages[-1]["content"]))
+        return dict(self.reply)
+
+
+# ---------------- profiles & routing --------------------------------------------
+
+def test_agents_api_lists_roles_and_updates_profiles(client):
+    agents = {a["role"]: a for a in client.get("/api/agents").json()}
+    assert set(agents) == set(ROLES) | {"test"}
+    assert agents["security"]["node_type"] == "agent.security"
+    assert agents["test"]["profile"]["enabled"] is True
+
+    updated = client.put("/api/agents/security", json={
+        "provider": "mock", "model": "sec-model", "extra_focus": "PCI-DSS"})
+    assert updated.status_code == 200
+    profile = updated.json()
+    assert (profile["provider"], profile["model"]) == ("mock", "sec-model")
+
+    assert client.put("/api/agents/security",
+                      json={"provider": "does-not-exist"}).status_code == 422
+    assert client.put("/api/agents/nope", json={}).status_code == 404
+
+    probe = client.post("/api/agents/security/test").json()
+    assert probe["ok"] is True and probe["provider"] == "mock"
+
+
+def test_profile_routes_role_to_its_own_provider(container):
+    container.agent_profiles.set("database", model="db-model", provider="mock")
+    routed = container.specialists.provider_for("database")
+    assert routed is not container.llm
+    assert routed.model == "db-model"
+    # same config resolves to the same cached instance
+    assert container.specialists.provider_for("database") is routed
+    # node-level override beats the profile
+    node_routed = container.specialists.provider_for(
+        "database", {"model": "node-model"})
+    assert node_routed.model == "node-model"
+    # roles without a profile stay on the platform default
+    assert container.specialists.provider_for("architect") is container.llm
+
+
+def test_disabled_agent_refuses_to_run(container):
+    container.agent_profiles.set("cloud", enabled=False)
+    with pytest.raises(RuntimeError, match="disabled"):
+        container.specialists.run("cloud", "assess something")
+
+
+# ---------------- domain guardrails ----------------------------------------------
+
+def test_out_of_domain_verdict_is_normalized():
+    llm = FakeLLM({"summary": "This is a marketing plan, not database work.",
+                   "verdict": "out_of_domain",
+                   "findings": [{"severity": "low", "issue": "x",
+                                 "recommendation": "y"}],
+                   "risks": ["should be empty"]})
+    report = SpecialistAgent(llm).run("database", "Review our Q3 ad campaign")
+    assert report["verdict"] == "out_of_domain"
+    assert report["result"] == "out_of_domain"     # drives flow edge labels
+    assert report["findings"] == [] and report["risks"] == []
+
+
+def test_system_prompt_carries_domain_lock_and_extra_focus(container):
+    llm = FakeLLM({"summary": "ok", "verdict": "approve", "findings": [],
+                   "risks": []})
+    container.agent_profiles.set("security", extra_focus="PCI-DSS scope")
+    agent = SpecialistAgent(llm, profiles=container.agent_profiles)
+    report = agent.run("security", "review the auth change")
+    system, _ = llm.calls[0]
+    assert "out_of_domain" in system and "ONLY within that specialty" in system
+    assert "PCI-DSS scope" in system
+    assert report["result"] == "approve"
+
+
+def test_unknown_verdict_downgrades_to_concerns():
+    llm = FakeLLM({"summary": "??", "verdict": "lgtm!!", "findings": [], "risks": []})
+    assert SpecialistAgent(llm).run("architect", "x")["verdict"] == "concerns"
+
+
+# ---------------- test agent: detection ------------------------------------------
+
+@pytest.mark.parametrize("layout,expected", [
+    ({"pytest.ini": "[pytest]\n"}, "pytest"),
+    ({"pyproject.toml": "[tool.pytest.ini_options]\n"}, "pytest"),
+    ({"tests/test_a.py": "def test(): pass\n"}, "pytest"),
+    ({"package.json": '{"scripts": {"test": "jest"}}'}, "npm"),
+    ({"go.mod": "module x\n"}, "go"),
+    ({"Cargo.toml": "[package]\n"}, "cargo"),
+    ({"Makefile": "test:\n\techo ok\n"}, "make"),
+])
+def test_detect_frameworks(tmp_path, layout, expected):
+    for name, content in layout.items():
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+    assert TestAgent.detect(tmp_path)["framework"] == expected
+
+
+def test_detect_nothing(tmp_path):
+    (tmp_path / "app.py").write_text("print('hi')\n")
+    (tmp_path / "package.json").write_text(
+        '{"scripts": {"test": "echo \\"Error: no test specified\\" && exit 1"}}')
+    assert TestAgent.detect(tmp_path) is None
+
+
+# ---------------- test agent: execution ------------------------------------------
+
+def test_run_mode_executes_existing_tests(client, container, sample_repo):
+    (sample_repo / "tests").mkdir()
+    (sample_repo / "tests" / "test_math.py").write_text(
+        "from pkg.math_utils import add\n\n\ndef test_add():\n"
+        "    assert add(2, 3) == 5\n")
+    repo_id = client.post("/api/repos", json={
+        "local_path": str(sample_repo), "name": "sample"}).json()["id"]
+
+    out = container.test_agent.run(repo_id, mode="run")
+    assert out["framework"] == "pytest" and out["passed"] is True
+    assert out["result"] == "success" and "1 passed" in out["output"]
+
+
+def test_run_mode_reports_failures(client, container, sample_repo):
+    (sample_repo / "tests").mkdir()
+    (sample_repo / "tests" / "test_math.py").write_text(
+        "from pkg.math_utils import add\n\n\ndef test_add():\n"
+        "    assert add(2, 3) == 6\n")
+    repo_id = client.post("/api/repos", json={
+        "local_path": str(sample_repo), "name": "sample"}).json()["id"]
+
+    out = container.test_agent.run(repo_id, mode="run")
+    assert out["passed"] is False and out["result"] == "failure"
+    assert "1 failed" in out["output"]
+
+
+def test_run_mode_without_tests_reports_no_tests(client, container, sample_repo):
+    repo_id = client.post("/api/repos", json={
+        "local_path": str(sample_repo), "name": "sample"}).json()["id"]
+    out = container.test_agent.run(repo_id, mode="run")
+    assert out["result"] == "no_tests" and out["passed"] is False
+
+
+def test_auto_mode_generates_and_runs_when_repo_has_no_tests(
+        client, container, sample_repo):
+    """The exit path the user asked for: no tests in the repo → the agent
+    writes some (mock LLM) and actually executes them."""
+    repo_id = client.post("/api/repos", json={
+        "local_path": str(sample_repo), "name": "sample"}).json()["id"]
+
+    out = container.test_agent.run(repo_id, mode="auto", target="add()")
+    assert out["generated_files"], "expected generated test files"
+    assert out["generated_files"][0]["path"].startswith("tests/")
+    assert out["passed"] is True and out["result"] == "success"
+    # the workspace is disposable and cleaned up — the repo itself untouched
+    assert not (sample_repo / "tests" / "test_codeforge_generated.py").exists()
+
+
+def test_agent_test_node_in_a_flow_with_result_branching(
+        client, container, wait_until, sample_repo):
+    repo_id = client.post("/api/repos", json={
+        "local_path": str(sample_repo), "name": "sample"}).json()["id"]
+    flow = client.post("/api/flows", json={
+        "name": "test gate", "nodes": [
+            _n("s", "start"),
+            _n("qa", "agent.test", repo_id="{{start.repo_id}}", mode="auto",
+               target="math utils"),
+            _n("ok", "transform", template="suite green"),
+            _n("ko", "transform", template="suite red"),
+            _n("e", "end", output="{{ok.text}}{{ko.text}}")],
+        "edges": [_e("s", "qa"), _e("qa", "ok", when="success"),
+                  _e("qa", "ko", when="failure"), _e("ok", "e"), _e("ko", "e")]}).json()
+    run = client.post(f"/api/flows/{flow['id']}/run",
+                      json={"inputs": {"repo_id": repo_id}}).json()
+    done = _wait_run(client, wait_until, run["id"], timeout=120)
+    assert done["status"] == "completed", done.get("error")
+    assert done["node_states"]["ok"]["status"] == "done"
+    assert done["node_states"]["ko"]["status"] == "skipped"
+    assert done["context"]["e"]["output"] == "suite green"
+
+
+def test_disabled_test_agent_blocks_the_node(client, container, wait_until,
+                                             sample_repo):
+    container.agent_profiles.set("test", enabled=False)
+    repo_id = client.post("/api/repos", json={
+        "local_path": str(sample_repo), "name": "sample"}).json()["id"]
+    flow = client.post("/api/flows", json={
+        "name": "blocked", "nodes": [
+            _n("s", "start"), _n("qa", "agent.test", repo_id=repo_id),
+            _n("e", "end")],
+        "edges": [_e("s", "qa"), _e("qa", "e")]}).json()
+    run = client.post(f"/api/flows/{flow['id']}/run", json={"inputs": {}}).json()
+    done = _wait_run(client, wait_until, run["id"], statuses=("failed",))
+    assert "disabled" in done["error"]

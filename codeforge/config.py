@@ -40,7 +40,12 @@ EDITABLE_BACKEND_FIELDS = frozenset({
 EDITABLE_CONNECTOR_FIELDS = frozenset({
     "github_token", "gitlab_token",
     "jira_base_url", "jira_email", "jira_api_token", "linear_api_key",
-    "slack_webhook_url", "teams_webhook_url",
+    "azure_boards_org_url", "azure_boards_project", "azure_boards_pat",
+    "servicenow_instance_url", "servicenow_username", "servicenow_password",
+    "jenkins_base_url", "jenkins_user", "jenkins_api_token",
+    "slack_webhook_url", "teams_webhook_url", "google_chat_webhook_url",
+    "smtp_host", "smtp_port", "smtp_username", "smtp_password",
+    "smtp_from", "smtp_to",
     "confluence_base_url", "confluence_email", "confluence_api_token",
     "confluence_space_key", "notion_api_key",
 })
@@ -49,7 +54,7 @@ EDITABLE_CONNECTOR_FIELDS = frozenset({
 EDITABLE_RUNTIME_FIELDS = frozenset({
     "format_command", "test_command", "lint_command", "static_analysis_command",
     "validation_timeout_seconds", "pipeline_concurrency",
-    "sync_interval_minutes", "include_git_history",
+    "sync_interval_minutes", "include_git_history", "public_base_url",
 })
 EDITABLE_FIELDS = (EDITABLE_LLM_FIELDS | EDITABLE_BACKEND_FIELDS
                    | EDITABLE_CONNECTOR_FIELDS | EDITABLE_RUNTIME_FIELDS)
@@ -58,7 +63,9 @@ EDITABLE_FIELDS = (EDITABLE_LLM_FIELDS | EDITABLE_BACKEND_FIELDS
 SECRET_FIELDS = frozenset({
     "anthropic_api_key", "openai_api_key", "neo4j_password",
     "github_token", "gitlab_token", "jira_api_token", "linear_api_key",
-    "slack_webhook_url", "teams_webhook_url",
+    "azure_boards_pat", "servicenow_password", "jenkins_api_token",
+    "slack_webhook_url", "teams_webhook_url", "google_chat_webhook_url",
+    "smtp_password", "approval_secret",
     "confluence_api_token", "notion_api_key",
 })
 
@@ -132,9 +139,30 @@ class Settings(BaseSettings):
     confluence_base_url: str = ""          # e.g. https://acme.atlassian.net/wiki
     confluence_email: str = ""
     confluence_api_token: str = ""
+    azure_boards_org_url: str = ""         # e.g. https://dev.azure.com/acme
+    azure_boards_project: str = ""
+    azure_boards_pat: str = ""
+    servicenow_instance_url: str = ""      # e.g. https://acme.service-now.com
+    servicenow_username: str = ""
+    servicenow_password: str = ""
+    jenkins_base_url: str = ""             # e.g. https://ci.acme.com
+    jenkins_user: str = ""
+    jenkins_api_token: str = ""
+    google_chat_webhook_url: str = ""
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_username: str = ""
+    smtp_password: str = ""
+    smtp_from: str = ""
+    smtp_to: str = ""                      # comma-separated default recipients
+    smtp_starttls: bool = True
     confluence_space_key: str = ""         # default space for knowledge sync
     notion_api_key: str = ""
     webhook_secret: str = ""               # shared secret for /webhooks/github
+    approval_secret: str = ""              # HMAC key for one-click approval links
+                                           # ("" = auto-generated, persisted in data_dir)
+    public_base_url: str = ""              # external URL for links in notifications
+                                           # ("" = http://localhost:<api_port>)
 
     # --- server ----------------------------------------------------------
     api_host: str = "127.0.0.1"

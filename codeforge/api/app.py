@@ -203,6 +203,26 @@ class FlowGateBody(BaseModel):
     reason: str = ""
 
 
+class AgentProfileUpdate(BaseModel):
+    """Per-agent LLM routing + availability. None = leave unchanged."""
+    provider: str | None = None
+    model: str | None = None
+    max_tokens: int | None = Field(None, ge=0, le=64000)
+    temperature: float | None = Field(None, ge=0, le=2)
+    enabled: bool | None = None
+    extra_focus: str | None = None
+
+
+class ApiKeyCreate(BaseModel):
+    name: str
+    role: str = Field("operator", pattern="^(viewer|operator|admin)$")
+
+
+class PolicyUpdate(BaseModel):
+    disabled_connectors: list[str] | None = None
+    disabled_node_types: list[str] | None = None
+
+
 class PromptRunBody(BaseModel):
     variables: dict[str, str] = {}
     max_tokens: int = 1000
@@ -235,15 +255,48 @@ def create_app(container: Container | None = None) -> FastAPI:
     app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"],
                        allow_headers=["*"])
 
+    # Role-gated auth. Credentials: the legacy `auth_token` setting (admin) or
+    # API keys with roles (viewer < operator < admin). With NO credentials
+    # configured the API stays open (single-user dev mode) — creating the
+    # first key or setting auth_token turns enforcement on.
+    ADMIN_PATHS = ("/api/settings", "/api/keys", "/api/policies", "/api/audit")
+
+    def _required_role(request: Request) -> str:
+        path = request.url.path
+        if path.startswith(ADMIN_PATHS) or (
+                request.method != "GET" and path.startswith("/api/connectors")):
+            return "admin"
+        return "viewer" if request.method in ("GET", "HEAD", "OPTIONS") else "operator"
+
     def auth(request: Request) -> None:
-        token = c.settings.auth_token
-        if not token:
-            return
+        from codeforge.security import role_at_least
         header = request.headers.get("authorization", "")
-        if header != f"Bearer {token}":
+        token = header[7:].strip() if header.startswith("Bearer ") else ""
+        legacy = c.settings.auth_token
+        if token and legacy and hmac.compare_digest(token, legacy):
+            actor, role = "root", "admin"
+        elif token and (rec := c.api_keys.resolve(token)):
+            actor, role = rec["name"], rec["role"]
+        elif legacy or c.api_keys.count():
             raise HTTPException(401, "invalid or missing bearer token")
+        else:
+            actor, role = "anonymous", "admin"    # open dev mode
+        request.state.actor, request.state.role = actor, role
+        required = _required_role(request)
+        if not role_at_least(role, required):
+            raise HTTPException(403, f"requires the {required} role")
 
     dep = [Depends(auth)]
+
+    @app.middleware("http")
+    async def audit_mutations(request: Request, call_next):
+        response = await call_next(request)
+        if (request.method not in ("GET", "HEAD", "OPTIONS")
+                and request.url.path.startswith("/api/")):
+            c.audit.record(getattr(request.state, "actor", "unknown"),
+                           f"{request.method} {request.url.path}",
+                           status=str(response.status_code))
+        return response
 
     # ---------------- system -------------------------------------------
     @app.get("/api/health")
@@ -259,6 +312,12 @@ def create_app(container: Container | None = None) -> FastAPI:
     @app.get("/metrics")
     def metrics_prometheus() -> Response:
         return Response(METRICS.prometheus(), media_type="text/plain")
+
+    @app.get("/api/usage", dependencies=dep)
+    def usage(recent: int = 50) -> dict:
+        """LLM usage: totals, per-model and per-context aggregates, recent
+        calls. Tokens are estimates; costs indicative."""
+        return c.usage.snapshot(recent=min(recent, 500))
 
     @app.get("/api/logs", dependencies=dep)
     def logs(limit: int = 200, level: str | None = None) -> list[dict]:
@@ -762,6 +821,175 @@ def create_app(container: Container | None = None) -> FastAPI:
             return c.flow_runs.cancel(run_id)
         except KeyError as exc:
             raise HTTPException(404, str(exc)) from exc
+
+    @app.get("/api/flow-runs/{run_id}/trace", dependencies=dep)
+    def flow_run_trace(run_id: str) -> dict:
+        """Execution trace: every node in run order with status, duration,
+        and the LLM usage it incurred (calls/tokens/cost)."""
+        try:
+            run = c.flow_runs.get(run_id)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        llm_by_node = c.usage.for_context_prefix(f"flow:{run_id}:")
+        types = {n["id"]: n["type"] for n in run["nodes"]}
+        labels = {n["id"]: n.get("label", "") for n in run["nodes"]}
+        steps, totals = [], {"calls": 0, "prompt_tokens": 0,
+                             "completion_tokens": 0, "cost": 0.0}
+        for node_id in run["order"]:
+            state = run["node_states"].get(node_id, {})
+            llm = llm_by_node.get(f"flow:{run_id}:{node_id}")
+            if llm:
+                for k in totals:
+                    totals[k] = round(totals[k] + llm[k], 6)
+            steps.append({"node_id": node_id, "type": types.get(node_id, ""),
+                          "label": labels.get(node_id, ""),
+                          "status": state.get("status", "pending"),
+                          "duration_ms": state.get("duration_ms", 0),
+                          "error": state.get("error", ""), "llm": llm})
+        return {"run_id": run_id, "flow_name": run["flow_name"],
+                "status": run["status"], "started_at": run["started_at"],
+                "finished_at": run["finished_at"], "steps": steps,
+                "llm_totals": totals,
+                "note": "tokens estimated; llm usage is since last restart"}
+
+    # ---------------- security & governance (Phase 5) --------------------------
+    @app.post("/api/keys", dependencies=dep, status_code=201)
+    def create_api_key(body: ApiKeyCreate) -> dict:
+        """The plaintext token appears ONLY in this response."""
+        try:
+            return c.api_keys.create(body.name, body.role)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @app.get("/api/keys", dependencies=dep)
+    def list_api_keys() -> list[dict]:
+        return [{k: v for k, v in rec.items() if k != "id"}   # id = token hash
+                for rec in c.api_keys.list()]
+
+    @app.delete("/api/keys/{key_id}", dependencies=dep)
+    def revoke_api_key(key_id: str) -> dict:
+        if not c.api_keys.revoke(key_id):
+            raise HTTPException(404, f"api key {key_id} not found")
+        return {"revoked": key_id}
+
+    @app.get("/api/policies", dependencies=dep)
+    def get_policies() -> dict:
+        return c.policies.get()
+
+    @app.put("/api/policies", dependencies=dep)
+    def update_policies(body: PolicyUpdate) -> dict:
+        try:
+            return c.policies.set(**body.model_dump())
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @app.get("/api/audit", dependencies=dep)
+    def audit_trail(limit: int = 200, actor: str | None = None,
+                    action: str | None = None) -> list[dict]:
+        return c.audit.list(limit=min(limit, 1000), actor=actor, action=action)
+
+    # ---------------- agents (specialist + test agent profiles) ----------------
+    @app.get("/api/agents", dependencies=dep)
+    def agents_list() -> list[dict]:
+        from codeforge.agents.specialists import ROLES
+        entries = [{"role": role, "title": title, "focus": focus,
+                    "node_type": f"agent.{role}",
+                    "profile": c.agent_profiles.get(role)}
+                   for role, (title, focus) in ROLES.items()]
+        entries.append({"role": "test", "title": "Test Engineer",
+                        "focus": "detects, writes, and runs test suites",
+                        "node_type": "agent.test",
+                        "profile": c.agent_profiles.get("test")})
+        return entries
+
+    @app.put("/api/agents/{role}", dependencies=dep)
+    def agents_update(role: str, body: AgentProfileUpdate) -> dict:
+        from codeforge.agents.specialists import ROLES
+        if role not in ROLES and role != "test":
+            raise HTTPException(404, f"unknown agent role {role!r}")
+        try:
+            return c.agent_profiles.set(
+                role, **body.model_dump(exclude_none=True))
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @app.post("/api/agents/{role}/test", dependencies=dep)
+    def agents_probe(role: str) -> dict:
+        """Connectivity check against the provider THIS agent resolves to
+        (profile override or platform default)."""
+        from codeforge.agents.specialists import ROLES
+        if role not in ROLES and role != "test":
+            raise HTTPException(404, f"unknown agent role {role!r}")
+        provider = c.specialists.provider_for(role)
+        started = time.time()
+        try:
+            sample = provider.probe()
+        except Exception as exc:  # noqa: BLE001 — surface any failure to the UI
+            return {"ok": False, "role": role, "provider": provider.name,
+                    "error": str(exc)}
+        return {"ok": True, "role": role, "provider": provider.name,
+                "model": getattr(provider, "model", ""),
+                "latency_ms": round((time.time() - started) * 1000),
+                "sample": (sample or "").strip()[:200]}
+
+    # ---------------- one-click approvals (signed links) -----------------------
+    def _approval_page(heading: str, detail: str, tone: str = "ok") -> Response:
+        color = {"ok": "#16a34a", "err": "#dc2626", "info": "#4f46e5"}[tone]
+        return Response(
+            f"<!doctype html><meta charset='utf-8'>"
+            f"<meta name='viewport' content='width=device-width,initial-scale=1'>"
+            f"<title>CodeForge approval</title>"
+            f"<body style='font-family:system-ui;display:grid;place-items:center;"
+            f"min-height:90vh;margin:0;background:#f8fafc'>"
+            f"<div style='max-width:420px;padding:32px;border-radius:12px;"
+            f"background:#fff;box-shadow:0 4px 24px rgba(0,0,0,.08);text-align:center'>"
+            f"<h2 style='color:{color};margin-top:0'>{heading}</h2>"
+            f"<p style='color:#475569'>{detail}</p></div>",
+            media_type="text/html")
+
+    @app.get("/api/approvals/{token}")
+    def approval_link(token: str, action: str = "") -> Response:
+        """No auth dependency: the signed token IS the credential. It binds to
+        one gate of one run; once that gate resolves the link is inert."""
+        try:
+            claim = c.approval_tokens.verify(token)
+        except ValueError as exc:
+            return _approval_page("Invalid link", str(exc), tone="err")
+        try:
+            run = c.flow_runs.get(claim["run_id"])
+        except KeyError:
+            return _approval_page("Run not found",
+                                  f"Flow run {claim['run_id']} no longer exists.",
+                                  tone="err")
+        waiting = (run.get("waiting") or {}).get("node_id")
+        if run["status"] != "waiting_approval" or waiting != claim["node_id"]:
+            return _approval_page(
+                "Already resolved",
+                f"This gate has been handled — the run is now “{run['status']}”.",
+                tone="info")
+        if action not in ("approve", "reject"):
+            message = (run["waiting"].get("message") or "").strip()
+            detail = (f"<b>{run['flow_name']}</b> is paused at "
+                      f"“{run['waiting'].get('label', waiting)}”."
+                      + (f"<br><i>{message}</i>" if message else ""))
+            button = ("display:inline-block;padding:10px 22px;border-radius:6px;"
+                      "color:#fff;text-decoration:none;font-weight:600;margin:4px")
+            return _approval_page(
+                "Approval requested",
+                f"{detail}<br><br>"
+                f"<a href='?action=approve' style='{button};background:#16a34a'>"
+                f"Approve</a>"
+                f"<a href='?action=reject' style='{button};background:#dc2626'>"
+                f"Reject</a>", tone="info")
+        c.audit.record("approval-link", f"{action} flow-run {claim['run_id']}",
+                       detail={"node_id": claim["node_id"]})
+        if action == "approve":
+            c.flow_runs.approve(claim["run_id"], note="approved via link")
+            return _approval_page("Approved ✓",
+                                  f"Flow “{run['flow_name']}” is resuming.")
+        c.flow_runs.reject(claim["run_id"], reason="rejected via link")
+        return _approval_page("Rejected", f"Flow “{run['flow_name']}” was stopped.",
+                              tone="err")
 
     # ---------------- context configs (shared workflow context presets) -------
     @app.get("/api/context-configs", dependencies=dep)

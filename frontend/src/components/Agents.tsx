@@ -1,0 +1,146 @@
+/* Agents page: every flow agent (8 specialists + the test agent) with its
+   own LLM routing, availability toggle, and extra focus areas. Resolution
+   order for the provider serving a call: node config > this profile >
+   platform default (Settings → LLM provider). */
+
+import { useEffect, useState } from "react";
+import { api, AgentInfo, AgentProbe } from "../api";
+import { Icon, toast } from "./ui";
+
+interface Catalog { llm_providers: string[]; llm_models: Record<string, string[]> }
+
+function AgentCard({ agent, catalog, onSaved }: {
+  agent: AgentInfo; catalog: Catalog | null; onSaved: () => void;
+}) {
+  const p = agent.profile;
+  const [provider, setProvider] = useState(p.provider);
+  const [model, setModel] = useState(p.model);
+  const [maxTokens, setMaxTokens] = useState(p.max_tokens ? String(p.max_tokens) : "");
+  const [extraFocus, setExtraFocus] = useState(p.extra_focus);
+  const [busy, setBusy] = useState<"" | "save" | "test">("");
+  const [probe, setProbe] = useState<AgentProbe | null>(null);
+
+  const dirty = provider !== p.provider || model !== p.model
+    || extraFocus !== p.extra_focus
+    || (maxTokens ? Number(maxTokens) : 0) !== p.max_tokens;
+  const custom = p.provider || p.model;
+
+  const save = async (changes?: Record<string, unknown>) => {
+    setBusy("save");
+    try {
+      await api.put(`/api/agents/${agent.role}`, changes ?? {
+        provider, model, max_tokens: maxTokens ? Number(maxTokens) : 0,
+        extra_focus: extraFocus,
+      });
+      toast(`${agent.title} updated`, "success");
+      onSaved();
+    } catch (e) { toast(e, "error"); }
+    finally { setBusy(""); }
+  };
+
+  const runProbe = async () => {
+    setBusy("test"); setProbe(null);
+    try { setProbe(await api.post<AgentProbe>(`/api/agents/${agent.role}/test`)); }
+    catch (e) { toast(e, "error"); }
+    finally { setBusy(""); }
+  };
+
+  return (
+    <div className="card" style={{ opacity: p.enabled ? 1 : 0.55 }}>
+      <div className="row spread">
+        <div>
+          <strong>{agent.title}</strong>{" "}
+          <span className="badge purple">{agent.node_type}</span>{" "}
+          {custom ? <span className="badge blue">custom LLM</span>
+            : <span className="badge">platform default</span>}
+          {!p.enabled && <span className="badge red"> disabled</span>}
+        </div>
+        <label className="row small" style={{ cursor: "pointer", gap: 6 }}>
+          <input type="checkbox" checked={p.enabled}
+            onChange={(e) => save({ enabled: e.target.checked })} />
+          enabled
+        </label>
+      </div>
+      <div className="muted small" style={{ margin: "4px 0 10px" }}>{agent.focus}</div>
+
+      <div className="form-grid">
+        <label>Provider</label>
+        <select value={provider} onChange={(e) => { setProvider(e.target.value); setProbe(null); }}>
+          <option value="">(platform default)</option>
+          {(catalog?.llm_providers ?? []).map((x) => <option key={x} value={x}>{x}</option>)}
+        </select>
+
+        <label>Model</label>
+        <input value={model} onChange={(e) => setModel(e.target.value)}
+          list={`agent-models-${agent.role}`}
+          placeholder="(platform default)" />
+        <datalist id={`agent-models-${agent.role}`}>
+          {(catalog?.llm_models[provider || ""] ?? []).map((m) =>
+            <option key={m} value={m} />)}
+        </datalist>
+
+        <label>Max tokens</label>
+        <input value={maxTokens} onChange={(e) => setMaxTokens(e.target.value.replace(/\D/g, ""))}
+          placeholder="2000" />
+
+        <label>Extra focus</label>
+        <input value={extraFocus} onChange={(e) => setExtraFocus(e.target.value)}
+          placeholder="e.g. PCI-DSS scope — appended to the specialty" />
+      </div>
+
+      <div className="row" style={{ marginTop: 10 }}>
+        <button onClick={runProbe} disabled={busy !== ""}>
+          {busy === "test" ? "Testing…" : "Test"}
+        </button>
+        <button className="primary" onClick={() => save()} disabled={busy !== "" || !dirty}>
+          {busy === "save" ? "Saving…" : "Save"}
+        </button>
+      </div>
+
+      {probe && (
+        <div className={`callout ${probe.ok ? "ok" : "err"} small`} style={{ marginTop: 10 }}>
+          {probe.ok
+            ? `✓ ${probe.provider}${probe.model ? ` / ${probe.model}` : ""} reachable` +
+              `${probe.latency_ms != null ? ` (${probe.latency_ms} ms)` : ""}`
+            : `✗ ${probe.provider} failed: ${probe.error}`}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default function Agents() {
+  const [agents, setAgents] = useState<AgentInfo[]>([]);
+  const [catalog, setCatalog] = useState<Catalog | null>(null);
+  const [error, setError] = useState("");
+
+  const load = () =>
+    api.get<AgentInfo[]>("/api/agents").then(setAgents)
+      .catch((e) => setError(String(e)));
+
+  useEffect(() => {
+    load();
+    api.get<{ catalog: Catalog }>("/api/settings")
+      .then((s) => setCatalog(s.catalog)).catch(() => {});
+  }, []);
+
+  if (error) return <div className="error-text">{error}</div>;
+
+  return (
+    <div>
+      <h1>Agents</h1>
+      <div className="muted small" style={{ marginBottom: 12 }}>
+        <Icon name="cpu" size={13} /> Each agent can run on its own LLM and is
+        locked to its domain — off-topic subjects come back as
+        <span className="mono"> out_of_domain</span>. A node-level
+        provider/model in the designer overrides the profile here; blank
+        fields inherit the platform default.
+      </div>
+      <div className="grid cols3">
+        {agents.map((a) => (
+          <AgentCard key={a.role} agent={a} catalog={catalog} onSaved={load} />
+        ))}
+      </div>
+    </div>
+  );
+}

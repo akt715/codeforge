@@ -20,9 +20,11 @@ import uuid
 from dataclasses import dataclass
 from typing import Callable
 
+from codeforge import usage as usage_ctx
 from codeforge.events import EventBus
 from codeforge.flows.model import FlowStore, render_value, topological_order
 from codeforge.flows.nodes import EXECUTORS, NODE_SPECS
+from codeforge.observability import METRICS
 from codeforge.storage.base import DocumentStore
 
 log = logging.getLogger("codeforge.flows")
@@ -45,8 +47,12 @@ class FlowServices:
     context_aggregator: object = None
     context_configs: object = None
     get_github: Callable[[], object | None] = lambda: None
+    get_cicd: Callable[[], object | None] = lambda: None
     get_repo: Callable[[str], dict] | None = None
     resolver: object = None
+    test_agent: object = None
+    agent_profiles: object = None
+    policies: object = None
 
 
 class FlowRunner:
@@ -196,6 +202,11 @@ class FlowRunner:
             node_def = next(n for n in run["nodes"] if n["id"] == node_id)
             spec = NODE_SPECS[node_def["type"]]
 
+            if self.services.policies is not None \
+                    and not self.services.policies.node_allowed(node_def["type"]):
+                raise RuntimeError(f"node type '{node_def['type']}' is disabled "
+                                   f"by org policy")
+
             if not self._is_reachable(run, node_id):
                 run["node_states"][node_id] = {"status": "skipped"}
                 run["position"] += 1
@@ -220,11 +231,14 @@ class FlowRunner:
             self.bus.publish("flow.node.started", run_id=run_id, node_id=node_id,
                              type=node_def["type"])
             started = time.time()
+            # label LLM usage with this run/node so traces can be costed
+            ctx_token = usage_ctx.set_context(f"flow:{run_id}:{node_id}")
             try:
                 config = render_value(dict(node_def.get("config", {})), run["context"])
                 output = EXECUTORS[node_def["type"]](config, run["context"],
                                                      self.services, node_def)
             except Exception as exc:  # noqa: BLE001 — node failure ends the run
+                METRICS.inc("flow_node_failures_total")
                 run = self.get(run_id)   # a cancel may have landed mid-execution
                 run["node_states"][node_id] = {
                     "status": "failed", "error": str(exc)[:800],
@@ -237,7 +251,11 @@ class FlowRunner:
                                      node_id=node_id, error=str(exc)[:300])
                 self.store.put(RUNS, run_id, run)
                 return
+            finally:
+                usage_ctx.reset_context(ctx_token)
 
+            METRICS.inc("flow_nodes_executed_total")
+            METRICS.inc(f"flow_node_{node_def['type'].replace('.', '_')}_total")
             output = output if isinstance(output, dict) else {"value": output}
             # re-read before writing back: a cancel/reject may have landed while
             # the node executed — the stale copy must not resurrect the run

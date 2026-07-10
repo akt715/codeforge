@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, BusEvent, ContextConfig, ContextSource, FlowDef, FlowEdge, FlowNode,
-  FlowRun, FlowTemplate, NodeType, NodeTypeField, Repo, ResolveResult,
+  FlowRun, FlowTemplate, NodeType, NodeTypeField, Repo, ResolveResult, RunTrace,
   Workflow } from "../api";
 import FlowCanvas, { CanvasHandle, NodeMeta } from "./FlowCanvas";
 import { CommandPalette, ContextMenu, EmptyState, Icon, MenuItem, Modal,
@@ -26,6 +26,8 @@ const TYPE_ICONS: Record<string, string> = {
   github_issues: "github", github_issue_fetch: "github", notify: "bell",
   webhook: "globe", context_gather: "layout", kb_search: "search", kb_save: "bookmark",
   prompt: "terminal", code_search: "search", coding_workflow: "code",
+  ticket_update: "tag", ticket_transition: "tag", ci_trigger: "zap",
+  ci_wait: "clock", "agent.test": "check",
 };
 
 const statusBadge: Record<string, string> = {
@@ -1440,6 +1442,66 @@ function ActivityLog({ run }: { run: FlowRun }) {
 
 /* ================= run monitor ================= */
 
+const fmtTok = (n: number) =>
+  n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n);
+
+/* Costed execution trace (GET /api/flow-runs/{id}/trace): per-node duration
+   plus the LLM calls/tokens/cost the node incurred. Collapsed by default. */
+function RunTraceCard({ runId, status }: { runId: string; status: string }) {
+  const [trace, setTrace] = useState<RunTrace | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    const load = () => api.get<RunTrace>(`/api/flow-runs/${runId}/trace`)
+      .then((t) => { if (alive) setTrace(t); }).catch(() => {});
+    load();
+    // keep refreshing while the run is live; one final fetch on completion
+    if (!["completed", "failed", "rejected", "cancelled"].includes(status)) {
+      const t = setInterval(load, 3000);
+      return () => { alive = false; clearInterval(t); };
+    }
+    return () => { alive = false; };
+  }, [runId, status]);
+
+  if (!trace) return null;
+  const executed = trace.steps.filter((s) =>
+    !["pending", "skipped"].includes(s.status));
+
+  return (
+    <details className="card" style={{ marginTop: 12 }}>
+      <summary style={{ cursor: "pointer" }}>
+        <strong>Trace</strong>
+        <span className="small muted">
+          {" "}{trace.llm_totals.calls} LLM call{trace.llm_totals.calls === 1 ? "" : "s"}
+          {" · "}{fmtTok(trace.llm_totals.prompt_tokens + trace.llm_totals.completion_tokens)} tokens
+          {trace.llm_totals.cost > 0 && ` · ~$${trace.llm_totals.cost.toFixed(4)}`}
+        </span>
+      </summary>
+      <table style={{ marginTop: 8 }}>
+        <thead><tr><th>Node</th><th>Status</th><th>Duration</th>
+          <th>LLM calls</th><th>Tokens</th><th>Est. cost</th></tr></thead>
+        <tbody>
+          {executed.map((s) => (
+            <tr key={s.node_id}>
+              <td>{s.label || s.node_id}
+                <span className="muted small"> {s.type}</span></td>
+              <td><span className={`badge ${statusBadge[s.status] ??
+                (s.status === "done" ? "green" : "")}`}>{s.status}</span></td>
+              <td className="small">{s.duration_ms ? `${s.duration_ms} ms` : "—"}</td>
+              <td className="small">{s.llm ? s.llm.calls : "—"}</td>
+              <td className="small">{s.llm
+                ? fmtTok(s.llm.prompt_tokens + s.llm.completion_tokens) : "—"}</td>
+              <td className="small">{s.llm && s.llm.cost > 0
+                ? `$${s.llm.cost.toFixed(4)}` : "—"}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <div className="muted small" style={{ marginTop: 6 }}>{trace.note}</div>
+    </details>
+  );
+}
+
 function RunMonitor({ runId, nodeTypes, onBack, onRun }: {
   runId: string; nodeTypes: NodeType[]; onBack: () => void;
   onRun: (runId: string) => void;
@@ -1556,6 +1618,7 @@ function RunMonitor({ runId, nodeTypes, onBack, onRun }: {
         </div>
       </div>
 
+      <RunTraceCard runId={run.id} status={run.status} />
       <ActivityLog run={run} />
     </div>
   );

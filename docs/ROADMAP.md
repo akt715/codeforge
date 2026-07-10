@@ -159,29 +159,66 @@ template library ✅ (6 templates, install = editable copy) · Jira write-back
 the "Jira story → PR → notify → update Jira" template runs end-to-end
 (`tests/test_flows.py::test_exit_criterion_jira_story_to_pr`).
 
-**Phase 4 — Enterprise connectors breadth**
-PM write-back (Jira/Azure Boards/ServiceNow) · CI/CD trigger+monitor+gate ·
-cloud analysis (IaC/IAM/cost) · Email + Google Chat with **interactive**
-approvals. *Exit:* workflows drive real enterprise systems, not just read them.
+**Phase 4 — Enterprise connectors breadth _(shipped 2026-07-10)_**
+PM write-back ✅ (`update_issue`/`list_transitions`/`transition_issue` on the
+`IssueTracker` contract; Jira implements all, **Azure Boards** and
+**ServiceNow** are new trackers; nodes `ticket_update`/`ticket_transition`) ·
+CI/CD trigger+monitor+gate ✅ (`integrations/cicd.py`: GitHub Actions +
+Jenkins; nodes `ci_trigger`/`ci_wait`, gate = edge `when=success|failure`) ·
+Email (SMTP) + Google Chat notifiers with **interactive approvals** ✅
+(HMAC-signed one-click links, `GET /api/approvals/{token}`, native buttons in
+email/Chat, plain links in Slack/Teams) · ADR
+[0005](adr/0005-enterprise-connectors.md). Cloud analysis (IaC/IAM/cost)
+deferred. *Exit met:* flows update/transition real tickets, gate on real CI
+runs, and approvers resolve gates from their inbox
+(`tests/test_phase4.py`).
 
-**Phase 5 — Enterprise security & governance**
-RBAC + SSO · audit log · secret management · tool/connector permissions ·
-workspace isolation · org policies. *Exit:* deployable into a regulated org.
+**Phase 4.5 — Agent platform v2 _(shipped 2026-07-10)_**
+Per-agent LLM routing ✅ (`AgentProfiles` on the `agents` purpose: each
+specialist can use its own provider/model; per-node `provider`/`model`
+overrides in the designer; `GET/PUT /api/agents`, per-agent probe) · domain
+guardrails ✅ (roles refuse out-of-scope subjects with `verdict:
+out_of_domain`; reports expose `result` so flows branch on
+approve/concerns/block/out_of_domain) · availability toggles + `extra_focus`
+per role ✅ · **Test agent** ✅ (`agents/test_agent.py` + `agent.test` node:
+auto-detects pytest/npm/go/cargo/make setups, runs suites in an isolated
+workspace, and writes+executes LLM-generated tests when a repo has none;
+`result` = success/failure/no_tests). Tests: `tests/test_agents.py`.
 
-**Phase 6 — VS Code extension & deep observability**
-Native extension (repo sync, workflow run, approvals, memory sync; Copilot LMs
-where the VS Code API allows) · execution traces, token/cost tracking, prompt
-analytics, per-tool metrics. *Exit:* engineers work from the editor; every run
-is traceable and costed.
+**Phase 5 — Enterprise security & governance _(core shipped 2026-07-10)_**
+API keys with ordered roles (viewer < operator < admin) ✅ (`security.py`,
+hashed at rest, `POST/GET/DELETE /api/keys`; legacy `auth_token` = admin;
+open dev mode until the first credential exists) · role-gated routes ✅
+(reads/mutations/admin surfaces) · audit log ✅ (every mutating API call +
+approval-link resolutions; `GET /api/audit`) · org policies ✅ (disable
+connectors and node types platform-wide, enforced in the container getters
+and the flow runner; `GET/PUT /api/policies`) · workspace isolation ✅ (since
+Phase 0) · secrets redacted everywhere ✅. SSO/OIDC and external secret
+managers deferred. Tests: `tests/test_security.py`.
+
+**Phase 6 — Deep observability _(core shipped 2026-07-10)_**
+Token/cost tracking ✅ (`usage.py`: `TrackedLLM` meters every completion —
+platform, chat, and per-agent providers; indicative $/Mtok table;
+`GET /api/usage` totals/by-model/by-context) · execution traces ✅
+(`GET /api/flow-runs/{id}/trace`: per-node status, duration, and attributed
+LLM calls/tokens/cost via context labels) · per-node metrics ✅
+(`flow_nodes_executed_total`, per-type counters, failures — JSON +
+Prometheus). Prompt analytics beyond by-context aggregates deferred. Tests:
+`tests/test_usage.py`.
+
+**Phase 7 — VS Code extension**
+Native extension: repo sync, workflow runs, approvals, memory sync from the
+editor; Copilot LMs where the VS Code API allows. *Exit:* engineers drive
+CodeForge without leaving the editor.
 
 ---
 
 ## 5. Recommended next step
 
-Phases 1–3 are shipped. Start **Phase 4: enterprise connector breadth** —
-PM write-back beyond Jira comments (update/transition stories, Azure Boards,
-ServiceNow), CI/CD trigger+monitor+gate connectors, and interactive approvals
-in Email/Google Chat. The flow node registry (Phase 3) makes each of these a
-connector class plus a node registration: `ticket_comment` already
-demonstrates the write-back path, and CI/CD nodes slot into flows exactly
-like `coding_workflow` does (trigger → poll → gate).
+Phases 1–6 are shipped (cores). The remaining headline item is **Phase 7:
+the VS Code extension**, plus the deferred enterprise hardening: SSO/OIDC in
+front of the API-key layer, external secret-manager backends, cloud-analysis
+connectors (IaC/IAM/cost), and richer prompt analytics on top of
+`/api/usage`. A thin first extension can reuse the REST API as-is: repo
+registration, flow run + approval resolution (the signed-link endpoint
+already works headless), and the run-trace view.

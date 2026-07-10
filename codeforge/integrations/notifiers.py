@@ -1,7 +1,10 @@
-"""Notification adapters: Slack and Microsoft Teams incoming webhooks.
+"""Notification adapters: Slack / Microsoft Teams / Google Chat webhooks and
+SMTP email.
 
 Subscribed to workflow.awaiting_approval / workflow.completed events so
-reviewers get pinged when a gate needs them.
+reviewers get pinged when a gate needs them. Flow-run gates additionally send
+`notify_approval` — one-click approve/reject links (email and Google Chat
+render real buttons; Slack/Teams fall back to plain links).
 """
 
 from __future__ import annotations
@@ -60,3 +63,108 @@ class TeamsNotifier(Notifier):
         except httpx.HTTPError as exc:
             log.warning("teams notify failed: %s", exc)
             return False
+
+
+@register_notifier("google_chat")
+@connector(ConnectorManifest(
+    id="google_chat", kind="notify", title="Google Chat",
+    capabilities=("notify", "notify_approval"),
+    config=(ConfigField("google_chat_webhook_url", secret=True),)))
+class GoogleChatNotifier(Notifier):
+    name = "google_chat"
+
+    def __init__(self, settings=None, webhook_url: str = ""):
+        self.webhook_url = webhook_url or (settings.google_chat_webhook_url
+                                           if settings else "")
+
+    def _post(self, payload: dict) -> bool:
+        try:
+            resp = httpx.post(self.webhook_url, json=payload, timeout=15)
+            return resp.status_code < 300
+        except httpx.HTTPError as exc:
+            log.warning("google chat notify failed: %s", exc)
+            return False
+
+    def notify(self, title: str, message: str, url: str = "") -> bool:
+        text = f"*{title}*\n{message}" + (f"\n{url}" if url else "")
+        return self._post({"text": text})
+
+    def notify_approval(self, title: str, message: str, approve_url: str,
+                        reject_url: str, details_url: str = "") -> bool:
+        buttons = [{"text": "Approve",
+                    "onClick": {"openLink": {"url": approve_url}}},
+                   {"text": "Reject",
+                    "onClick": {"openLink": {"url": reject_url}}}]
+        if details_url:
+            buttons.append({"text": "Details",
+                            "onClick": {"openLink": {"url": details_url}}})
+        card = {"cardsV2": [{"cardId": "approval", "card": {
+            "header": {"title": title},
+            "sections": [{"widgets": [
+                {"textParagraph": {"text": message}},
+                {"buttonList": {"buttons": buttons}}]}]}}]}
+        return self._post(card)
+
+
+@register_notifier("email")
+@connector(ConnectorManifest(
+    id="email", kind="notify", title="Email (SMTP)",
+    capabilities=("notify", "notify_approval"),
+    config=(ConfigField("smtp_host"), ConfigField("smtp_port", required=False),
+            ConfigField("smtp_username", required=False),
+            ConfigField("smtp_password", secret=True, required=False),
+            ConfigField("smtp_from", required=False),
+            ConfigField("smtp_to"))))
+class EmailNotifier(Notifier):
+    name = "email"
+
+    def __init__(self, settings=None):
+        self.host = settings.smtp_host
+        self.port = int(settings.smtp_port or 587)
+        self.username = settings.smtp_username
+        self.password = settings.smtp_password
+        self.sender = settings.smtp_from or settings.smtp_username or "codeforge@localhost"
+        self.recipients = [r.strip() for r in (settings.smtp_to or "").split(",")
+                           if r.strip()]
+        self.starttls = bool(getattr(settings, "smtp_starttls", True))
+
+    def _send(self, subject: str, text: str, html: str = "") -> bool:
+        import smtplib
+        from email.mime.multipart import MIMEMultipart
+        from email.mime.text import MIMEText
+        if not self.recipients:
+            return False
+        msg = MIMEMultipart("alternative")
+        msg["Subject"], msg["From"], msg["To"] = subject, self.sender, ", ".join(self.recipients)
+        msg.attach(MIMEText(text, "plain"))
+        if html:
+            msg.attach(MIMEText(html, "html"))
+        try:
+            with smtplib.SMTP(self.host, self.port, timeout=20) as smtp:
+                if self.starttls:
+                    smtp.starttls()
+                if self.username:
+                    smtp.login(self.username, self.password)
+                smtp.sendmail(self.sender, self.recipients, msg.as_string())
+            return True
+        except (smtplib.SMTPException, OSError) as exc:
+            log.warning("email notify failed: %s", exc)
+            return False
+
+    def notify(self, title: str, message: str, url: str = "") -> bool:
+        return self._send(title, message + (f"\n\n{url}" if url else ""))
+
+    def notify_approval(self, title: str, message: str, approve_url: str,
+                        reject_url: str, details_url: str = "") -> bool:
+        text = f"{message}\n\nApprove: {approve_url}\nReject: {reject_url}"
+        button = ("display:inline-block;padding:10px 22px;border-radius:6px;"
+                  "color:#fff;text-decoration:none;font-weight:600")
+        html = (f"<p>{message}</p>"
+                f'<p><a href="{approve_url}" style="{button};background:#16a34a">'
+                f'Approve</a>&nbsp;&nbsp;'
+                f'<a href="{reject_url}" style="{button};background:#dc2626">'
+                f'Reject</a></p>')
+        if details_url:
+            text += f"\nDetails: {details_url}"
+            html += f'<p><a href="{details_url}">View run details</a></p>'
+        return self._send(title, text, html)

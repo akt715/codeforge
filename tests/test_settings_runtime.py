@@ -9,6 +9,12 @@ import pytest
 from codeforge.config import load_overrides, load_settings
 from codeforge.container import Container
 from codeforge.llm.providers import BridgeProvider, MockProvider
+from codeforge.usage import TrackedLLM
+
+
+def _inner(llm):
+    """Unwrap the usage-metering wrapper to the real provider."""
+    return llm.inner if isinstance(llm, TrackedLLM) else llm
 
 
 def test_settings_exposes_catalog_and_editable_fields(client):
@@ -29,7 +35,7 @@ def test_settings_never_leaks_secret_values(client, container):
 
 
 def test_switch_llm_provider_hot_swaps_every_agent(client, container):
-    assert isinstance(container.llm, MockProvider)
+    assert isinstance(_inner(container.llm), MockProvider)
 
     body = client.put("/api/settings/llm", json={
         "provider": "bridge", "model": "claude-opus-4-8",
@@ -38,10 +44,10 @@ def test_switch_llm_provider_hot_swaps_every_agent(client, container):
     assert body["llm_model"] == "claude-opus-4-8"
 
     # the live container and every agent that caches the provider are updated
-    assert isinstance(container.llm, BridgeProvider)
+    assert isinstance(_inner(container.llm), BridgeProvider)
     for holder in container._llm_holders:
-        assert isinstance(holder.llm, BridgeProvider)
-    assert container.llm.base_url == "http://localhost:4010"
+        assert isinstance(_inner(holder.llm), BridgeProvider)
+    assert _inner(container.llm).base_url == "http://localhost:4010"
 
 
 def test_switch_llm_persists_across_restart(client, container, settings):
@@ -54,20 +60,20 @@ def test_switch_llm_persists_across_restart(client, container, settings):
     reloaded = load_settings(_env_file=None, data_dir=settings.data_dir)
     assert reloaded.llm_provider == "bridge"
     assert reloaded.bridge_url == "http://localhost:4010"
-    assert isinstance(Container(reloaded).llm, BridgeProvider)
+    assert isinstance(_inner(Container(reloaded).llm), BridgeProvider)
 
 
 def test_switch_to_unknown_provider_is_rejected(client, container):
     r = client.put("/api/settings/llm", json={"provider": "does-not-exist"})
     assert r.status_code == 422
-    assert isinstance(container.llm, MockProvider)   # unchanged on failure
+    assert isinstance(_inner(container.llm), MockProvider)   # unchanged on failure
 
 
 def test_switch_to_provider_missing_key_is_rejected(client, container):
     r = client.put("/api/settings/llm", json={"provider": "anthropic"})
     assert r.status_code == 422
     assert "ANTHROPIC_API_KEY" in r.text
-    assert isinstance(container.llm, MockProvider)
+    assert isinstance(_inner(container.llm), MockProvider)
 
 
 def test_empty_api_key_does_not_wipe_saved_key(client, container, settings):

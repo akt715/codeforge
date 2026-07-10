@@ -2,11 +2,23 @@
 // through the REST API.
 
 const BASE = "";
+const TOKEN_KEY = "cf-api-token";
+
+/* Bearer token for this browser. Empty until the server has API keys/auth
+   enabled (open dev mode); set one under Admin → Access keys. */
+export const getApiToken = () => localStorage.getItem(TOKEN_KEY) ?? "";
+export const setApiToken = (token: string) => {
+  if (token) localStorage.setItem(TOKEN_KEY, token);
+  else localStorage.removeItem(TOKEN_KEY);
+};
 
 async function req<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  const token = getApiToken();
+  if (token) headers.Authorization = `Bearer ${token}`;
   const resp = await fetch(`${BASE}${path}`, {
     method,
-    headers: { "Content-Type": "application/json" },
+    headers,
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   if (!resp.ok) throw new Error(`${resp.status}: ${await resp.text()}`);
@@ -171,4 +183,61 @@ export interface FlowRun {
 
 export interface FlowTemplate {
   id: string; name: string; description: string; inputs: string[]; node_count: number;
+}
+
+/* GET /api/agents — specialist + test agent catalog with per-role profiles. */
+export interface AgentProfile {
+  role: string; provider: string; model: string; max_tokens: number;
+  temperature: number | null; enabled: boolean; extra_focus: string;
+}
+
+export interface AgentInfo {
+  role: string; title: string; focus: string; node_type: string;
+  profile: AgentProfile;
+}
+
+export interface AgentProbe {
+  ok: boolean; role: string; provider: string; model?: string;
+  latency_ms?: number; sample?: string; error?: string;
+}
+
+/* POST /api/keys — `token` is present only in the create response. */
+export interface ApiKey {
+  key_id: string; name: string; role: string; prefix: string;
+  created_at: number; last_used_at: number | null; token?: string;
+}
+
+export interface Policy {
+  disabled_connectors: string[]; disabled_node_types: string[];
+}
+
+export interface AuditEntry {
+  id: string; ts: number; actor: string; action: string; status: string;
+  detail: Record<string, unknown>;
+}
+
+export interface UsageAgg {
+  calls: number; prompt_tokens: number; completion_tokens: number; cost: number;
+}
+
+export interface UsageSnapshot {
+  totals: UsageAgg & { errors: number };
+  by_model: Record<string, UsageAgg>;
+  by_context: Record<string, UsageAgg>;
+  recent: { ts: number; provider: string; model: string; context: string;
+    prompt_tokens: number; completion_tokens: number; cost: number;
+    duration_ms: number; ok: boolean }[];
+  note: string;
+}
+
+/* GET /api/flow-runs/{id}/trace — costed per-node execution trace. */
+export interface TraceStep {
+  node_id: string; type: string; label: string; status: string;
+  duration_ms: number; error: string; llm: UsageAgg | null;
+}
+
+export interface RunTrace {
+  run_id: string; flow_name: string; status: string;
+  started_at: number; finished_at: number | null;
+  steps: TraceStep[]; llm_totals: UsageAgg; note: string;
 }

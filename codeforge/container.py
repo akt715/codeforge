@@ -12,7 +12,8 @@ from codeforge.agents.planner import Planner
 from codeforge.agents.pr_manager import PRManager
 from codeforge.agents.retriever import Retriever
 from codeforge.agents.reviewer import Reviewer
-from codeforge.agents.specialists import SpecialistAgent
+from codeforge.agents.specialists import AgentProfiles, SpecialistAgent
+from codeforge.agents.test_agent import TestAgent
 from codeforge.agents.validator import Validator
 import time
 
@@ -26,16 +27,19 @@ from codeforge.events import EventBus
 from codeforge.flows.engine import FlowRunner, FlowServices
 from codeforge.flows.model import FlowStore
 from codeforge.ingestion.pipeline import PipelineService
-from codeforge.integrations.base import (create_doc_connectors, create_git_provider,
-                                         create_issue_tracker, create_notifiers,
-                                         github_provider_for)
+from codeforge.approvals import ApprovalTokens
+from codeforge.integrations.base import (create_cicd_provider, create_doc_connectors,
+                                         create_git_provider, create_issue_tracker,
+                                         create_notifiers, github_provider_for)
 from codeforge.llm.base import available_llm_providers, create_llm, known_models_by_provider
 from codeforge.knowledge import KnowledgeService
 from codeforge.observability import setup_logging
 from codeforge.orchestrator.workflow import WorkflowEngine
 from codeforge.prompts import PromptLibrary
 from codeforge.resolver import ReferenceResolver
+from codeforge.security import ApiKeyService, AuditLog, PolicyService
 from codeforge.storage.router import StorageRouter, parse_purpose_overrides
+from codeforge.usage import TrackedLLM, UsageTracker
 from codeforge.vector.base import create_embedder
 
 
@@ -53,7 +57,8 @@ class Container:
         self.graph = self.storage.store("graph")
         self.vectors = self.storage.store("vectors")
         self.embedder = create_embedder(self.settings)
-        self.llm = create_llm(self.settings)
+        self.usage = UsageTracker()
+        self.llm = TrackedLLM(create_llm(self.settings), self.usage)
 
         self.pipeline = PipelineService(self.settings, self.db, self.graph,
                                         self.vectors, self.embedder, self.bus)
@@ -68,6 +73,12 @@ class Container:
         self.issue_tracker = create_issue_tracker(self.settings)
         self.notifiers = create_notifiers(self.settings)
         self.doc_connectors = create_doc_connectors(self.settings)
+        self.cicd = create_cicd_provider(self.settings)
+        self.approval_tokens = ApprovalTokens(self.settings.approval_secret,
+                                              self.settings.data_dir)
+        self.api_keys = ApiKeyService(self.storage.store("auth"))
+        self.policies = PolicyService(self.storage.store("auth"))
+        self.audit = AuditLog(self.storage.store("audit"))
 
         self.knowledge = KnowledgeService(self.storage.store("knowledge"),
                                           self.vectors, self.embedder)
@@ -96,21 +107,34 @@ class Container:
         self.prompts = PromptLibrary(self.storage.store("prompts"), llm=self.llm)
         self.chat = ConversationManager(self.db, self._chat_llm(), self.retriever,
                                         self.graph, bus=self.bus, knowledge=self.knowledge)
-        self.specialists = SpecialistAgent(self.llm, prompts=self.prompts)
+        self.agent_profiles = AgentProfiles(self.storage.store("agents"))
+        self.specialists = SpecialistAgent(self.llm, prompts=self.prompts,
+                                           settings=self.settings,
+                                           profiles=self.agent_profiles,
+                                           usage=self.usage)
+        self.test_agent = TestAgent(
+            get_llm=lambda ov=None: self.specialists.provider_for("test", ov),
+            retriever=self.retriever, executor=self.executor,
+            get_repo=self.pipeline.get_repo)
         self.flows = FlowStore(self.storage.store("flows"))
         self.flow_runs = FlowRunner(
             self.storage.store("flows"), self.flows,
             FlowServices(retriever=self.retriever, knowledge=self.knowledge,
                          prompts=self.prompts, specialists=self.specialists,
                          workflows=self.workflows,
-                         # getters: notifiers/tracker/github are rebuilt on reconfigure
-                         get_notifiers=lambda: self.notifiers,
-                         get_tracker=lambda: self.issue_tracker,
+                         # getters: notifiers/tracker/github are rebuilt on
+                         # reconfigure, and org policy filters them live
+                         get_notifiers=self._active_notifiers,
+                         get_tracker=lambda: self._allowed(self.issue_tracker),
                          context_aggregator=self.context_aggregator,
                          context_configs=self.context_configs,
-                         get_github=lambda: self.github_browser,
+                         get_github=lambda: self._allowed(self.github_browser),
+                         get_cicd=lambda: self._allowed(self.cicd),
                          get_repo=self.pipeline.get_repo,
-                         resolver=self.resolver),
+                         resolver=self.resolver,
+                         test_agent=self.test_agent,
+                         agent_profiles=self.agent_profiles,
+                         policies=self.policies),
             self.bus)
 
         self._wire_notifications()
@@ -126,8 +150,8 @@ class Container:
         """Agent Chat's provider: same provider, but `chat_model` (when set)
         swaps in a faster model — chat is latency-sensitive, workflows are not."""
         if self.settings.chat_model and self.settings.chat_model != self.settings.llm_model:
-            return create_llm(self.settings.model_copy(
-                update={"llm_model": self.settings.chat_model}))
+            return TrackedLLM(create_llm(self.settings.model_copy(
+                update={"llm_model": self.settings.chat_model})), self.usage)
         return self.llm
 
     @property
@@ -147,13 +171,16 @@ class Container:
         changes = {k: v for k, v in changes.items()
                    if k in EDITABLE_LLM_FIELDS and v is not None}
         candidate = self.settings.model_copy(update=changes)
-        new_llm = create_llm(candidate)          # validates before we commit
+        new_llm = TrackedLLM(create_llm(candidate), self.usage)  # validates first
         self.settings = candidate
         self.storage.settings = candidate        # keep the router's view current
         self.llm = new_llm
         for holder in self._llm_holders:
             holder.llm = new_llm
         self.chat.llm = self._chat_llm()         # chat may use a faster model
+        # per-agent providers derive from base settings — rebuild on demand
+        self.specialists.settings = candidate
+        self.specialists.reset_provider_cache()
         save_overrides(self.settings.data_dir, changes)
         return self.settings_snapshot()
 
@@ -193,16 +220,34 @@ class Container:
         self.issue_tracker = create_issue_tracker(self.settings)
         self.notifiers = create_notifiers(self.settings)
         self.doc_connectors = create_doc_connectors(self.settings)
+        self.cicd = create_cicd_provider(self.settings)
         self.workflows.pr_manager.git_provider = self.git_provider
         save_overrides(self.settings.data_dir, changes)
         return self.connector_catalog()
 
+    def _allowed(self, integration):
+        """The integration, unless org policy disabled it."""
+        if integration is None or not self.policies.connector_allowed(integration.name):
+            return None
+        return integration
+
+    def _active_notifiers(self) -> list:
+        return [n for n in self.notifiers
+                if self.policies.connector_allowed(n.name)]
+
     def connector_catalog(self) -> list[dict]:
         from codeforge.integrations.manifest import describe_connectors
-        active = {p.name for p in [self.git_provider, self.issue_tracker] if p}
+        active = {p.name for p in [self.git_provider, self.issue_tracker,
+                                   self.cicd] if p}
         active |= {n.name for n in self.notifiers}
         active |= {d.name for d in self.doc_connectors}
-        return describe_connectors(self.settings, active)
+        catalog = describe_connectors(self.settings, active)
+        disabled = set(self.policies.get()["disabled_connectors"])
+        for entry in catalog:
+            entry["disabled"] = entry["id"] in disabled
+            if entry["disabled"]:
+                entry["active"] = False
+        return catalog
 
     def set_pending_backend_overrides(self, **changes) -> dict:
         """Persist storage-backend edits. These own live DB state and cannot be
@@ -262,22 +307,43 @@ class Container:
             "pending_restart": pending,
         }
 
+    def public_url(self, path: str = "") -> str:
+        base = (self.settings.public_base_url
+                or f"http://localhost:{self.settings.api_port}").rstrip("/")
+        return f"{base}{path}"
+
     def _wire_notifications(self) -> None:
         # Always subscribe: the handlers read self.notifiers at event time, so
         # notifiers configured later (via the connectors UI) start working
         # without re-wiring.
         def on_gate(event: dict) -> None:
-            for notifier in self.notifiers:
+            for notifier in self._active_notifiers():
                 notifier.notify(
                     f"CodeForge: approval needed ({event.get('gate')})",
                     f"Workflow {event.get('workflow_id')} is waiting for your review.")
 
         def on_done(event: dict) -> None:
             pr = event.get("pr") or {}
-            for notifier in self.notifiers:
+            for notifier in self._active_notifiers():
                 notifier.notify("CodeForge: workflow completed",
                                 f"Workflow {event.get('workflow_id')} finished.",
                                 url=pr.get("url", ""))
 
+        def on_flow_gate(event: dict) -> None:
+            """Flow gates get interactive approvals: one-click signed links
+            that resolve the gate straight from email/chat."""
+            run_id, node_id = event.get("run_id", ""), event.get("node_id", "")
+            token = self.approval_tokens.sign(run_id, node_id)
+            link = self.public_url(f"/api/approvals/{token}")
+            for notifier in self._active_notifiers():
+                notifier.notify_approval(
+                    "CodeForge: flow approval needed",
+                    (f"Flow run {run_id} is paused at '{node_id}'.\n"
+                     f"{event.get('message', '')}").strip(),
+                    approve_url=f"{link}?action=approve",
+                    reject_url=f"{link}?action=reject",
+                    details_url=self.public_url("/flows"))
+
         self.bus.subscribe("workflow.awaiting_approval", on_gate)
         self.bus.subscribe("workflow.completed", on_done)
+        self.bus.subscribe("flow.awaiting_approval", on_flow_gate)

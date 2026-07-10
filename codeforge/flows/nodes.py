@@ -150,6 +150,113 @@ def _ticket_comment(config, ctx, svc, node_def):
     return {"ok": True, "key": key}
 
 
+@node(NodeSpec("ticket_update", "Update ticket", "connector",
+               "Updates issue fields (title/description/…) in the tracker.",
+               (field("key", "Ticket key or URL", required=True),
+                field("fields", "Fields (JSON)", "textarea", required=True,
+                      help='e.g. {"title": "New summary", '
+                           '"description": "{{code.summary}}"}'))))
+def _ticket_update(config, ctx, svc, node_def):
+    import json as _json
+    tracker = svc.get_tracker()
+    if tracker is None:
+        raise RuntimeError("no issue tracker configured (Settings → Connectors)")
+    fields = config.get("fields", "{}")
+    if isinstance(fields, str):
+        fields = _json.loads(fields or "{}")
+    if not isinstance(fields, dict) or not fields:
+        raise ValueError("fields must be a non-empty JSON object")
+    key = _ticket_key(config["key"])
+    return tracker.update_issue(key, fields)
+
+
+@node(NodeSpec("ticket_transition", "Transition ticket", "connector",
+               "Moves the issue to a new status (e.g. In Progress → Done).",
+               (field("key", "Ticket key or URL", required=True),
+                field("transition", "Target status / transition", required=True,
+                      help="name or id — e.g. Done, In Progress, Resolved"),
+                field("comment", "Comment", "textarea",
+                      help="optional note added with the transition"))))
+def _ticket_transition(config, ctx, svc, node_def):
+    tracker = svc.get_tracker()
+    if tracker is None:
+        raise RuntimeError("no issue tracker configured (Settings → Connectors)")
+    key = _ticket_key(config["key"])
+    return tracker.transition_issue(key, str(config["transition"]),
+                                    comment=str(config.get("comment", "")))
+
+
+def _cicd(svc):
+    provider = svc.get_cicd()
+    if provider is None:
+        raise RuntimeError("no CI/CD provider configured (Settings → Connectors)")
+    return provider
+
+
+def _repo_url(svc, repo_ref: str) -> str:
+    """Remote URL for a repo reference; a pasted URL passes through."""
+    if not repo_ref:
+        return ""
+    if "://" in repo_ref and "github.com" in repo_ref:
+        return repo_ref
+    if svc.resolver is not None:
+        repo = svc.resolver.repo_reference(repo_ref)
+        if repo and repo.get("url"):
+            return repo["url"]
+    if svc.get_repo is not None:
+        try:
+            return svc.get_repo(repo_ref).get("url", "")
+        except Exception:  # noqa: BLE001 — unknown ref falls through as-is
+            pass
+    return repo_ref
+
+
+@node(NodeSpec("ci_trigger", "Trigger CI pipeline", "connector",
+               "Starts a CI/CD run (GitHub Actions workflow or Jenkins job).",
+               (field("pipeline", "Pipeline", required=True,
+                      help="workflow file (ci.yml) for GitHub Actions, "
+                           "job name for Jenkins"),
+                field("repo_id", "Repository",
+                      help="repo id/name/URL — required for GitHub Actions"),
+                field("ref", "Git ref", default="main",
+                      help="branch/tag to run against, e.g. {{code.branch}}"),
+                field("inputs", "Inputs (JSON)", "textarea", default="{}"))))
+def _ci_trigger(config, ctx, svc, node_def):
+    import json as _json
+    inputs = config.get("inputs", "{}")
+    if isinstance(inputs, str):
+        inputs = _json.loads(inputs or "{}")
+    return _cicd(svc).trigger(str(config["pipeline"]),
+                              ref=str(config.get("ref", "") or ""),
+                              inputs={k: str(v) for k, v in inputs.items()},
+                              repo_url=_repo_url(svc, str(config.get("repo_id", ""))))
+
+
+@node(NodeSpec("ci_wait", "Wait for CI run", "connector",
+               "Polls a CI/CD run to completion; its `result` "
+               "(success/failure) drives labeled edges — the build gate.",
+               (field("run_id", "Run id", required=True,
+                      help="usually {{ci.run_id}} from a Trigger CI node"),
+                field("repo_id", "Repository",
+                      help="repo id/name/URL — required for GitHub Actions"),
+                field("timeout_s", "Timeout (s)", "number", default=1800),
+                field("interval_s", "Poll interval (s)", "number", default=10))))
+def _ci_wait(config, ctx, svc, node_def):
+    provider = _cicd(svc)
+    repo_url = _repo_url(svc, str(config.get("repo_id", "")))
+    interval = min(max(float(config.get("interval_s") or 10), 1), 120)
+    deadline = time.time() + float(config.get("timeout_s") or 1800)
+    while True:
+        status = provider.run_status(str(config["run_id"]), repo_url=repo_url)
+        if status.get("status") == "completed" or status.get("result"):
+            status["result"] = status.get("result") or "unknown"
+            return status
+        if time.time() >= deadline:
+            raise RuntimeError(f"CI run {config['run_id']} timed out "
+                               f"(last status: {status.get('status', '?')})")
+        time.sleep(interval)
+
+
 def _repo_id(svc, value) -> str:
     """Repo id for a pasted reference: an id passes through; a remote URL or
     repo name resolves to the registered repository."""
@@ -400,23 +507,70 @@ def _coding_workflow(config, ctx, svc, node_def):
 
 # ---------------- specialist agents --------------------------------------------
 
+def _llm_override_fields() -> tuple[dict, ...]:
+    return (field("provider", "LLM provider",
+                  help="override for this node only, e.g. anthropic / bridge "
+                       "— blank inherits the agent's profile"),
+            field("model", "LLM model",
+                  help="override for this node only, e.g. claude-fable-5"))
+
+
+def _overrides(config) -> dict:
+    return {k: str(config.get(k, "") or "") for k in ("provider", "model")}
+
+
 def _make_specialist(role: str, title: str, focus: str):
     spec = NodeSpec(
         f"agent.{role}", title, "agent",
-        f"{title} assessment — {focus}.",
+        f"{title} assessment — {focus}. Out-of-domain subjects return "
+        f"verdict `out_of_domain` instead of an answer.",
         (field("subject", "Subject", "textarea", required=True,
                help="what to assess, e.g. {{start.goal}}"),
          field("context", "Context", "textarea",
                help="supporting material, e.g. {{scan.context}}"),
-         field("instructions", "Extra instructions", "textarea")))
+         field("instructions", "Extra instructions", "textarea"),
+         *_llm_override_fields()))
 
     @node(spec)
     def _specialist(config, ctx, svc, node_def, _role=role):
         return svc.specialists.run(_role, str(config["subject"]),
                                    context=str(config.get("context", "")),
-                                   instructions=str(config.get("instructions", "")))
+                                   instructions=str(config.get("instructions", "")),
+                                   llm_overrides=_overrides(config))
     return _specialist
 
 
 for _role, (_title, _focus) in ROLES.items():
     _make_specialist(_role, _title, _focus)
+
+
+@node(NodeSpec("agent.test", "Test Engineer", "agent",
+               "Detects the repo's test setup and runs it; writes test cases "
+               "with the LLM when none exist (or when asked). `result` is "
+               "success / failure / no_tests for edge branching.",
+               (field("repo_id", "Repository", required=True,
+                      help="repo id, name, or URL — usually {{start.repo_id}}"),
+                field("mode", "Mode", "select", default="auto",
+                      help="auto: run detected tests, generate if none | "
+                           "run: existing tests only | generate: write new "
+                           "tests and run them"),
+                field("target", "What to test", "textarea",
+                      help="feature/file/function to cover when generating, "
+                           "e.g. {{start.goal}}"),
+                field("command", "Test command",
+                      help="override, e.g. pytest tests/unit — blank "
+                           "auto-detects (pytest/npm/go/cargo/make)"),
+                field("timeout_s", "Timeout (s)", "number", default=600),
+                *_llm_override_fields())))
+def _agent_test(config, ctx, svc, node_def):
+    if svc.test_agent is None:
+        raise RuntimeError("test agent unavailable")
+    if svc.agent_profiles is not None \
+            and not svc.agent_profiles.get("test").get("enabled", True):
+        raise RuntimeError("agent 'test' is disabled (Settings → Agents)")
+    return svc.test_agent.run(_repo_id(svc, config["repo_id"]),
+                              mode=str(config.get("mode") or "auto"),
+                              target=str(config.get("target", "")),
+                              command=str(config.get("command", "")),
+                              timeout_s=int(config.get("timeout_s") or 600),
+                              llm_overrides=_overrides(config))
