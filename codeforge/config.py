@@ -103,7 +103,7 @@ class Settings(BaseSettings):
     openai_api_key: str = ""
 
     # --- LLM -----------------------------------------------------------
-    llm_provider: str = "mock"             # anthropic | openai | codex | bridge | mock
+    llm_provider: str = "mock"             # anthropic | openai | codex | copilot | bridge | mock
     llm_model: str = "claude-sonnet-5"
     chat_model: str = ""                   # faster model for Agent Chat ("" = llm_model)
     llm_max_tokens: int = 8192

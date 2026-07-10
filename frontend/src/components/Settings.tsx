@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
+import { Fragment, useEffect, useState } from "react";
 import { api } from "../api";
+import { toast } from "./ui";
 
 type SettingsMap = Record<string, string | number | boolean>;
 
@@ -46,13 +47,47 @@ function KvCard({ title, data, note }: { title: string; data: SettingsMap; note?
       {note && <div className="muted small" style={{ marginBottom: 8 }}>{note}</div>}
       <div className="kv">
         {Object.entries(data).map(([k, v]) => (
-          <>
-            <span className="k" key={`${k}-k`}>{k}</span>
-            <Val key={`${k}-v`} v={v} />
-          </>
+          <Fragment key={k}>
+            <span className="k">{k}</span>
+            <Val v={v} />
+          </Fragment>
         ))}
       </div>
     </div>
+  );
+}
+
+/* Model picker: a real dropdown of the provider's catalog models plus a
+   "Custom…" escape hatch for ids not in the catalog. Mount with
+   key={provider} so switching provider resets the custom/list mode. */
+function ModelField({ value, options, onChange, allowEmpty = false, emptyLabel = "", placeholder = "" }: {
+  value: string; options: string[]; onChange: (v: string) => void;
+  allowEmpty?: boolean; emptyLabel?: string; placeholder?: string;
+}) {
+  const listed = options.includes(value) || (allowEmpty && value === "");
+  const [custom, setCustom] = useState(!listed && value !== "");
+  if (custom || (!listed && value !== "")) {
+    return (
+      <span className="row" style={{ gap: 6 }}>
+        <input style={{ flex: 1 }} value={value} autoFocus={custom && value === ""}
+          placeholder={placeholder || "model id"}
+          onChange={(e) => onChange(e.target.value)} />
+        <button className="small" title="Back to the model list"
+          onClick={() => { setCustom(false); onChange(allowEmpty ? "" : options[0] ?? ""); }}>
+          list
+        </button>
+      </span>
+    );
+  }
+  return (
+    <select value={value} onChange={(e) => {
+      if (e.target.value === "__custom__") { setCustom(true); onChange(""); }
+      else onChange(e.target.value);
+    }}>
+      {allowEmpty && <option value="">{emptyLabel || "(default)"}</option>}
+      {options.map((m) => <option key={m} value={m}>{m}</option>)}
+      <option value="__custom__">Custom…</option>
+    </select>
   );
 }
 
@@ -69,13 +104,14 @@ function LLMCard({ s, onSaved }: { s: SettingsSnapshot; onSaved: () => void }) {
   const [error, setError] = useState("");
 
   const needsKey = provider === "anthropic" || provider === "openai";
+  const viaBridge = provider === "bridge" || provider === "codex" || provider === "copilot";
   const keyAlreadySet =
     (provider === "anthropic" && s.anthropic_key_set) ||
     (provider === "openai" && s.openai_key_set);
 
   const payload = () => {
     const p: Record<string, string> = { provider, model, chat_model: chatModel };
-    if (provider === "bridge" || provider === "codex") p.bridge_url = bridgeUrl;
+    if (viaBridge) p.bridge_url = bridgeUrl;
     if (needsKey && apiKey) {
       p[provider === "anthropic" ? "anthropic_api_key" : "openai_api_key"] = apiKey;
     }
@@ -95,8 +131,9 @@ function LLMCard({ s, onSaved }: { s: SettingsSnapshot; onSaved: () => void }) {
     try {
       await api.put("/api/settings/llm", payload());
       setApiKey("");
+      toast(`LLM settings saved — now using ${provider} / ${model}`, "success");
       onSaved();
-    } catch (e) { setError(String(e)); }
+    } catch (e) { setError(String(e)); toast(e, "error"); }
     finally { setBusy(""); }
   };
 
@@ -111,11 +148,14 @@ function LLMCard({ s, onSaved }: { s: SettingsSnapshot; onSaved: () => void }) {
         <select value={provider} onChange={(e) => {
           const next = e.target.value;
           setProvider(next);
-          // A faster Claude chat override is not a valid Codex model.  Clear
-          // it so chat inherits the primary Codex model, and select the
-          // bridge's model alias rather than passing a stale provider model.
-          if (next === "codex") {
-            setModel("codex");
+          // The previous provider's model id is never valid for the new one:
+          // restore the saved values when returning to the saved provider,
+          // otherwise default to the new provider's first catalog model.
+          if (next === String(s.llm_provider)) {
+            setModel(String(s.llm_model));
+            setChatModel(String(s.chat_model ?? ""));
+          } else {
+            setModel(s.catalog.llm_models[next]?.[0] ?? "");
             setChatModel("");
           }
           setTest(null);
@@ -124,18 +164,17 @@ function LLMCard({ s, onSaved }: { s: SettingsSnapshot; onSaved: () => void }) {
         </select>
 
         <label>Model</label>
-        <input value={model} onChange={(e) => setModel(e.target.value)}
-          list="llm-model-options" placeholder="e.g. claude-opus-4-8" />
-        <datalist id="llm-model-options">
-          {(s.catalog.llm_models[provider] || []).map((m) => <option key={m} value={m} />)}
-        </datalist>
+        <ModelField key={`m-${provider}`} value={model} onChange={setModel}
+          options={s.catalog.llm_models[provider] || []}
+          placeholder="e.g. claude-opus-4-8" />
 
         <label>Chat model</label>
-        <input value={chatModel} onChange={(e) => setChatModel(e.target.value)}
-          list="llm-model-options"
-          placeholder="optional faster model for Agent Chat, e.g. claude-haiku-4-5" />
+        <ModelField key={`c-${provider}`} value={chatModel} onChange={setChatModel}
+          options={s.catalog.llm_models[provider] || []}
+          allowEmpty emptyLabel="(same as model)"
+          placeholder="faster model for Agent Chat, e.g. claude-haiku-4-5" />
 
-        {(provider === "bridge" || provider === "codex") && (
+        {viaBridge && (
           <>
             <label>Bridge URL</label>
             <input value={bridgeUrl} onChange={(e) => setBridgeUrl(e.target.value)}
@@ -152,9 +191,11 @@ function LLMCard({ s, onSaved }: { s: SettingsSnapshot; onSaved: () => void }) {
         )}
       </div>
 
-      {(provider === "bridge" || provider === "codex") && (
+      {viaBridge && (
         <div className="muted small" style={{ marginTop: 8 }}>
-          Requires the local VS Code bridge running on that port. No API key needed.
+          Requires the local bridge (claude_bridge.js) running on that port with the
+          {" "}{provider === "copilot" ? "GitHub Copilot CLI" : provider === "codex" ? "Codex extension" : "Claude Code extension"}
+          {" "}signed in. No API key needed.
         </div>
       )}
 
@@ -179,6 +220,21 @@ function LLMCard({ s, onSaved }: { s: SettingsSnapshot; onSaved: () => void }) {
   );
 }
 
+// Hoisted out of BackendsCard: defining it inline re-created the component
+// type every render, so React unmounted/remounted the selects on each change.
+function BackendRow({ label, value, set, opts }: {
+  label: string; value: string; set: (v: string) => void; opts: string[];
+}) {
+  return (
+    <>
+      <label>{label}</label>
+      <select value={value} onChange={(e) => set(e.target.value)}>
+        {opts.map((o) => <option key={o} value={o}>{o}</option>)}
+      </select>
+    </>
+  );
+}
+
 // Editable storage backends. These own live DB state so they cannot be
 // hot-swapped — saving stages the change and the server applies it on restart.
 function BackendsCard({ s, onSaved }: { s: SettingsSnapshot; onSaved: () => void }) {
@@ -198,21 +254,11 @@ function BackendsCard({ s, onSaved }: { s: SettingsSnapshot; onSaved: () => void
         graph_backend: graph, vector_backend: vector, embedding_provider: embedding,
         document_backend: documents, cache_backend: cache,
       });
+      toast("Storage backends saved — restart the server to apply", "success");
       onSaved();
-    } catch (e) { setError(String(e)); }
+    } catch (e) { setError(String(e)); toast(e, "error"); }
     finally { setBusy(false); }
   };
-
-  const Row = ({ label, value, set, opts }: {
-    label: string; value: string; set: (v: string) => void; opts: string[];
-  }) => (
-    <>
-      <label>{label}</label>
-      <select value={value} onChange={(e) => set(e.target.value)}>
-        {opts.map((o) => <option key={o} value={o}>{o}</option>)}
-      </select>
-    </>
-  );
 
   return (
     <div className="card">
@@ -221,13 +267,13 @@ function BackendsCard({ s, onSaved }: { s: SettingsSnapshot; onSaved: () => void
         Applied on the next server restart (they hold live indexed data).
       </div>
       <div className="form-grid">
-        <Row label="Graph" value={graph} set={setGraph} opts={s.catalog.graph_backends} />
-        <Row label="Vectors" value={vector} set={setVector} opts={s.catalog.vector_backends} />
-        <Row label="Embeddings" value={embedding} set={setEmbedding}
+        <BackendRow label="Graph" value={graph} set={setGraph} opts={s.catalog.graph_backends} />
+        <BackendRow label="Vectors" value={vector} set={setVector} opts={s.catalog.vector_backends} />
+        <BackendRow label="Embeddings" value={embedding} set={setEmbedding}
           opts={s.catalog.embedding_providers} />
-        <Row label="Documents" value={documents} set={setDocuments}
+        <BackendRow label="Documents" value={documents} set={setDocuments}
           opts={s.catalog.document_backends} />
-        <Row label="Cache" value={cache} set={setCache} opts={s.catalog.cache_backends} />
+        <BackendRow label="Cache" value={cache} set={setCache} opts={s.catalog.cache_backends} />
       </div>
       {s.storage && (
         <div className="muted small" style={{ marginTop: 10 }}>
@@ -268,13 +314,17 @@ function ConnectorRow({ c, onSaved }: { c: Connector; onSaved: () => void }) {
     const payload = clearAll
       ? Object.fromEntries(c.config.map((f) => [f.setting, ""]))
       : Object.fromEntries(Object.entries(values).filter(([, v]) => v !== ""));
-    if (Object.keys(payload).length === 0) return;
+    if (Object.keys(payload).length === 0) {
+      toast("Nothing to save — fill in at least one field", "info");
+      return;
+    }
     setBusy(true); setError("");
     try {
       await api.put(`/api/connectors/${c.id}`, payload);
       setValues({}); setOpen(false);
+      toast(`${c.title} ${clearAll ? "disconnected" : "saved"}`, "success");
       onSaved();
-    } catch (e) { setError(String(e)); }
+    } catch (e) { setError(String(e)); toast(e, "error"); }
     finally { setBusy(false); }
   };
 
@@ -298,13 +348,13 @@ function ConnectorRow({ c, onSaved }: { c: Connector; onSaved: () => void }) {
         <div className="card" style={{ margin: "6px 0 8px", padding: 10 }}>
           <div className="form-grid">
             {c.config.map((f) => (
-              <>
-                <label key={`${f.setting}-l`}>{f.setting.replace(/_/g, " ")}</label>
-                <input key={`${f.setting}-i`} type={f.secret ? "password" : "text"}
+              <Fragment key={f.setting}>
+                <label>{f.setting.replace(/_/g, " ")}</label>
+                <input type={f.secret ? "password" : "text"}
                   value={values[f.setting] || ""}
                   placeholder={f.set ? "•••• saved — type to replace" : (f.required ? "required" : "")}
                   onChange={(e) => setValues({ ...values, [f.setting]: e.target.value })} />
-              </>
+              </Fragment>
             ))}
           </div>
           <div className="row" style={{ marginTop: 10 }}>

@@ -69,3 +69,48 @@ def test_no_api_key_required():
     provider = _provider()
     assert provider.base_url == "http://localhost:3999"
     assert provider.model  # falls back to a default model
+
+
+# ---------------- CLI-backed providers routed through the same bridge --------
+
+
+def _cli_provider(provider: str, **overrides):
+    settings = Settings(_env_file=None, llm_provider=provider, **overrides)
+    return create_llm(settings)
+
+
+def test_codex_and_copilot_registered_with_bridge_defaults():
+    for name, default in (("codex", "codex"), ("copilot", "copilot")):
+        p = _cli_provider(name, llm_model="")
+        assert p.base_url == "http://localhost:3999"
+        assert p.model == default
+
+
+def test_cli_providers_normalize_model_ids():
+    # stale Claude id from a previous provider → bare CLI alias
+    assert _cli_provider("codex", llm_model="claude-sonnet-5").model == "codex"
+    assert _cli_provider("copilot", llm_model="claude-opus-4-8").model == "copilot"
+    # explicit sub-model → prefixed for bridge routing
+    assert _cli_provider("codex", llm_model="gpt-5-codex").model == "codex:gpt-5-codex"
+    assert _cli_provider("copilot", llm_model="gpt-5").model == "copilot:gpt-5"
+    # already prefixed → untouched
+    assert _cli_provider("copilot", llm_model="copilot:gpt-5").model == "copilot:gpt-5"
+
+
+def test_copilot_complete_goes_through_bridge(bridge_calls):
+    reply = _cli_provider("copilot", llm_model="").complete(
+        "sys", [{"role": "user", "content": "hi"}])
+    assert reply == "bridged reply"
+    assert bridge_calls[0]["json"]["model"] == "copilot"
+
+
+def test_bridge_error_detail_survives(monkeypatch):
+    """The bridge's JSON error field must reach the caller, not a bare 502."""
+    def fake_post(url, headers=None, json=None, timeout=None):
+        return httpx.Response(503, json={"error": "Copilot binary not found."},
+                              request=httpx.Request("POST", url))
+    monkeypatch.setattr(httpx, "post", fake_post)
+    from codeforge.llm.base import LLMError
+    with pytest.raises(LLMError, match="Copilot binary not found"):
+        _cli_provider("copilot", llm_model="").complete(
+            "s", [{"role": "user", "content": "x"}])

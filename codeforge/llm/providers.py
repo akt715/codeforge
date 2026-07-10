@@ -85,40 +85,6 @@ class OpenAIProvider(LLMProvider):
         return with_retries(call)
 
 
-@register_llm("codex")
-class CodexProvider(LLMProvider):
-    """VS Code Codex Bridge: route through the signed-in Codex extension/CLI."""
-
-    name = "codex"
-    known_models = ["codex"]
-
-    def __init__(self, settings=None):
-        self.base_url = (settings.bridge_url or "http://localhost:3999").rstrip("/")
-        self.model = settings.llm_model or "codex"
-        if self.model == "claude-sonnet-5":
-            self.model = "codex"
-        elif not self.model.startswith("codex"):
-            self.model = f"codex:{self.model}"
-
-    @staticmethod
-    def _flatten(messages: list[dict[str, str]]) -> list[dict[str, str]]:
-        return BridgeProvider._flatten(messages)
-
-    def complete(self, system, messages, max_tokens=4096, temperature=0.2) -> str:
-        def call() -> str:
-            resp = httpx.post(
-                f"{self.base_url}/v1/messages",
-                headers={"anthropic-version": "2023-06-01"},
-                json={"model": self.model, "max_tokens": max_tokens,
-                      "system": system, "messages": self._flatten(messages)},
-                timeout=300,
-            )
-            _raise_bridge_error(resp)
-            blocks = resp.json().get("content", [])
-            return "".join(b["text"] for b in blocks if b.get("type") == "text")
-        return with_retries(call)
-
-
 @register_llm("bridge")
 class BridgeProvider(LLMProvider):
     """VS Code Claude Bridge: Anthropic Messages shape on localhost, no API key.
@@ -192,6 +158,51 @@ class BridgeProvider(LLMProvider):
                     delta = event.get("delta", {})
                     if delta.get("type") == "text_delta" and delta.get("text"):
                         yield delta["text"]
+
+
+class _CliBridgeProvider(BridgeProvider):
+    """Bridge-backed provider for a non-Claude CLI (Codex, Copilot).
+
+    claude_bridge.js routes on the model prefix — "codex[:sub]" runs the
+    Codex CLI, "copilot[:sub]" the GitHub Copilot CLI — so these providers
+    only normalize the model id; the wire protocol (Anthropic Messages +
+    SSE streaming, message flattening) is all inherited from BridgeProvider.
+    A stale Claude model id left over from another provider is coerced to
+    the bare prefix instead of being passed to the wrong CLI.
+    """
+
+    prefix = ""  # subclasses set: also the bare model alias
+
+    def __init__(self, settings=None):
+        self.base_url = (settings.bridge_url or "http://localhost:3999").rstrip("/")
+        model = settings.llm_model or self.prefix
+        if model.startswith("claude-"):
+            model = self.prefix
+        elif not model.startswith(self.prefix):
+            model = f"{self.prefix}:{model}"
+        self.model = model
+
+
+@register_llm("codex")
+class CodexProvider(_CliBridgeProvider):
+    """VS Code Codex Bridge: route through the signed-in Codex extension/CLI."""
+
+    name = "codex"
+    prefix = "codex"
+    known_models = ["codex"]
+
+
+@register_llm("copilot")
+class CopilotProvider(_CliBridgeProvider):
+    """GitHub Copilot via the bridge: runs the signed-in Copilot CLI.
+
+    Sub-model selection via "copilot:<model>" (e.g. "copilot:gpt-5") is
+    passed to the CLI's --model flag; bare "copilot" uses its default.
+    """
+
+    name = "copilot"
+    prefix = "copilot"
+    known_models = ["copilot"]
 
 
 @register_llm("mock")

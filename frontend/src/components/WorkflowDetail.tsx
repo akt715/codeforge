@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, Workflow } from "../api";
+import { api, BusEvent, Workflow } from "../api";
 import { Icon, toast } from "./ui";
 
 /* Self-polling detail + approval console for one coding-workflow run:
@@ -28,10 +28,13 @@ function Diff({ text }: { text: string }) {
   );
 }
 
+const TERMINAL_STATES = ["COMPLETED", "FAILED", "REJECTED", "CANCELLED"];
+
 export default function WorkflowDetail({ workflowId, onRestarted }: {
   workflowId: string; onRestarted?: (newId: string) => void;
 }) {
   const [wf, setWf] = useState<Workflow | null>(null);
+  const [activity, setActivity] = useState<BusEvent[]>([]);
   const [error, setError] = useState("");
 
   useEffect(() => {
@@ -43,6 +46,21 @@ export default function WorkflowDetail({ workflowId, onRestarted }: {
     const t = setInterval(load, 2000);
     return () => clearInterval(t);
   }, [workflowId]);
+
+  // Live sub-step feed while an agent stage runs (plan/edit/validate/review/PR):
+  // the state badge alone leaves minutes of silence during long stages.
+  const working = wf != null && !TERMINAL_STATES.includes(wf.state)
+    && !wf.state.startsWith("AWAITING");
+  useEffect(() => {
+    if (!working) { setActivity([]); return; }
+    const load = () =>
+      api.get<BusEvent[]>("/api/events?topic=workflow.progress&limit=200")
+        .then((evs) => setActivity(evs.filter((e) => e.workflow_id === workflowId)))
+        .catch(() => {});
+    load();
+    const t = setInterval(load, 1500);
+    return () => clearInterval(t);
+  }, [working, workflowId]);
 
   if (error) return <div className="error-text">{error}</div>;
   if (!wf) return <div className="muted">Loading workflow…</div>;
@@ -59,7 +77,25 @@ export default function WorkflowDetail({ workflowId, onRestarted }: {
         </div>
         <div className="mono small muted">branch {wf.branch} · id {wf.id}</div>
         {wf.error && <div className="error-text" style={{ marginTop: 6 }}>{wf.error}</div>}
-        {!["COMPLETED", "FAILED", "REJECTED", "CANCELLED"].includes(wf.state) ? (
+        {working && activity.length > 0 && (
+          <div style={{ marginTop: 8 }}>
+            <div className="row small" style={{ gap: 6 }}>
+              <Icon name="loader" spin />
+              <span>{activity[activity.length - 1].detail}</span>
+            </div>
+            {activity.length > 1 && (
+              <details className="small" style={{ marginTop: 4 }}>
+                <summary className="muted">recent activity ({activity.length})</summary>
+                {activity.slice(-12).map((e) => (
+                  <div key={e.id} className="mono small muted">
+                    {new Date(e.ts * 1000).toLocaleTimeString()} — {e.detail}
+                  </div>
+                ))}
+              </details>
+            )}
+          </div>
+        )}
+        {!TERMINAL_STATES.includes(wf.state) ? (
           <div className="row" style={{ marginTop: 8 }}>
             <button className="danger" onClick={() => {
               const reason = prompt("Reason (optional)") ?? "";
