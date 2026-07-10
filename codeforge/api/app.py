@@ -5,13 +5,14 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -552,6 +553,22 @@ def create_app(container: Container | None = None) -> FastAPI:
             return c.chat.send(conversation_id, body.text)
         except KeyError as exc:
             raise HTTPException(404, str(exc)) from exc
+
+    @app.post("/api/conversations/{conversation_id}/messages/stream", dependencies=dep)
+    def send_message_stream(conversation_id: str, body: ChatMessage) -> StreamingResponse:
+        """NDJSON stream of {"type": "delta", "text": ...} chunks as the model
+        generates them, terminated by {"type": "done"} (or "error"). Mirrors
+        the Aurora backend's /chat/stream framing."""
+        def gen():
+            try:
+                for chunk in c.chat.send_stream(conversation_id, body.text):
+                    yield json.dumps({"type": "delta", "text": chunk}) + "\n"
+                yield json.dumps({"type": "done"}) + "\n"
+            except KeyError as exc:
+                yield json.dumps({"type": "error", "error": str(exc)}) + "\n"
+            except Exception as exc:  # noqa: BLE001 — surface to the UI, don't 500 mid-stream
+                yield json.dumps({"type": "error", "error": str(exc)}) + "\n"
+        return StreamingResponse(gen(), media_type="application/x-ndjson")
 
     # ---------------- knowledge ----------------------------------------------
     @app.post("/api/knowledge/search", dependencies=dep)

@@ -30,6 +30,29 @@ export const api = {
   post: <T>(p: string, b?: unknown) => req<T>("POST", p, b),
   put: <T>(p: string, b?: unknown) => req<T>("PUT", p, b),
   del: <T>(p: string) => req<T>("DELETE", p),
+  // NDJSON stream: one JSON object per line, e.g. {"type":"delta","text":"..."}
+  // followed by {"type":"done"} or {"type":"error","error":"..."}.
+  postStream: async (path: string, body: unknown, onEvent: (evt: any) => void) => {
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    const token = getApiToken();
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const resp = await fetch(`${BASE}${path}`, { method: "POST", headers, body: JSON.stringify(body) });
+    if (!resp.ok || !resp.body) throw new Error(`${resp.status}: ${await resp.text()}`);
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      const lines = buf.split("\n");
+      buf = lines.pop() ?? "";
+      for (const line of lines) {
+        if (line.trim()) onEvent(JSON.parse(line));
+      }
+    }
+    if (buf.trim()) onEvent(JSON.parse(buf));
+  },
 };
 
 export interface Repo {

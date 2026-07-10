@@ -10,6 +10,7 @@ export default function Chat({ repo }: { repo: Repo | null }) {
   const [messages, setMessages] = useState<Msg[]>([]);
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
+  const [streaming, setStreaming] = useState(false);
   const [stage, setStage] = useState("");
   const [saved, setSaved] = useState<Set<number>>(new Set());
   const bottom = useRef<HTMLDivElement>(null);
@@ -53,12 +54,34 @@ export default function Chat({ repo }: { repo: Repo | null }) {
         cid = convo.id;
         setConvoId(cid);
       }
-      const out = await api.post<{ reply: string }>(
-        `/api/conversations/${cid}/messages`, { text: userText });
-      setMessages((m) => [...m, { role: "assistant", content: out.reply }]);
+      let started = false;
+      let error = "";
+      await api.postStream(`/api/conversations/${cid}/messages/stream`, { text: userText }, (evt) => {
+        if (evt.type === "delta") {
+          if (!started) {
+            started = true;
+            setStreaming(true);
+            setStage("");
+            setMessages((m) => [...m, { role: "assistant", content: evt.text }]);
+          } else {
+            setMessages((m) => {
+              const next = [...m];
+              next[next.length - 1] = { ...next[next.length - 1], content: next[next.length - 1].content + evt.text };
+              return next;
+            });
+          }
+        } else if (evt.type === "error") {
+          error = evt.error;
+        }
+      });
+      if (error) {
+        setMessages((m) => started
+          ? [...m.slice(0, -1), { role: "assistant", content: `Error: ${error}` }]
+          : [...m, { role: "assistant", content: `Error: ${error}` }]);
+      }
     } catch (e) {
       setMessages((m) => [...m, { role: "assistant", content: `Error: ${e}` }]);
-    } finally { setBusy(false); setStage(""); }
+    } finally { setBusy(false); setStreaming(false); setStage(""); }
   };
 
   if (!repo) return <div className="muted">Add a repository first.</div>;
@@ -92,7 +115,7 @@ export default function Chat({ repo }: { repo: Repo | null }) {
                 : m.content}
             </div>
           ))}
-          {busy && (
+          {busy && !streaming && (
             <div className="msg assistant thinking">
               <span className="dots"><span /><span /><span /></span>
               <span className="small">{stage || "thinking…"}</span>

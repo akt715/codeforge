@@ -58,7 +58,7 @@ class ConversationManager:
             "SELECT role, content, created_at FROM messages WHERE conversation_id=? "
             "ORDER BY id LIMIT ?", (conversation_id, limit))]
 
-    def send(self, conversation_id: str, text: str, repo_id: str | None = None) -> dict:
+    def _prepare(self, conversation_id: str, text: str, repo_id: str | None) -> tuple[str | None, list[dict]]:
         convo = self.db.query_one("SELECT * FROM conversations WHERE id=?", (conversation_id,))
         if not convo:
             raise KeyError("conversation not found")
@@ -96,12 +96,67 @@ class ConversationManager:
                 parts.append(f"KNOWLEDGE (cite as [KB:scope:title]):\n{kb_context}")
             messages[-1] = {"role": "user",
                             "content": "\n\n".join(parts) + f"\n\nQUESTION:\n{text}"}
+        return repo_id, messages
 
+    def send(self, conversation_id: str, text: str, repo_id: str | None = None) -> dict:
+        repo_id, messages = self._prepare(conversation_id, text, repo_id)
         self._progress(conversation_id, "asking the model…")
         reply = self.llm.complete(CHAT_SYSTEM, messages, max_tokens=4000)
         reply = self._maybe_run_tool(conversation_id, repo_id, messages, reply)
         self._save(conversation_id, "assistant", reply)
         return {"conversation_id": conversation_id, "reply": reply}
+
+    def send_stream(self, conversation_id: str, text: str, repo_id: str | None = None):
+        """Like send(), but yields the reply as text deltas as they arrive.
+
+        A turn is either 100% tool-call JSON or 100% a user-facing answer
+        (the system prompt enforces this — never mixed), so we can peek at
+        the first non-whitespace character of each turn: if it's '{' the
+        turn is buffered silently and fed through the existing tool loop
+        instead of leaking raw JSON into the chat; otherwise chunks are
+        forwarded live as the model produces them.
+        """
+        repo_id, messages = self._prepare(conversation_id, text, repo_id)
+        reply = ""
+        for step in range(4):  # 1 initial turn + up to 3 tool round-trips
+            self._progress(conversation_id, "asking the model…")
+            chunks: list[str] = []
+            pending = ""
+            is_tool_call: bool | None = None
+            for chunk in self.llm.stream(CHAT_SYSTEM, messages, max_tokens=4000):
+                chunks.append(chunk)
+                if is_tool_call is None:
+                    pending += chunk
+                    if not pending.strip():
+                        continue
+                    is_tool_call = pending.lstrip().startswith("{")
+                    if not is_tool_call:
+                        yield pending
+                        pending = ""
+                elif not is_tool_call:
+                    yield chunk
+            reply = "".join(chunks)
+
+            call = self._parse_tool_call(reply) if is_tool_call else None
+            # A normal answer can legitimately start with a JSON code example.
+            # We buffer candidate tool calls so their protocol JSON never
+            # flashes in the UI, but must return it if it was not actually a
+            # valid tool request.
+            if is_tool_call and call is None:
+                yield reply
+                break
+            if call is None or not repo_id:
+                break
+            args = call.get("args", {})
+            arg_hint = str(args.get("query") or args.get("path") or args.get("node_id") or "")[:60]
+            self._progress(conversation_id, f"running tool {call['tool']}({arg_hint})…")
+            result = self._run_tool(repo_id, call)
+            messages = messages + [
+                {"role": "assistant", "content": reply},
+                {"role": "user", "content": f"TOOL RESULT:\n{result[:8000]}\n\nNow answer the user."},
+            ]
+
+        self._save(conversation_id, "assistant", reply)
 
     def _maybe_run_tool(self, conversation_id: str, repo_id: str | None,
                         messages: list[dict], reply: str, max_steps: int = 3) -> str:

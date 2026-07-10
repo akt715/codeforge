@@ -3,10 +3,29 @@
 from __future__ import annotations
 
 import json
+from typing import Iterator
 
 import httpx
 
-from codeforge.llm.base import LLMProvider, register_llm, with_retries
+from codeforge.llm.base import LLMError, LLMProvider, register_llm, with_retries
+
+
+def _raise_bridge_error(resp: httpx.Response) -> None:
+    """Keep the bridge's diagnostic instead of reducing it to a bare HTTP 502.
+
+    The local bridge reports useful failures such as a missing CLI, expired
+    login, or an unsupported model in its JSON ``error`` field.  ``raise_for_status``
+    otherwise discards that information before it reaches the Settings test or
+    chat UI.
+    """
+    if resp.is_success:
+        return
+    detail = resp.text.strip()
+    try:
+        detail = str(resp.json().get("error") or detail)
+    except (ValueError, AttributeError):
+        pass
+    raise LLMError(f"local bridge returned HTTP {resp.status_code}: {detail or 'no details returned'}")
 
 
 @register_llm("anthropic")
@@ -94,7 +113,7 @@ class CodexProvider(LLMProvider):
                       "system": system, "messages": self._flatten(messages)},
                 timeout=300,
             )
-            resp.raise_for_status()
+            _raise_bridge_error(resp)
             blocks = resp.json().get("content", [])
             return "".join(b["text"] for b in blocks if b.get("type") == "text")
         return with_retries(call)
@@ -140,10 +159,39 @@ class BridgeProvider(LLMProvider):
                       "system": system, "messages": self._flatten(messages)},
                 timeout=300,   # the bridge runs a full Claude Code CLI turn
             )
-            resp.raise_for_status()
+            _raise_bridge_error(resp)
             blocks = resp.json().get("content", [])
             return "".join(b["text"] for b in blocks if b.get("type") == "text")
         return with_retries(call)
+
+    def stream(self, system, messages, max_tokens=4096, temperature=0.2) -> Iterator[str]:
+        """Consume the bridge's SSE stream — real per-chunk token deltas as
+        the CLI's --output-format stream-json emits them (claude_bridge.js
+        translates the CLI's stream-json events into this Anthropic-shaped
+        SSE), not a single buffered reply."""
+        with httpx.stream(
+            "POST",
+            f"{self.base_url}/v1/messages",
+            headers={"anthropic-version": "2023-06-01"},
+            json={"model": self.model, "max_tokens": max_tokens, "stream": True,
+                  "system": system, "messages": self._flatten(messages)},
+            timeout=300,
+        ) as resp:
+            _raise_bridge_error(resp)
+            for line in resp.iter_lines():
+                if not line.startswith("data: "):
+                    continue
+                payload = line[6:]
+                if payload.strip() == "[DONE]":
+                    break
+                try:
+                    event = json.loads(payload)
+                except json.JSONDecodeError:
+                    continue
+                if event.get("type") == "content_block_delta":
+                    delta = event.get("delta", {})
+                    if delta.get("type") == "text_delta" and delta.get("text"):
+                        yield delta["text"]
 
 
 @register_llm("mock")

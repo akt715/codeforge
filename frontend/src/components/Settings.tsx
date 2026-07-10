@@ -108,7 +108,18 @@ function LLMCard({ s, onSaved }: { s: SettingsSnapshot; onSaved: () => void }) {
       </div>
       <div className="form-grid">
         <label>Provider</label>
-        <select value={provider} onChange={(e) => { setProvider(e.target.value); setTest(null); }}>
+        <select value={provider} onChange={(e) => {
+          const next = e.target.value;
+          setProvider(next);
+          // A faster Claude chat override is not a valid Codex model.  Clear
+          // it so chat inherits the primary Codex model, and select the
+          // bridge's model alias rather than passing a stale provider model.
+          if (next === "codex") {
+            setModel("codex");
+            setChatModel("");
+          }
+          setTest(null);
+        }}>
           {s.catalog.llm_providers.map((p) => <option key={p} value={p}>{p}</option>)}
         </select>
 

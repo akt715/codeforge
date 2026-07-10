@@ -240,6 +240,7 @@ class WorkflowEngine:
         ticket = self.db.query_one(
             "SELECT content FROM agent_memory WHERE kind=? ORDER BY id DESC LIMIT 1",
             (f"ticket:{wf['id']}",))
+        self._progress(wf["id"], "asking the model for an implementation plan…")
         plan = self._with_retry(wf, "plan", lambda: self.planner.plan(
             wf["goal"], ctx, ticket_text=ticket["content"] if ticket else ""))
         self.db.execute("UPDATE workflows SET plan_json=?, updated_at=? WHERE id=?",
@@ -250,11 +251,17 @@ class WorkflowEngine:
                         f"confidence={plan.get('confidence')}")
         self.bus.publish("workflow.awaiting_approval", workflow_id=wf["id"], gate="plan")
 
+    def _progress(self, wf_id: str, detail: str) -> None:
+        """Live sub-step feed (workflow.progress) for the run monitor — the
+        state transitions alone leave minutes of silence during editing."""
+        self.bus.publish("workflow.progress", workflow_id=wf_id, detail=detail)
+
     def _do_edit(self, wf: dict) -> None:
         repo = self.get_repo(wf["repo_id"])
         self.retriever.set_repo_root(wf["repo_id"], repo["local_path"])
         self.executor.prepare(wf["id"], repo["local_path"], wf["branch"])
-        results = self.generator.apply_plan(wf["id"], wf["repo_id"], wf["plan"])
+        results = self.generator.apply_plan(wf["id"], wf["repo_id"], wf["plan"],
+                                            on_progress=lambda d: self._progress(wf["id"], d))
         failures = [r for r in results if not r.get("ok")]
         if failures and len(failures) == len(results):
             raise RuntimeError(f"all file generations failed: {failures[:3]}")
@@ -262,6 +269,7 @@ class WorkflowEngine:
                         f"edited {len(results) - len(failures)}/{len(results)} file(s)")
 
     def _do_validate(self, wf: dict) -> None:
+        self._progress(wf["id"], "running validation (tests/lint) in the workspace…")
         validation = self.validator.validate(wf["id"])
         self.db.execute("UPDATE workflows SET validation_json=?, updated_at=? WHERE id=?",
                         (json.dumps(validation), time.time(), wf["id"]))
@@ -278,6 +286,7 @@ class WorkflowEngine:
         diff = self.executor.diff(wf["id"])
         if not diff.strip():
             raise RuntimeError("no changes were produced by the generator")
+        self._progress(wf["id"], f"reviewing the diff ({len(diff.splitlines())} lines)…")
         review = self._with_retry(wf, "review", lambda: self.reviewer.review(
             wf["plan"], diff, wf["validation"] or {}))
         self.db.execute("UPDATE workflows SET review_json=?, diff_text=?, updated_at=? WHERE id=?",
@@ -292,6 +301,7 @@ class WorkflowEngine:
         self._set_state(wf["id"], WF.COMMITTING, WF.DRAFTING_PR, f"committed {commit[:10]}")
 
     def _do_draft_pr(self, wf: dict) -> None:
+        self._progress(wf["id"], "drafting the pull-request title and description…")
         pr_content = self._with_retry(wf, "draft_pr", lambda: self.pr_manager.draft(
             wf["plan"] or {}, wf["diff_text"] or "", wf["validation"] or {}))
         self.db.execute("UPDATE workflows SET pr_json=?, updated_at=? WHERE id=?",

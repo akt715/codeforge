@@ -140,3 +140,22 @@ class TrackedLLM(LLMProvider):
         self.usage.record(self.name, self.model, prompt_chars, len(reply or ""),
                           round((time.time() - started) * 1000), ok=True)
         return reply
+
+    def stream(self, system, messages, max_tokens=4096, temperature=0.2):
+        """Same metering as complete(), recorded once the stream is exhausted
+        (a partially-consumed generator — e.g. a cancelled chat — is never
+        billed for tokens that were never actually delivered)."""
+        prompt_chars = len(system) + sum(len(m.get("content", "")) for m in messages)
+        started = time.time()
+        reply_chars = 0
+        try:
+            for chunk in self.inner.stream(system, messages, max_tokens=max_tokens,
+                                           temperature=temperature):
+                reply_chars += len(chunk)
+                yield chunk
+        except Exception:
+            self.usage.record(self.name, self.model, prompt_chars, reply_chars,
+                              round((time.time() - started) * 1000), ok=False)
+            raise
+        self.usage.record(self.name, self.model, prompt_chars, reply_chars,
+                          round((time.time() - started) * 1000), ok=True)

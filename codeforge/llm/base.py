@@ -11,7 +11,7 @@ import logging
 import re
 import time
 from abc import ABC, abstractmethod
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 log = logging.getLogger("codeforge.llm")
 
@@ -37,6 +37,13 @@ class LLMProvider(ABC):
         return self.complete(
             "You are a health check. Reply with the single word: ok.",
             [{"role": "user", "content": "ping"}], max_tokens=16)
+
+    def stream(self, system: str, messages: list[dict[str, str]],
+              max_tokens: int = 4096, temperature: float = 0.2) -> Iterator[str]:
+        """Yield the reply incrementally. Default: no real streaming support —
+        yield the full completion as a single chunk. Providers override this
+        with a real token/SSE stream where the underlying transport allows it."""
+        yield self.complete(system, messages, max_tokens=max_tokens, temperature=temperature)
 
     def complete_json(self, system: str, messages: list[dict[str, str]],
                       max_tokens: int = 4096, retries: int = 2) -> Any:

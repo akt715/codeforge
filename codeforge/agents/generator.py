@@ -30,11 +30,17 @@ class CodeGenerator:
         self.retriever = retriever
         self.executor = executor
 
-    def apply_plan(self, workflow_id: str, repo_id: str, plan: dict) -> list[dict]:
-        """Apply every file change in the plan. Returns per-file results."""
+    def apply_plan(self, workflow_id: str, repo_id: str, plan: dict,
+                   on_progress=None) -> list[dict]:
+        """Apply every file change in the plan. Returns per-file results.
+        `on_progress(detail)` is called around each file so long multi-file
+        edits surface live status instead of minutes of silence."""
+        progress = on_progress or (lambda detail: None)
+        changes = plan.get("files_to_change", [])
         results = []
-        for change in plan.get("files_to_change", []):
+        for i, change in enumerate(changes, start=1):
             path, action = change["path"], change.get("action", "modify")
+            progress(f"{action} {path} ({i}/{len(changes)}) — generating…")
             try:
                 if action == "delete":
                     self.executor.delete_file(workflow_id, path)
@@ -45,12 +51,15 @@ class CodeGenerator:
                 if action == "modify" and current and new_content.strip() == current.strip():
                     results.append({"path": path, "action": action, "ok": True,
                                     "note": "no changes produced"})
+                    progress(f"{path} ({i}/{len(changes)}) — no changes produced")
                     continue
                 self.executor.write_file(workflow_id, path, new_content)
                 results.append({"path": path, "action": action, "ok": True})
+                progress(f"{path} ({i}/{len(changes)}) — written")
             except Exception as exc:
                 log.exception("generation failed for %s", path)
                 results.append({"path": path, "action": action, "ok": False, "error": str(exc)[:500]})
+                progress(f"{path} ({i}/{len(changes)}) — FAILED: {str(exc)[:120]}")
         return results
 
     def _generate(self, repo_id: str, plan: dict, change: dict, current: str) -> str:

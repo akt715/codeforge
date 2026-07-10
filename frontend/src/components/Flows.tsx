@@ -1358,6 +1358,9 @@ function describeEvent(e: BusEvent, runId: string, startedAt: number): ActivityL
         : (e.to_state ?? "").startsWith("AWAITING") ? "warn" : "info";
       return line(kind, `${wf}: ${e.to_state}${e.detail ? ` — ${e.detail}` : ""}`);
     }
+    if (e.topic === "workflow.progress")
+      return line(String(e.detail ?? "").includes("FAILED") ? "err" : "info",
+        `${wf}: ${e.detail ?? ""}`);
     if (e.topic === "workflow.awaiting_approval")
       return line("warn", `${wf}: awaiting ${e.gate} approval`);
     if (e.topic === "workflow.completed") return line("ok", `${wf}: completed`);
