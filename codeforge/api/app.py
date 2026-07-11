@@ -1318,7 +1318,11 @@ def create_app(container: Container | None = None) -> FastAPI:
         return {"triggered": len(triggered)}
 
     # ---------------- static UI --------------------------------------------
-    ui_dist = Path(__file__).resolve().parent.parent.parent / "frontend" / "dist"
+    # Installed package first (dist bundled at codeforge/ui by the build
+    # script), then the repo checkout layout for development.
+    pkg_ui = Path(__file__).resolve().parent.parent / "ui"
+    repo_ui = Path(__file__).resolve().parent.parent.parent / "frontend" / "dist"
+    ui_dist = pkg_ui if (pkg_ui / "index.html").exists() else repo_ui
     if ui_dist.exists():
         app.mount("/assets", StaticFiles(directory=ui_dist / "assets"), name="assets")
 

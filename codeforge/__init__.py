@@ -15,5 +15,5 @@ Public SDK surface:
 
 from codeforge.sdk import CodingAgent, CodingAgentClient
 
-__version__ = "0.1.0"
+__version__ = "0.6.0"
 __all__ = ["CodingAgent", "CodingAgentClient", "__version__"]
