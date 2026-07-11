@@ -378,6 +378,17 @@ def create_app(container: Container | None = None) -> FastAPI:
         catalog = c.reconfigure_connectors(**body)
         return next(x for x in catalog if x["id"] == connector_id)
 
+    @app.post("/api/connectors/{connector_id}/test", dependencies=dep)
+    def test_connector(connector_id: str) -> dict:
+        """Non-intrusive health check: reachability + credentials via the
+        smallest read the service offers. ok=null means the connector has no
+        safe probe (e.g. webhooks, which would post a visible message)."""
+        from codeforge.integrations.health import timed_probe
+        from codeforge.integrations.manifest import get_manifest
+        if get_manifest(connector_id) is None:
+            raise HTTPException(404, f"unknown connector '{connector_id}'")
+        return timed_probe(connector_id, c.settings)
+
     @app.put("/api/settings/backends", dependencies=dep)
     def update_backends(body: BackendSettingsUpdate) -> dict:
         """Persist storage-backend changes. These own live DB state, so they are

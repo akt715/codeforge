@@ -599,3 +599,12 @@ details.advanced summary:hover { color: var(--fg); }
 .tok-com { color: var(--muted); font-style: italic; }
 :root[data-theme="dark"] .tok-kw { color: #79b8ff; }
 @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .tok-kw { color: #79b8ff; } }
+
+/* ---------- connectors page ---------- */
+.connector-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: 12px;
+}
+.connector-card { margin: 0; }
+.connector-card.dimmed { opacity: 0.55; }

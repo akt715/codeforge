@@ -23,11 +23,6 @@ interface SettingsSnapshot {
   [key: string]: string | number | boolean | Catalog | StorageMap | Record<string, string>;
 }
 
-interface Connector {
-  id: string; kind: string; title: string; capabilities: string[];
-  config: { setting: string; secret: boolean; required: boolean; set: boolean }[];
-  sdk_only: boolean; configured: boolean; active: boolean;
-}
 
 interface TestResult {
   ok: boolean; provider: string; model?: string;
@@ -319,119 +314,17 @@ function BackendsCard({ s, onSaved }: { s: SettingsSnapshot; onSaved: () => void
   );
 }
 
-const KIND_LABELS: Record<string, string> = {
-  git: "Source control", issues: "Issue trackers", notify: "Notifications",
-};
-
-// One connector row: status badges + expandable credential form. Secrets are
-// write-only — the server reports presence, never values.
-function ConnectorRow({ c, onSaved }: { c: Connector; onSaved: () => void }) {
-  const [open, setOpen] = useState(false);
-  const [values, setValues] = useState<Record<string, string>>({});
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-
-  const save = async (clearAll = false) => {
-    const payload = clearAll
-      ? Object.fromEntries(c.config.map((f) => [f.setting, ""]))
-      : Object.fromEntries(Object.entries(values).filter(([, v]) => v !== ""));
-    if (Object.keys(payload).length === 0) {
-      toast("Nothing to save — fill in at least one field", "info");
-      return;
-    }
-    setBusy(true); setError("");
-    try {
-      await api.put(`/api/connectors/${c.id}`, payload);
-      setValues({}); setOpen(false);
-      toast(`${c.title} ${clearAll ? "disconnected" : "saved"}`, "success");
-      onSaved();
-    } catch (e) { setError(String(e)); toast(e, "error"); }
-    finally { setBusy(false); }
-  };
-
-  return (
-    <div style={{ marginBottom: 6 }}>
-      <div className="row">
-        <span style={{ minWidth: 130 }}>{c.title}</span>
-        {c.active && <span className="badge blue">active</span>}
-        {!c.active && c.configured && <span className="badge green">configured</span>}
-        {!c.active && !c.configured && (
-          <span className="badge">{c.sdk_only ? "SDK only" : "not configured"}</span>
-        )}
-        <span className="muted small" style={{ flex: 1 }}>{c.capabilities.join(", ")}</span>
-        {!c.sdk_only && (
-          <button className="small" onClick={() => setOpen(!open)}>
-            {open ? "close" : "configure"}
-          </button>
-        )}
-      </div>
-      {open && (
-        <div className="card" style={{ margin: "6px 0 8px", padding: 10 }}>
-          <div className="form-grid">
-            {c.config.map((f) => (
-              <Fragment key={f.setting}>
-                <label>{f.setting.replace(/_/g, " ")}</label>
-                <input type={f.secret ? "password" : "text"}
-                  value={values[f.setting] || ""}
-                  placeholder={f.set ? "•••• saved — type to replace" : (f.required ? "required" : "")}
-                  onChange={(e) => setValues({ ...values, [f.setting]: e.target.value })} />
-              </Fragment>
-            ))}
-          </div>
-          <div className="row" style={{ marginTop: 10 }}>
-            <button className="primary" disabled={busy} onClick={() => save(false)}>
-              {busy ? "Saving…" : "Save & connect"}
-            </button>
-            {c.configured && (
-              <button className="danger" disabled={busy} onClick={() => save(true)}>
-                Disconnect
-              </button>
-            )}
-          </div>
-          {error && <div className="error-text small" style={{ marginTop: 8 }}>{error}</div>}
-        </div>
-      )}
-    </div>
-  );
-}
-
-// Connector catalog with inline runtime configuration (persists across restarts).
-function ConnectorsCard({ connectors, onSaved }:
-  { connectors: Connector[]; onSaved: () => void }) {
-  const kinds = [...new Set(connectors.map((c) => c.kind))];
-  return (
-    <div className="card">
-      <h2>Connectors</h2>
-      <div className="muted small" style={{ marginBottom: 8 }}>
-        Configure here or via CODEFORGE_* environment variables; secrets never leave the server.
-      </div>
-      {kinds.map((kind) => (
-        <div key={kind} style={{ marginBottom: 10 }}>
-          <h3>{KIND_LABELS[kind] || kind}</h3>
-          {connectors.filter((c) => c.kind === kind).map((c) => (
-            <ConnectorRow key={c.id} c={c} onSaved={onSaved} />
-          ))}
-        </div>
-      ))}
-    </div>
-  );
-}
-
 export default function Settings() {
   const [settings, setSettings] = useState<SettingsSnapshot | null>(null);
-  const [connectors, setConnectors] = useState<Connector[]>([]);
   const [metrics, setMetrics] = useState<SettingsMap | null>(null);
   const [error, setError] = useState("");
 
   const loadSettings = () =>
     api.get<SettingsSnapshot>("/api/settings").then(setSettings)
       .catch((e) => setError(String(e)));
-  const loadConnectors = () =>
-    api.get<Connector[]>("/api/connectors").then(setConnectors).catch(() => {});
 
   useEffect(() => {
     loadSettings();
-    loadConnectors();
     const load = () =>
       api.get<Record<string, number>>("/api/metrics").then(setMetrics).catch(() => {});
     load();
@@ -452,10 +345,14 @@ export default function Settings() {
       <div className="grid">
         <LLMCard s={settings} onSaved={loadSettings} />
         <BackendsCard s={settings} onSaved={loadSettings} />
-        {connectors.length > 0 && (
-          <ConnectorsCard connectors={connectors}
-            onSaved={() => { loadConnectors(); loadSettings(); }} />
-        )}
+        <div className="card">
+          <h2>Connectors</h2>
+          <div className="muted small">
+            Connector configuration moved to the dedicated <strong>Connectors</strong> page
+            in the sidebar — searchable catalog, connection status, and live
+            health checks per integration.
+          </div>
+        </div>
         <KvCard title="Pipeline"
           data={pick(["pipeline_concurrency", "sync_interval_minutes", "include_git_history"])} />
         <KvCard title="Validation commands"

@@ -10,6 +10,7 @@ import Search from "./components/Search";
 import Knowledge from "./components/Knowledge";
 import Prompts from "./components/Prompts";
 import Agents from "./components/Agents";
+import Connectors from "./components/Connectors";
 import Admin from "./components/Admin";
 import Logs from "./components/Logs";
 import Settings from "./components/Settings";
@@ -24,6 +25,7 @@ const PAGES = [
   ["chat", "Agent Chat"],
   ["flows", "Workflow Studio"],
   ["agents", "Agents"],
+  ["connectors", "Connectors"],
   ["knowledge", "Knowledge"],
   ["prompts", "Prompt Library"],
   ["logs", "Logs"],
@@ -84,6 +86,7 @@ export default function App() {
         {page === "chat" && <Chat repo={repo} />}
         {page === "flows" && <Flows />}
         {page === "agents" && <Agents />}
+        {page === "connectors" && <Connectors />}
         {page === "knowledge" && <Knowledge />}
         {page === "prompts" && <Prompts />}
         {page === "logs" && <Logs />}
