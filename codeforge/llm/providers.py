@@ -1,4 +1,5 @@
-"""Built-in LLM providers: Anthropic, OpenAI, Bridge/Codex (VS Code), Mock (offline)."""
+"""Built-in LLM providers: Anthropic, OpenAI, Gemini, Ollama (local),
+Bridge/Codex (VS Code), Mock (offline)."""
 
 from __future__ import annotations
 
@@ -83,6 +84,94 @@ class OpenAIProvider(LLMProvider):
             resp.raise_for_status()
             return resp.json()["choices"][0]["message"]["content"]
         return with_retries(call)
+
+
+@register_llm("gemini")
+class GeminiProvider(LLMProvider):
+    name = "gemini"
+    known_models = ["gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.0-flash"]
+
+    def __init__(self, settings=None):
+        self.api_key = settings.gemini_api_key
+        # A claude-* model left over from another provider would 404 on the
+        # Gemini API — coerce to this provider's default (same courtesy the
+        # CLI bridge providers extend).
+        model = settings.llm_model or "gemini-2.5-flash"
+        self.model = "gemini-2.5-flash" if model.startswith("claude-") else model
+        if not self.api_key:
+            raise ValueError("CODEFORGE_GEMINI_API_KEY required for the gemini provider")
+
+    def complete(self, system, messages, max_tokens=4096, temperature=0.2) -> str:
+        contents = [{"role": "user" if m["role"] == "user" else "model",
+                     "parts": [{"text": m["content"]}]} for m in messages]
+
+        def call() -> str:
+            resp = httpx.post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent",
+                headers={"x-goog-api-key": self.api_key},
+                json={"system_instruction": {"parts": [{"text": system}]},
+                      "contents": contents,
+                      "generationConfig": {"temperature": temperature,
+                                           "maxOutputTokens": max_tokens}},
+                timeout=180,
+            )
+            resp.raise_for_status()
+            candidates = resp.json().get("candidates", [])
+            if not candidates:
+                raise LLMError("Gemini returned no candidates (blocked or empty reply)")
+            parts = candidates[0].get("content", {}).get("parts", [])
+            return "".join(p.get("text", "") for p in parts)
+        return with_retries(call)
+
+
+@register_llm("ollama")
+class OllamaProvider(LLMProvider):
+    """Local models via an Ollama server — no API key, fully offline."""
+
+    name = "ollama"
+    known_models = ["llama3.3", "qwen2.5-coder", "deepseek-r1", "mistral", "gemma3"]
+
+    def __init__(self, settings=None):
+        self.base_url = (settings.ollama_url or "http://localhost:11434").rstrip("/")
+        model = settings.llm_model or "llama3.3"
+        # a stale claude-* id would 404 against the local model list
+        self.model = "llama3.3" if model.startswith("claude-") else model
+
+    def _payload(self, system, messages, max_tokens, temperature, stream):
+        return {"model": self.model, "stream": stream,
+                "messages": [{"role": "system", "content": system}, *messages],
+                "options": {"temperature": temperature, "num_predict": max_tokens}}
+
+    def complete(self, system, messages, max_tokens=4096, temperature=0.2) -> str:
+        def call() -> str:
+            resp = httpx.post(
+                f"{self.base_url}/api/chat",
+                json=self._payload(system, messages, max_tokens, temperature, False),
+                timeout=600,   # local inference can be slow on big models
+            )
+            resp.raise_for_status()
+            return resp.json()["message"]["content"]
+        return with_retries(call)
+
+    def stream(self, system, messages, max_tokens=4096, temperature=0.2) -> Iterator[str]:
+        with httpx.stream(
+            "POST", f"{self.base_url}/api/chat",
+            json=self._payload(system, messages, max_tokens, temperature, True),
+            timeout=600,
+        ) as resp:
+            resp.raise_for_status()
+            for line in resp.iter_lines():
+                if not line.strip():
+                    continue
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                text = event.get("message", {}).get("content", "")
+                if text:
+                    yield text
+                if event.get("done"):
+                    break
 
 
 @register_llm("bridge")

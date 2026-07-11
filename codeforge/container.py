@@ -300,6 +300,8 @@ class Container:
             "static_analysis_command": s.static_analysis_command,
             "anthropic_key_set": bool(s.anthropic_api_key),
             "openai_key_set": bool(s.openai_api_key),
+            "gemini_key_set": bool(s.gemini_api_key),
+            "ollama_url": s.ollama_url,
             "neo4j_password_set": bool(s.neo4j_password),
             "github_configured": bool(s.github_token),
             "jira_configured": bool(s.jira_base_url),

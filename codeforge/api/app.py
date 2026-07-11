@@ -104,15 +104,19 @@ class LLMSettingsUpdate(BaseModel):
     chat_model: str | None = None
     max_tokens: int | None = None
     bridge_url: str | None = None
+    ollama_url: str | None = None
     anthropic_api_key: str | None = None
     openai_api_key: str | None = None
+    gemini_api_key: str | None = None
 
     def to_changes(self) -> dict:
         m = {"llm_provider": self.provider, "llm_model": self.model,
              "chat_model": self.chat_model,
              "llm_max_tokens": self.max_tokens, "bridge_url": self.bridge_url,
+             "ollama_url": self.ollama_url,
              "anthropic_api_key": self.anthropic_api_key or None,
-             "openai_api_key": self.openai_api_key or None}
+             "openai_api_key": self.openai_api_key or None,
+             "gemini_api_key": self.gemini_api_key or None}
         return {k: v for k, v in m.items() if v is not None}
 
 

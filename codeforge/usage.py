@@ -41,6 +41,9 @@ COST_PER_MTOK: dict[str, tuple[float, float]] = {
     "gpt-5": (1.25, 10.0),
     "gpt-4o": (2.5, 10.0),
     "o3": (2.0, 8.0),
+    "gemini-2.5-pro": (1.25, 10.0),
+    "gemini-2.5-flash": (0.30, 2.50),
+    "gemini-2.0-flash": (0.10, 0.40),
 }
 
 

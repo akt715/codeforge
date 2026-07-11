@@ -98,23 +98,28 @@ function LLMCard({ s, onSaved }: { s: SettingsSnapshot; onSaved: () => void }) {
   const [model, setModel] = useState(String(s.llm_model));
   const [chatModel, setChatModel] = useState(String(s.chat_model ?? ""));
   const [bridgeUrl, setBridgeUrl] = useState(String(s.bridge_url));
+  const [ollamaUrl, setOllamaUrl] = useState(String(s.ollama_url ?? "http://localhost:11434"));
   const [apiKey, setApiKey] = useState("");
   const [busy, setBusy] = useState<"" | "test" | "save">("");
   const [test, setTest] = useState<TestResult | null>(null);
   const [error, setError] = useState("");
 
-  const needsKey = provider === "anthropic" || provider === "openai";
+  const keyField: Record<string, string> = {
+    anthropic: "anthropic_api_key", openai: "openai_api_key", gemini: "gemini_api_key",
+  };
+  const needsKey = provider in keyField;
   const viaBridge = provider === "bridge" || provider === "codex" || provider === "copilot";
+  const isOllama = provider === "ollama";
   const keyAlreadySet =
     (provider === "anthropic" && s.anthropic_key_set) ||
-    (provider === "openai" && s.openai_key_set);
+    (provider === "openai" && s.openai_key_set) ||
+    (provider === "gemini" && s.gemini_key_set);
 
   const payload = () => {
     const p: Record<string, string> = { provider, model, chat_model: chatModel };
     if (viaBridge) p.bridge_url = bridgeUrl;
-    if (needsKey && apiKey) {
-      p[provider === "anthropic" ? "anthropic_api_key" : "openai_api_key"] = apiKey;
-    }
+    if (isOllama) p.ollama_url = ollamaUrl;
+    if (needsKey && apiKey) p[keyField[provider]] = apiKey;
     return p;
   };
 
@@ -182,6 +187,14 @@ function LLMCard({ s, onSaved }: { s: SettingsSnapshot; onSaved: () => void }) {
           </>
         )}
 
+        {isOllama && (
+          <>
+            <label>Ollama URL</label>
+            <input value={ollamaUrl} onChange={(e) => setOllamaUrl(e.target.value)}
+              placeholder="http://localhost:11434" />
+          </>
+        )}
+
         {needsKey && (
           <>
             <label>API key</label>
@@ -196,6 +209,14 @@ function LLMCard({ s, onSaved }: { s: SettingsSnapshot; onSaved: () => void }) {
           Requires the local bridge (claude_bridge.js) running on that port with the
           {" "}{provider === "copilot" ? "GitHub Copilot CLI" : provider === "codex" ? "Codex extension" : "Claude Code extension"}
           {" "}signed in. No API key needed.
+        </div>
+      )}
+
+      {isOllama && (
+        <div className="muted small" style={{ marginTop: 8 }}>
+          Requires a local Ollama server (<span className="mono">ollama serve</span>) with the
+          model pulled (<span className="mono">ollama pull {model || "llama3.3"}</span>).
+          Runs fully offline — no API key needed.
         </div>
       )}
 

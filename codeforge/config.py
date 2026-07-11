@@ -29,6 +29,7 @@ OVERRIDE_FILENAME = "settings.overrides.json"
 EDITABLE_LLM_FIELDS = frozenset({
     "llm_provider", "llm_model", "chat_model", "llm_max_tokens",
     "bridge_url", "anthropic_api_key", "openai_api_key",
+    "gemini_api_key", "ollama_url",
 })
 EDITABLE_BACKEND_FIELDS = frozenset({
     "graph_backend", "vector_backend", "embedding_provider", "embedding_model",
@@ -61,7 +62,7 @@ EDITABLE_FIELDS = (EDITABLE_LLM_FIELDS | EDITABLE_BACKEND_FIELDS
 
 # Never echoed back over the API — only their presence (a boolean) is exposed.
 SECRET_FIELDS = frozenset({
-    "anthropic_api_key", "openai_api_key", "neo4j_password",
+    "anthropic_api_key", "openai_api_key", "gemini_api_key", "neo4j_password",
     "github_token", "gitlab_token", "jira_api_token", "linear_api_key",
     "azure_boards_pat", "servicenow_password", "jenkins_api_token",
     "slack_webhook_url", "teams_webhook_url", "google_chat_webhook_url",
@@ -103,12 +104,14 @@ class Settings(BaseSettings):
     openai_api_key: str = ""
 
     # --- LLM -----------------------------------------------------------
-    llm_provider: str = "mock"             # anthropic | openai | codex | copilot | bridge | mock
+    llm_provider: str = "mock"             # anthropic | openai | gemini | ollama | codex | copilot | bridge | mock
     llm_model: str = "claude-sonnet-5"
     chat_model: str = ""                   # faster model for Agent Chat ("" = llm_model)
     llm_max_tokens: int = 8192
     anthropic_api_key: str = ""
+    gemini_api_key: str = ""
     bridge_url: str = "http://localhost:3998"   # VS Code Claude Bridge (no API key)
+    ollama_url: str = "http://localhost:11434"  # local Ollama server (no API key)
 
     # --- ingestion -----------------------------------------------------
     max_file_size_kb: int = 512
