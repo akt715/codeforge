@@ -1,8 +1,71 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { api, Repo } from "../api";
+import { Icon, useLocalStorage } from "./ui";
 
-export default function Dashboard({ repos, onChanged, onOpen }:
-  { repos: Repo[]; onChanged: () => void; onOpen: (id: string) => void }) {
+/* First-run checklist driven by live platform state — each step knows
+   whether it is already done and where to go to do it. Dismissible. */
+function GettingStarted({ repos, onNavigate }:
+  { repos: Repo[]; onNavigate: (page: string) => void }) {
+  const [dismissed, setDismissed] = useLocalStorage("cf-onboarding-dismissed", "0");
+  const [provider, setProvider] = useState("");
+  const [connected, setConnected] = useState(0);
+  const [flowCount, setFlowCount] = useState(0);
+
+  useEffect(() => {
+    api.get<{ llm_provider?: string }>("/api/settings")
+      .then((s) => setProvider(String(s.llm_provider ?? ""))).catch(() => {});
+    api.get<{ configured: boolean }[]>("/api/connectors")
+      .then((cs) => setConnected(cs.filter((c) => c.configured).length))
+      .catch(() => {});
+    api.get<unknown[]>("/api/flows").then((f) => setFlowCount(f.length))
+      .catch(() => {});
+  }, [repos.length]);
+
+  const steps = [
+    { done: repos.length > 0, label: "Add a repository", page: "",
+      hint: "paste a GitHub URL or local path above — CodeForge indexes it into a code graph" },
+    { done: provider !== "" && provider !== "mock", label: "Pick your LLM provider",
+      page: "settings",
+      hint: "Anthropic, OpenAI, Gemini, local Ollama, or the Claude/Codex bridge" },
+    { done: connected > 0, label: "Connect a service", page: "connectors",
+      hint: "GitHub, Jira, Slack, Confluence… connections work in flows and chat instantly" },
+    { done: flowCount > 0, label: "Create a workflow", page: "flows",
+      hint: "start from a template in the Workflow Studio library" },
+  ];
+  const remaining = steps.filter((s) => !s.done).length;
+
+  if (dismissed === "1" || remaining === 0) return null;
+
+  return (
+    <div className="card">
+      <div className="row spread">
+        <h3 style={{ margin: 0 }}>
+          Getting started · {steps.length - remaining}/{steps.length}
+        </h3>
+        <button className="ghost small" title="dismiss"
+          onClick={() => setDismissed("1")}><Icon name="x" size={13} /></button>
+      </div>
+      <div style={{ marginTop: 8 }}>
+        {steps.map((s) => (
+          <div key={s.label} className="row" style={{ gap: 10, padding: "5px 0",
+            cursor: s.page && !s.done ? "pointer" : "default",
+            opacity: s.done ? 0.55 : 1 }}
+            onClick={() => s.page && !s.done && onNavigate(s.page)}>
+            <Icon name={s.done ? "check" : "play"} size={13} />
+            <span style={{ textDecoration: s.done ? "line-through" : "none" }}>
+              <strong>{s.label}</strong>
+              <span className="muted small"> — {s.hint}</span>
+            </span>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+export default function Dashboard({ repos, onChanged, onOpen, onNavigate }:
+  { repos: Repo[]; onChanged: () => void; onOpen: (id: string) => void;
+    onNavigate?: (page: string) => void }) {
   const [url, setUrl] = useState("");
   const [localPath, setLocalPath] = useState("");
   const [busy, setBusy] = useState(false);
@@ -22,6 +85,7 @@ export default function Dashboard({ repos, onChanged, onOpen }:
   return (
     <div>
       <h1>Repository Dashboard</h1>
+      {onNavigate && <GettingStarted repos={repos} onNavigate={onNavigate} />}
       <div className="card">
         <h3>Add repository</h3>
         <div className="row">

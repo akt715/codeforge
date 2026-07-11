@@ -13,6 +13,7 @@ import Agents from "./components/Agents";
 import Connectors from "./components/Connectors";
 import Admin from "./components/Admin";
 import Logs from "./components/Logs";
+import Guide from "./components/Guide";
 import Settings from "./components/Settings";
 import { Toaster } from "./components/ui";
 
@@ -28,6 +29,7 @@ const PAGES = [
   ["connectors", "Connectors"],
   ["knowledge", "Knowledge"],
   ["prompts", "Prompt Library"],
+  ["guide", "Guide"],
   ["logs", "Logs"],
   ["admin", "Admin"],
   ["settings", "Settings"],
@@ -78,7 +80,8 @@ export default function App() {
       </div>
       <div className="main">
         {page === "dashboard" && <Dashboard repos={repos} onChanged={refreshRepos}
-          onOpen={(id) => { setRepoId(id); setPage("pipeline"); }} />}
+          onOpen={(id) => { setRepoId(id); setPage("pipeline"); }}
+          onNavigate={(p) => setPage(p as PageId)} />}
         {page === "pipeline" && <Pipeline repo={repo} />}
         {page === "graph" && <GraphView repo={repo} />}
         {page === "files" && <Files repo={repo} />}
@@ -89,6 +92,7 @@ export default function App() {
         {page === "connectors" && <Connectors />}
         {page === "knowledge" && <Knowledge />}
         {page === "prompts" && <Prompts />}
+        {page === "guide" && <Guide />}
         {page === "logs" && <Logs />}
         {page === "admin" && <Admin />}
         {page === "settings" && <Settings />}
