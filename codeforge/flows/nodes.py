@@ -217,7 +217,9 @@ def _repo_url(svc, repo_ref: str) -> str:
                       help="workflow file (ci.yml) for GitHub Actions, "
                            "job name for Jenkins"),
                 field("repo_id", "Repository",
-                      help="repo id/name/URL — required for GitHub Actions"),
+                      help="required for GitHub Actions — optional otherwise; "
+                           "blank uses start.repo_id or the repo in the "
+                           "flow's Context section"),
                 field("ref", "Git ref", default="main",
                       help="branch/tag to run against, e.g. {{code.branch}}"),
                 field("inputs", "Inputs (JSON)", "textarea", default="{}"))))
@@ -229,7 +231,7 @@ def _ci_trigger(config, ctx, svc, node_def):
     return _cicd(svc).trigger(str(config["pipeline"]),
                               ref=str(config.get("ref", "") or ""),
                               inputs={k: str(v) for k, v in inputs.items()},
-                              repo_url=_repo_url(svc, str(config.get("repo_id", ""))))
+                              repo_url=_repo_url(svc, _node_repo_ref_optional(config, ctx)))
 
 
 @node(NodeSpec("ci_wait", "Wait for CI run", "connector",
@@ -238,12 +240,14 @@ def _ci_trigger(config, ctx, svc, node_def):
                (field("run_id", "Run id", required=True,
                       help="usually {{ci.run_id}} from a Trigger CI node"),
                 field("repo_id", "Repository",
-                      help="repo id/name/URL — required for GitHub Actions"),
+                      help="required for GitHub Actions — optional otherwise; "
+                           "blank uses start.repo_id or the repo in the "
+                           "flow's Context section"),
                 field("timeout_s", "Timeout (s)", "number", default=1800),
                 field("interval_s", "Poll interval (s)", "number", default=10))))
 def _ci_wait(config, ctx, svc, node_def):
     provider = _cicd(svc)
-    repo_url = _repo_url(svc, str(config.get("repo_id", "")))
+    repo_url = _repo_url(svc, _node_repo_ref_optional(config, ctx))
     interval = min(max(float(config.get("interval_s") or 10), 1), 120)
     deadline = time.time() + float(config.get("timeout_s") or 1800)
     while True:
@@ -268,6 +272,36 @@ def _repo_id(svc, value) -> str:
     return ref
 
 
+def _node_repo_ref_optional(config, ctx) -> str:
+    """Target repository for a node, same fallback order as _node_repo_ref
+    (shape field -> start.repo_id -> flow Context's first repo) but returns
+    '' instead of raising when none is set — for nodes where a repo is only
+    conditionally required (e.g. ci_trigger's Jenkins path needs none)."""
+    ref = str(config.get("repo_id") or "").strip()
+    if ref:
+        return ref
+    ref = str((ctx or {}).get("start", {}).get("repo_id") or "").strip()
+    if ref:
+        return ref
+    for s in (ctx or {}).get("flow", {}).get("context_sources", []):
+        if s.get("kind") == "repo" and s.get("ref"):
+            return str(s["ref"])
+    return ""
+
+
+def _node_repo_ref(config, ctx) -> str:
+    """Target repository for a node. The shape's own repo_id is optional —
+    when blank, fall back to the run input (start.repo_id), then to the
+    first repo attached to the flow's Context section, so shapes need no
+    repo configuration when the flow already says which repo it is about."""
+    ref = _node_repo_ref_optional(config, ctx)
+    if ref:
+        return ref
+    raise ValueError(
+        "no repository: set the node's Repository field, pass a repo_id "
+        "run input, or attach a repo to the flow's Context section")
+
+
 def _github(svc, repo_ref: str) -> tuple[dict, object]:
     gh = svc.get_github()
     if gh is None:
@@ -286,14 +320,14 @@ def _github(svc, repo_ref: str) -> tuple[dict, object]:
 
 @node(NodeSpec("github_issues", "List GitHub issues", "connector",
                "Lists issues from the repository's GitHub remote.",
-               (field("repo_id", "Repository", required=True,
-                      help="repo id, name, or pasted GitHub URL — "
-                           "usually {{start.repo_id}}"),
+               (field("repo_id", "Repository",
+                      help="optional — blank uses start.repo_id or the repo "
+                           "in the flow's Context section"),
                 field("state", "State", default="open", help="open | closed | all"),
                 field("labels", "Labels", help="comma-separated label filter"),
                 field("limit", "Max issues", "number", default=20))))
 def _github_issues(config, ctx, svc, node_def):
-    repo, gh = _github(svc, str(config["repo_id"]))
+    repo, gh = _github(svc, _node_repo_ref(config, ctx))
     issues = gh.list_issues(repo["url"], state=str(config.get("state") or "open"),
                             labels=str(config.get("labels") or ""),
                             limit=int(config.get("limit") or 20))
@@ -358,7 +392,13 @@ def _parse_context_sources(config, svc, ctx=None) -> list[dict]:
     """Attached context sources for a node: the workflow's Context section
     first, then a saved preset (context_config_id), then an inline JSON list.
     Duplicate (kind, ref) pairs collapse to the most specific entry — node
-    config overrides preset overrides workflow context."""
+    config overrides preset overrides workflow context.
+
+    context_config_id / sources are intentionally NOT declared as designer
+    fields on any node spec (the flow's Context section replaced them as the
+    primary UI) but stay supported here for API/template callers that still
+    pass them explicitly — e.g. {{...}} binding a preset per-run. Removing
+    them would break that path silently."""
     import json as _json
     sources: list[dict] = list((ctx or {}).get("flow", {}).get("context_sources", []))
     config_id = str(config.get("context_config_id") or "").strip()
@@ -381,15 +421,16 @@ def _parse_context_sources(config, svc, ctx=None) -> list[dict]:
                "section (bottom of the designer) — other repos, knowledge "
                "scopes, documents, and pinned notes — with per-source "
                "priority and a sources-consulted report.",
-               (field("repo_id", "Repository", required=True,
-                      help="repo id, name, or URL — usually {{start.repo_id}}"),
+               (field("repo_id", "Repository",
+                      help="optional — blank uses start.repo_id or the repo "
+                           "in the flow's Context section"),
                 field("query", "Query", required=True),
                 field("k", "Max results", "number", default=10))))
 def _context_gather(config, ctx, svc, node_def):
     if svc.context_aggregator is None:
         raise RuntimeError("context aggregator unavailable")
     sources = _parse_context_sources(config, svc, ctx)
-    actx = svc.context_aggregator.gather(_repo_id(svc, config["repo_id"]),
+    actx = svc.context_aggregator.gather(_repo_id(svc, _node_repo_ref(config, ctx)),
                                          str(config["query"]),
                                          sources, k=int(config.get("k") or 10))
     return {"context": actx.as_prompt(max_chars=10000), "files": actx.file_list(),
@@ -444,12 +485,13 @@ def _prompt(config, ctx, svc, node_def):
 
 @node(NodeSpec("code_search", "Search code", "code",
                "Hybrid graph+vector retrieval over an indexed repository.",
-               (field("repo_id", "Repository", required=True,
-                      help="repo id, name, or URL — usually {{start.repo_id}}"),
+               (field("repo_id", "Repository",
+                      help="optional — blank uses start.repo_id or the repo "
+                           "in the flow's Context section"),
                 field("query", "Query", required=True),
                 field("k", "Max results", "number", default=8))))
 def _code_search(config, ctx, svc, node_def):
-    rctx = svc.retriever.retrieve(_repo_id(svc, config["repo_id"]), str(config["query"]),
+    rctx = svc.retriever.retrieve(_repo_id(svc, _node_repo_ref(config, ctx)), str(config["query"]),
                                   k=int(config.get("k") or 8))
     return {"context": rctx.as_prompt(max_chars=10000), "files": rctx.file_list(),
             "snippets": rctx.snippets[:8]}
@@ -458,8 +500,9 @@ def _code_search(config, ctx, svc, node_def):
 @node(NodeSpec("coding_workflow", "Coding workflow", "code",
                "Runs the full plan→edit→validate→review→PR engine. Context "
                "comes from the flow's Context section (bottom of the designer).",
-               (field("repo_id", "Repository", required=True,
-                      help="repo id, name, or URL of an indexed repository"),
+               (field("repo_id", "Repository",
+                      help="optional — blank uses start.repo_id or the repo "
+                           "in the flow's Context section"),
                 field("goal", "Goal", "textarea", required=True),
                 field("ticket_text", "Ticket text", "textarea"),
                 field("auto_approve", "Auto-approve gates", "bool", default=True,
@@ -485,7 +528,7 @@ def _coding_workflow(config, ctx, svc, node_def):
         except KeyError:
             pass
     if wf is None:
-        wf = svc.workflows.create(_repo_id(svc, config["repo_id"]), str(config["goal"]),
+        wf = svc.workflows.create(_repo_id(svc, _node_repo_ref(config, ctx)), str(config["goal"]),
                                   ticket_text=str(config.get("ticket_text", "")),
                                   context_sources=_parse_context_sources(config, svc, ctx))
     # Register with the flow engine so cancelling the run also cancels this
@@ -571,8 +614,9 @@ for _role, (_title, _focus) in ROLES.items():
                "Detects the repo's test setup and runs it; writes test cases "
                "with the LLM when none exist (or when asked). `result` is "
                "success / failure / no_tests for edge branching.",
-               (field("repo_id", "Repository", required=True,
-                      help="repo id, name, or URL — usually {{start.repo_id}}"),
+               (field("repo_id", "Repository",
+                      help="optional — blank uses start.repo_id or the repo "
+                           "in the flow's Context section"),
                 field("mode", "Mode", "select", default="auto",
                       help="auto: run detected tests, generate if none | "
                            "run: existing tests only | generate: write new "
@@ -591,7 +635,7 @@ def _agent_test(config, ctx, svc, node_def):
     if svc.agent_profiles is not None \
             and not svc.agent_profiles.get("test").get("enabled", True):
         raise RuntimeError("agent 'test' is disabled (Settings → Agents)")
-    return svc.test_agent.run(_repo_id(svc, config["repo_id"]),
+    return svc.test_agent.run(_repo_id(svc, _node_repo_ref(config, ctx)),
                               mode=str(config.get("mode") or "auto"),
                               target=str(config.get("target", "")),
                               command=str(config.get("command", "")),

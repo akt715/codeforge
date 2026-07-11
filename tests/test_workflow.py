@@ -201,3 +201,129 @@ def test_live_diff_endpoint_serves_per_file_diff(client, indexed_repo, wait_unti
     assert first["additions"] or first["deletions"]
     assert "progress" in live and "files_analyzed" in live
     assert client.get("/api/workflows/missing/live-diff").status_code == 404
+
+def test_create_pr_falls_back_to_fork_without_push_access(container, indexed_repo, monkeypatch):
+    """User report: PR creation on a third-party repo (OpenHands/OpenHands)
+    403'd — reads work on public repos but pushing needs write access. With
+    no push permission the engine must fork the upstream, push the branch to
+    the fork, and open a cross-repo PR (head 'owner:branch') on the upstream."""
+    import json as _json
+    import time as _time
+    engine = container.workflows
+    wf_id = "wfforktest001"
+    engine.db.execute(
+        "INSERT INTO workflows (id, repo_id, goal, state, branch, pr_json, "
+        "context_sources_json, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+        (wf_id, indexed_repo, "fix upstream bug", "CREATING_PR",
+         f"codeforge/{wf_id}",
+         _json.dumps({"content": {"title": "fix", "description": "d",
+                                  "testing_notes": "", "rollout_notes": "",
+                                  "rollback_notes": "", "release_notes": ""}}),
+         "[]", _time.time(), _time.time()))
+
+    created = {}
+
+    class ForkingProvider:
+        token = "tkn"
+
+        def can_push(self, url):
+            return False
+
+        def ensure_fork(self, url):
+            return {"slug": "me/demo", "owner": "me",
+                    "url": "https://github.com/me/demo.git"}
+
+        def create_pull_request(self, repo_url, title, body, head_branch, base_branch):
+            created.update(repo_url=repo_url, head=head_branch, base=base_branch)
+            return {"url": "https://github.com/acme/demo/pull/9", "number": 9}
+
+    engine.pr_manager.git_provider = ForkingProvider()
+    pushed = {}
+    monkeypatch.setattr(engine.executor, "push",
+                        lambda wid, url, branch, token="": pushed.update(url=url))
+    monkeypatch.setattr(engine, "get_repo",
+                        lambda rid: {"id": rid, "url": "https://github.com/acme/demo.git",
+                                     "default_branch": "main", "local_path": ""})
+
+    engine._do_create_pr(engine.get(wf_id))
+
+    assert pushed["url"] == "https://github.com/me/demo.git", "branch must go to the fork"
+    assert created["head"] == f"me:codeforge/{wf_id}", "PR head must be cross-repo"
+    assert created["repo_url"] == "https://github.com/acme/demo.git"
+    assert created["base"] == "main"
+    wf = engine.get(wf_id)
+    assert wf["state"] == "COMPLETED"
+    assert wf["pr"]["created"]["number"] == 9
+
+def test_retry_pr_reuses_commit_after_push_failure(client, container, indexed_repo, wait_until):
+    """User question: does resuming a workflow that failed at the push/PR
+    step redo everything, or pick up from there? It must redo nothing —
+    plan/edit/validate/review/commit already happened and were approved;
+    only push + create_pull_request should re-run."""
+    engine = container.workflows
+    container.db.execute("UPDATE repos SET url=? WHERE id=?",
+                         ("https://github.com/acme/demo.git", indexed_repo))
+    wf_id = client.post("/api/workflows",
+                        json={"repo_id": indexed_repo,
+                              "goal": "Add a subtract function to math_utils"}).json()["id"]
+    wf = _wait_out_of(client, wait_until, wf_id, TRANSIENT_EARLY)
+    client.post(f"/api/workflows/{wf_id}/approve-plan")
+    wf = _wait_out_of(client, wait_until, wf_id, TRANSIENT_MID)
+    client.post(f"/api/workflows/{wf_id}/approve-diff")
+    wf = _wait_out_of(client, wait_until, wf_id, TRANSIENT_LATE)
+    assert wf["state"] == "AWAITING_PR_APPROVAL", wf
+
+    class DeniedProvider:
+        """Every attempt 403s — like pushing to a repo without write access,
+        before the fork fallback existed / before the caller has forked."""
+        token = "tkn"
+        calls = 0
+
+        def create_pull_request(self, repo_url, title, body, head_branch, base_branch):
+            self.calls += 1
+            raise RuntimeError("403: permission denied")
+
+    provider = DeniedProvider()
+    engine.pr_manager.git_provider = provider
+    real_push = engine.executor.push
+    push_calls = []
+    engine.executor.push = lambda *a, **kw: (push_calls.append(1), None)[1]
+    real_create = engine.generator.apply_plan
+    edit_calls = []
+    engine.generator.apply_plan = lambda *a, **kw: (edit_calls.append(1), real_create(*a, **kw))[1]
+
+    try:
+        client.post(f"/api/workflows/{wf_id}/approve-pr")
+        failed = wait_until(lambda: (w := _wf(client, wf_id))["state"] == "FAILED" and w,
+                            timeout=30)
+        assert "permission denied" in failed["error"]
+        assert push_calls == [1], "push should have been attempted once before the failure"
+        calls_before_retry = provider.calls
+
+        # retrying before any commit exists is rejected
+        no_commit_wf = client.post("/api/workflows",
+                                   json={"repo_id": indexed_repo, "goal": "noop"}).json()["id"]
+        client.post(f"/api/workflows/{no_commit_wf}/cancel")
+
+        # "fixed" — e.g. the fork fallback now applies, or the token was
+        # granted access — the next attempt(s) succeed
+        provider.create_pull_request = lambda *a, **kw: {
+            "url": "https://github.com/acme/demo/pull/1", "number": 1}
+
+        retried = client.post(f"/api/workflows/{wf_id}/retry-pr").json()
+        assert retried["state"] == "CREATING_PR"
+        done = wait_until(lambda: (w := _wf(client, wf_id))["state"] == "COMPLETED" and w,
+                          timeout=30)
+        assert done["pr"]["created"]["number"] == 1
+        assert push_calls == [1, 1], "push retried once, but generation must not re-run"
+        assert edit_calls == [], "plan/edit/review must NOT re-run on a PR-only retry"
+        assert calls_before_retry >= 1
+
+        # retry-pr on a non-failed (now completed) workflow conflicts
+        assert client.post(f"/api/workflows/{wf_id}/retry-pr").status_code == 409
+    finally:
+        engine.executor.push = real_push
+        engine.generator.apply_plan = real_create
+
+    assert client.post(f"/api/workflows/{no_commit_wf}/retry-pr").status_code == 409
+    assert client.post("/api/workflows/missing/retry-pr").status_code == 404

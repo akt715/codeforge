@@ -70,6 +70,12 @@ class ContextAggregator:
             kind, ref = src.get("kind"), src.get("ref", "")
             label = src.get("label") or ref
             if kind == "repo":
+                if ref == primary_repo_id:
+                    # Already searched above as the primary repo — attaching
+                    # the workflow's own repo in Context (e.g. via the
+                    # designer's Context section) must not query it twice
+                    # and show up as two "sources consulted" entries.
+                    continue
                 sub = self.retriever.retrieve(ref, query, k=sub_k)
                 self._absorb_code(ctx, sub, ref, label)
             elif kind == "kb_scope":

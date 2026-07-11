@@ -1,5 +1,6 @@
 """Conversation manager: retrieval-augmented chat about the codebase, with
-persistent history and a small tool loop (search / read / graph queries)."""
+persistent history and a small tool loop (search / read / graph queries /
+connected-tool lookups)."""
 
 from __future__ import annotations
 
@@ -19,22 +20,63 @@ path:line, and say so when the context is insufficient. When KNOWLEDGE
 entries are provided, use them and cite them as [KB:scope:title].
 
 You may request ONE tool call per turn by replying with ONLY:
-{"tool": "search_code"|"read_file"|"neighbors", "args": {...}}
+{"tool": "<name>", "args": {...}}
 - search_code: {"query": "..."}          → semantic + keyword search
 - read_file:   {"path": "...", "start": 1, "end": 120}
 - neighbors:   {"node_id": "..."}         → graph adjacency of a symbol
-Otherwise reply to the user in markdown."""
+{connected_tools}Otherwise reply to the user in markdown."""
+
+# Declared once so the system prompt only advertises tools whose connector is
+# actually configured — a tool CodeForge can't run must not appear as an
+# option, or the model will "helpfully" call it and get a config-missing error.
+CONNECTOR_TOOL_HELP = {
+    "github_issues": '- github_issues: {{"repo": "...", "state": "open"}}   '
+                     "→ list GitHub issues on a repo (id, name, or URL)\n",
+    "github_issue": '- github_issue: {{"repo": "...", "number": 42}}        '
+                    "→ fetch one GitHub issue's title/description\n",
+    "github_prs": '- github_prs: {{"repo": "...", "state": "open"}}       '
+                  "→ list GitHub pull requests on a repo\n",
+    "ticket_fetch": '- ticket_fetch: {{"key": "ABC-123"}}                    '
+                    "→ fetch an issue from Jira/Linear/the configured tracker\n",
+    "confluence_search": '- confluence_search: {{"query": "..."}}               '
+                         "→ search fetched Confluence/Notion pages by title/text\n",
+}
 
 
 class ConversationManager:
     def __init__(self, db: Database, llm: LLMProvider, retriever: Retriever, graph: GraphStore,
-                 bus=None, knowledge=None):
+                 bus=None, knowledge=None, get_github=None, get_tracker=None,
+                 get_doc_connectors=None, resolver=None, get_repo=None):
         self.db = db
         self.llm = llm
         self.retriever = retriever
         self.graph = graph
         self.bus = bus
         self.knowledge = knowledge
+        # Connected-tool access (GitHub / Jira / Linear / Confluence / Notion):
+        # getters, not direct references, so a live reconfigure (new token,
+        # policy change disabling a connector) takes effect on the next chat
+        # turn without restarting — same pattern the flow engine uses.
+        self.get_github = get_github or (lambda: None)
+        self.get_tracker = get_tracker or (lambda: None)
+        self.get_doc_connectors = get_doc_connectors or (lambda: [])
+        self.resolver = resolver
+        self.get_repo = get_repo
+
+    def _system_prompt(self) -> str:
+        """Only advertise connector tools that are actually configured (and
+        allowed by org policy) right now — an unlisted tool never gets
+        called, instead of the model calling it and hitting a config error."""
+        help_lines = ""
+        if self.get_github():
+            help_lines += (CONNECTOR_TOOL_HELP["github_issues"]
+                          + CONNECTOR_TOOL_HELP["github_issue"]
+                          + CONNECTOR_TOOL_HELP["github_prs"])
+        if self.get_tracker():
+            help_lines += CONNECTOR_TOOL_HELP["ticket_fetch"]
+        if self.get_doc_connectors():
+            help_lines += CONNECTOR_TOOL_HELP["confluence_search"]
+        return CHAT_SYSTEM.format(connected_tools=help_lines)
 
     def _progress(self, conversation_id: str, detail: str) -> None:
         """Live 'what am I doing' feed for the UI (chat.progress events)."""

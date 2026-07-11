@@ -1170,6 +1170,18 @@ def create_app(container: Container | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
 
+    @app.post("/api/workflows/{wf_id}/retry-pr", dependencies=dep)
+    def retry_pr_workflow(wf_id: str) -> dict:
+        """Retry only push/PR creation after a FAILED workflow that had
+        already committed (e.g. a 403 from missing upstream write access,
+        now covered by the fork fallback) — skips plan/edit/review entirely."""
+        try:
+            return c.workflows.retry_pr(wf_id)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
     @app.post("/api/workflows/{wf_id}/reject", dependencies=dep)
     def reject_workflow(wf_id: str, body: RejectBody) -> dict:
         return c.workflows.reject(wf_id, body.reason)

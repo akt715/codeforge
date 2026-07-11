@@ -61,6 +61,21 @@ def test_aggregator_merges_repo_kb_and_pinned_note(container, client, indexed_re
     assert ctx.as_prompt().index("public signatures") < ctx.as_prompt().index("def add")
 
 
+def test_aggregator_does_not_double_count_primary_repo(container, indexed_repo):
+    """User report: attaching only the workflow's own repo to the flow's
+    Context section showed up TWICE in 'sources consulted' ('primary
+    repository' and 'repo <name>') even though only one repo was attached.
+    The primary repo is always searched — attaching it again in Context must
+    be a no-op, not a second query with a second entry."""
+    ctx = container.context_aggregator.gather(
+        indexed_repo, "add a subtract function to math_utils",
+        sources=[{"kind": "repo", "ref": indexed_repo, "label": "OpenHands"}])
+    repo_entries = [s for s in ctx.sources_consulted if s["kind"] == "repo"]
+    assert len(repo_entries) == 1, \
+        f"the same repo must appear once in sources_consulted, got {repo_entries}"
+    assert repo_entries[0]["ref"] == indexed_repo
+
+
 def test_aggregator_skips_disabled_and_missing_sources(container, indexed_repo):
     ctx = container.context_aggregator.gather(
         indexed_repo, "add a subtract function",
@@ -244,3 +259,26 @@ def test_github_template_installs(client):
     flow = client.post("/api/flows/library/github-issue-to-pr/install")
     assert flow.status_code == 201, flow.text
     assert any(n["type"] == "github_issue_fetch" for n in flow.json()["nodes"])
+
+def test_github_provider_can_push_and_ensure_fork(monkeypatch):
+    gh = GitHubProvider(token="t")
+
+    def fake_get(url, **kw):
+        if url.endswith("/repos/acme/demo"):
+            return _FakeResponse({"permissions": {"push": False, "pull": True}})
+        if url.endswith("/repos/me/demo"):
+            return _FakeResponse({"full_name": "me/demo"})
+        return _FakeResponse({})
+
+    def fake_post(url, **kw):
+        assert url.endswith("/repos/acme/demo/forks")
+        return _FakeResponse({"full_name": "me/demo", "owner": {"login": "me"},
+                              "clone_url": "https://github.com/me/demo.git"})
+
+    monkeypatch.setattr("codeforge.integrations.git_providers.httpx.get", fake_get)
+    monkeypatch.setattr("codeforge.integrations.git_providers.httpx.post", fake_post)
+
+    assert gh.can_push("https://github.com/acme/demo.git") is False
+    fork = gh.ensure_fork("https://github.com/acme/demo.git")
+    assert fork == {"slug": "me/demo", "owner": "me",
+                    "url": "https://github.com/me/demo.git"}

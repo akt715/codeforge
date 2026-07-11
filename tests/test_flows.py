@@ -409,3 +409,30 @@ def test_context_fields_removed_from_node_palette(client):
     for ntype in ("coding_workflow", "context_gather"):
         names = {f["name"] for f in types[ntype]["fields"]}
         assert "sources" not in names and "context_config_id" not in names, ntype
+
+def test_node_repo_ref_precedence():
+    """Shape repo_id wins, then start.repo_id input, then the first repo in
+    the flow's Context section; nothing set is a clear error."""
+    from codeforge.flows.nodes import _node_repo_ref
+    assert _node_repo_ref({"repo_id": "explicit"}, {"start": {"repo_id": "s"}}) == "explicit"
+    assert _node_repo_ref({}, {"start": {"repo_id": "s"}}) == "s"
+    assert _node_repo_ref({}, {"flow": {"context_sources": [
+        {"kind": "kb_scope", "ref": "org"}, {"kind": "repo", "ref": "r9"}]}}) == "r9"
+    with pytest.raises(ValueError, match="no repository"):
+        _node_repo_ref({}, {})
+
+
+def test_repo_resolves_from_flow_context_section(client, indexed_repo, wait_until):
+    """Shapes need no Repository config when the flow's Context section
+    (bottom of the designer) already attaches the repo."""
+    flow = client.post("/api/flows", json={
+        "name": "ctx-repo", "nodes": [
+            _n("start", "start"),
+            _n("scan", "code_search", query="add subtract"),
+            _n("end", "end", output="done"),
+        ], "edges": [_e("start", "scan"), _e("scan", "end")],
+        "context": [{"kind": "repo", "ref": indexed_repo}]})
+    assert flow.status_code == 201, flow.text
+    run = client.post(f"/api/flows/{flow.json()['id']}/run", json={}).json()
+    done = _wait_run(client, wait_until, run["id"])
+    assert done["context"]["scan"]["files"], "repo must resolve from flow context"

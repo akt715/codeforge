@@ -156,6 +156,33 @@ class WorkflowEngine:
             self.executor.cleanup(wf_id)
         return self.get(wf_id)
 
+    def retry_pr(self, wf_id: str) -> dict:
+        """Retry only the push/PR step after a FAILED workflow that had
+        already committed — e.g. a push that 403'd for lack of upstream
+        write access, now fixed by the fork fallback, or a transient
+        network/API error. Skips plan/edit/validate/review/commit entirely:
+        those already happened and were approved, and the committed branch
+        is still sitting in the workspace (FAILED never triggers cleanup)."""
+        wf = self.get(wf_id)
+        if wf["state"] != WF.FAILED:
+            raise ValueError(f"workflow is {wf['state']}, not FAILED")
+        # only meaningful once a commit exists — earlier failures (plan,
+        # generation, validation, review) have nothing to reuse
+        reached_commit = any(e["to_state"] in (WF.DRAFTING_PR, WF.AWAITING_PR_APPROVAL,
+                                               WF.CREATING_PR)
+                             for e in wf["timeline"])
+        if not reached_commit:
+            raise ValueError("workflow failed before a commit existed — "
+                             "use restart instead")
+        ws = self.executor.workspace_path(wf_id)
+        if not ws.exists():
+            raise ValueError("workspace no longer exists — use restart instead")
+        self.db.execute("UPDATE workflows SET state=?, error=?, updated_at=? WHERE id=?",
+                        (WF.CREATING_PR, "", time.time(), wf_id))
+        self._event(wf_id, WF.FAILED, WF.CREATING_PR, "retrying push/PR creation")
+        threading.Thread(target=self._advance_safe, args=(wf_id,), daemon=True).start()
+        return self.get(wf_id)
+
     def live_diff(self, wf_id: str) -> dict:
         """Real-time view of the agent's edits: the workspace's current diff
         split per file, plus generation progress (files done/total, files
@@ -406,11 +433,33 @@ class WorkflowEngine:
         pr = wf["pr"] or {}
         content = pr.get("content", {})
         if repo["url"]:
-            self.executor.push(wf["id"], repo["url"], wf["branch"],
-                               token=self.pr_manager.git_provider.token
-                               if self.pr_manager.git_provider else "")
+            gp = self.pr_manager.git_provider
+            push_url, head = repo["url"], wf["branch"]
+            # Direct push requires write access to the upstream. Without it
+            # (contributing to a third-party repo), use the fork flow: push
+            # the branch to the token user's fork and open a cross-repo PR
+            # with head "owner:branch".
+            if gp is not None and hasattr(gp, "can_push") and hasattr(gp, "ensure_fork"):
+                try:
+                    direct = gp.can_push(repo["url"])
+                except Exception:  # noqa: BLE001 — probe failed; try the direct path
+                    log.warning("push-permission probe failed for %s; "
+                                "attempting direct push", repo["url"], exc_info=True)
+                    direct = True
+                if not direct:
+                    self._progress(wf["id"],
+                                   "no write access to the upstream — forking and "
+                                   "pushing the branch to the fork…")
+                    fork = self._with_retry(wf, "ensure_fork",
+                                            lambda: gp.ensure_fork(repo["url"]))
+                    push_url = fork["url"]
+                    head = f"{fork['owner']}:{wf['branch']}"
+                    self._event(wf["id"], None, WF.CREATING_PR,
+                                f"no write access to upstream — using fork {fork['slug']}")
+            self.executor.push(wf["id"], push_url, wf["branch"],
+                               token=gp.token if gp else "")
             created = self._with_retry(wf, "create_pr", lambda: self.pr_manager.create(
-                repo["url"], wf["branch"], repo["default_branch"], content))
+                repo["url"], head, repo["default_branch"], content))
         else:
             created = {"url": "", "number": None,
                        "note": "local repo — branch committed in workspace, no remote PR"}

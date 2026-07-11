@@ -105,13 +105,23 @@ export default function WorkflowDetail({ workflowId, onRestarted }: {
           </div>
         ) : (
           <div className="row" style={{ marginTop: 8 }}>
+            {wf.state === "FAILED" && wf.timeline.some((t) =>
+              ["DRAFTING_PR", "AWAITING_PR_APPROVAL", "CREATING_PR"].includes(t.to_state)) && (
+              <button className="success" title="retry only the push/PR step — plan, edits, and review are kept"
+                onClick={async () => {
+                  try {
+                    await api.post(`/api/workflows/${wf.id}/retry-pr`);
+                    toast("Retrying push/PR creation…", "success");
+                  } catch (e) { toast(e, "error"); }
+                }}><Icon name="redo" /> Retry PR only</button>
+            )}
             <button onClick={async () => {
               try {
                 const nw = await api.post<Workflow>(`/api/workflows/${wf.id}/restart`);
                 toast(`Restarted as ${nw.id}`, "success");
                 onRestarted?.(nw.id);
               } catch (e) { toast(e, "error"); }
-            }}><Icon name="redo" /> Restart</button>
+            }}><Icon name="redo" /> Restart from scratch</button>
           </div>
         )}
       </div>

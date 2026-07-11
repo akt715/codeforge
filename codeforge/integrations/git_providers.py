@@ -5,6 +5,7 @@ extend per docs/EXTENDING.md)."""
 from __future__ import annotations
 
 import re
+import time
 
 import httpx
 
@@ -24,7 +25,7 @@ def _slug(repo_url: str) -> str:
     id="github", kind="git", title="GitHub",
     capabilities=("create_pull_request", "get_issue", "repo_slug",
                   "list_issues", "list_pull_requests", "list_labels",
-                  "list_milestones", "list_releases"),
+                  "list_milestones", "list_releases", "fork"),
     config=(ConfigField("github_token", secret=True),)))
 class GitHubProvider(GitProvider):
     name = "github"
@@ -40,15 +41,50 @@ class GitHubProvider(GitProvider):
         return {"Authorization": f"Bearer {self.token}",
                 "Accept": "application/vnd.github+json"}
 
+    def can_push(self, repo_url: str) -> bool:
+        """Whether the token user may push branches to this repository."""
+        slug = self.repo_slug(repo_url)
+        resp = httpx.get(f"{self.api}/repos/{slug}", headers=self._headers(), timeout=30)
+        resp.raise_for_status()
+        return bool((resp.json().get("permissions") or {}).get("push"))
+
+    def ensure_fork(self, repo_url: str) -> dict:
+        """Fork the repository into the token user's account (idempotent —
+        GitHub returns the existing fork) and wait until it is ready to
+        receive a push. Returns {slug, owner, url}."""
+        slug = self.repo_slug(repo_url)
+        resp = httpx.post(f"{self.api}/repos/{slug}/forks",
+                          headers=self._headers(), timeout=30)
+        resp.raise_for_status()          # 202 accepted (also for existing forks)
+        data = resp.json()
+        fork_slug = data.get("full_name") or ""
+        if not fork_slug:
+            me = httpx.get(f"{self.api}/user", headers=self._headers(), timeout=30)
+            me.raise_for_status()
+            fork_slug = f"{me.json()['login']}/{slug.split('/')[1]}"
+        # forking is asynchronous — poll until the fork repo answers
+        for _ in range(20):
+            if httpx.get(f"{self.api}/repos/{fork_slug}", headers=self._headers(),
+                         timeout=30).status_code == 200:
+                break
+            time.sleep(1.5)
+        return {"slug": fork_slug, "owner": fork_slug.split("/")[0],
+                "url": data.get("clone_url") or f"https://github.com/{fork_slug}.git"}
+
     def create_pull_request(self, repo_url, title, body, head_branch, base_branch) -> dict:
+        # head_branch may be cross-repo ("owner:branch") when the change was
+        # pushed to a fork of repo_url
         slug = self.repo_slug(repo_url)
         resp = httpx.post(f"{self.api}/repos/{slug}/pulls", headers=self._headers(),
                           json={"title": title, "body": body, "head": head_branch,
-                                "base": base_branch}, timeout=30)
+                                "base": base_branch, "maintainer_can_modify": True},
+                          timeout=30)
         if resp.status_code == 422 and "already exists" in resp.text:
+            head = head_branch if ":" in head_branch \
+                else f"{slug.split('/')[0]}:{head_branch}"
             existing = httpx.get(f"{self.api}/repos/{slug}/pulls",
                                  headers=self._headers(),
-                                 params={"head": f"{slug.split('/')[0]}:{head_branch}"},
+                                 params={"head": head},
                                  timeout=30).json()
             if existing:
                 pr = existing[0]
