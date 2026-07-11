@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, BusEvent, Workflow } from "../api";
+import LiveDiff from "./LiveDiff";
 import { Icon, toast } from "./ui";
 
 /* Self-polling detail + approval console for one coding-workflow run:
@@ -193,6 +194,10 @@ export default function WorkflowDetail({ workflowId, onRestarted }: {
             </div>
           )}
         </div>
+      )}
+
+      {["EDITING", "VALIDATING", "REVIEWING", "COMMITTING"].includes(wf.state) && (
+        <LiveDiff workflowId={wf.id} state={wf.state} />
       )}
 
       {wf.validation && (

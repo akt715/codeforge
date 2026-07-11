@@ -377,19 +377,13 @@ def _parse_context_sources(config, svc, ctx=None) -> list[dict]:
 
 
 @node(NodeSpec("context_gather", "Gather context", "knowledge",
-               "Hybrid retrieval across the repo plus the workflow's Context "
-               "section and any extra sources — other repos, knowledge scopes, "
-               "documents, and pinned notes — with per-source priority and a "
-               "sources-consulted report.",
+               "Hybrid retrieval across the repo plus the flow's Context "
+               "section (bottom of the designer) — other repos, knowledge "
+               "scopes, documents, and pinned notes — with per-source "
+               "priority and a sources-consulted report.",
                (field("repo_id", "Repository", required=True,
                       help="repo id, name, or URL — usually {{start.repo_id}}"),
                 field("query", "Query", required=True),
-                field("sources", "Extra context sources (JSON)", "textarea", default="[]",
-                      help="the workflow's Context section is included "
-                           'automatically; e.g. [{"kind":"kb_scope","ref":"org",'
-                           '"priority":4},{"kind":"note","ref":"<entry id>"}]'),
-                field("context_config_id", "Saved context preset id",
-                      help="id from /api/context-configs; merged before inline sources"),
                 field("k", "Max results", "number", default=10))))
 def _context_gather(config, ctx, svc, node_def):
     if svc.context_aggregator is None:
@@ -462,24 +456,44 @@ def _code_search(config, ctx, svc, node_def):
 
 
 @node(NodeSpec("coding_workflow", "Coding workflow", "code",
-               "Runs the full plan→edit→validate→review→PR engine.",
+               "Runs the full plan→edit→validate→review→PR engine. Context "
+               "comes from the flow's Context section (bottom of the designer).",
                (field("repo_id", "Repository", required=True,
                       help="repo id, name, or URL of an indexed repository"),
                 field("goal", "Goal", "textarea", required=True),
                 field("ticket_text", "Ticket text", "textarea"),
-                field("sources", "Extra context sources (JSON)", "textarea", default="[]",
-                      help="the workflow's Context section is included "
-                           'automatically; e.g. [{"kind":"kb_scope","ref":"org"}]'),
-                field("context_config_id", "Saved context preset id",
-                      help="id from /api/context-configs"),
                 field("auto_approve", "Auto-approve gates", "bool", default=True,
-                      help="off: the engine pauses at its approval gates — review "
-                           "them by selecting this node in the run monitor"),
+                      help="off: the engine pauses at its approval gates — "
+                           "approve them from the run monitor"),
                 field("timeout_s", "Timeout (s)", "number", default=600))))
 def _coding_workflow(config, ctx, svc, node_def):
-    wf = svc.workflows.create(_repo_id(svc, config["repo_id"]), str(config["goal"]),
-                              ticket_text=str(config.get("ticket_text", "")),
-                              context_sources=_parse_context_sources(config, svc, ctx))
+    # Deferred import: engine.py imports this module, so this must stay lazy
+    # to avoid a circular import.
+    from codeforge.flows.engine import current_run_id, register_child_workflow
+    terminal = ("COMPLETED", "REJECTED", "FAILED", "CANCELLED")
+    # A resumed run re-executes this node with the previous attempt's child
+    # workflow id in context — re-attach to it if it is still alive (e.g. it
+    # was parked at an approval gate when the node timed out) instead of
+    # starting the whole plan→edit→review pipeline over from scratch.
+    prior = ctx.get(node_def["id"]) or {}
+    wf = None
+    if isinstance(prior, dict) and prior.get("workflow_id"):
+        try:
+            candidate = svc.workflows.get(str(prior["workflow_id"]))
+            if candidate["state"] not in terminal:
+                wf = candidate
+        except KeyError:
+            pass
+    if wf is None:
+        wf = svc.workflows.create(_repo_id(svc, config["repo_id"]), str(config["goal"]),
+                                  ticket_text=str(config.get("ticket_text", "")),
+                                  context_sources=_parse_context_sources(config, svc, ctx))
+    # Register with the flow engine so cancelling the run also cancels this
+    # child workflow, and so the run monitor / resume can find the child
+    # while this node is still executing.
+    run_id = current_run_id()
+    if run_id:
+        register_child_workflow(run_id, wf["id"], node_id=node_def["id"])
     auto = config.get("auto_approve", True) in (True, "true", "True", 1, "1")
     deadline = time.time() + float(config.get("timeout_s") or 600)
     approve = {"AWAITING_PLAN_APPROVAL": svc.workflows.approve_plan,
@@ -488,7 +502,7 @@ def _coding_workflow(config, ctx, svc, node_def):
     while time.time() < deadline:
         wf = svc.workflows.get(wf["id"])
         state = wf["state"]
-        if state in ("COMPLETED", "REJECTED", "FAILED", "CANCELLED"):
+        if state in terminal:
             break
         if state in approve:
             if not auto:
@@ -496,7 +510,16 @@ def _coding_workflow(config, ctx, svc, node_def):
             approve[state](wf["id"])
         time.sleep(0.2)
     else:
-        raise RuntimeError(f"coding workflow {wf['id']} timed out in state {wf['state']}")
+        # Re-read before reporting: the engine runs in its own threads, so the
+        # state from the last poll may already be stale (e.g. DRAFTING_PR that
+        # reached AWAITING_PR_APPROVAL right as the deadline hit). The child
+        # keeps running — resuming the run re-attaches to it.
+        wf = svc.workflows.get(wf["id"])
+        raise RuntimeError(
+            f"coding workflow {wf['id']} timed out after "
+            f"{int(float(config.get('timeout_s') or 600))}s in state {wf['state']} "
+            "— the child workflow is still alive; resume the run to re-attach, "
+            "or raise the node's timeout_s")
     if wf["state"] == "FAILED":
         raise RuntimeError(f"coding workflow {wf['id']} failed: {wf.get('error', '')}")
     created = (wf.get("pr") or {}).get("created") or {}

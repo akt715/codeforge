@@ -90,7 +90,7 @@ class BridgeProvider(LLMProvider):
     """VS Code Claude Bridge: Anthropic Messages shape on localhost, no API key.
 
     Works with both bridge flavors in this repo — the Claude Code Bridge VS Code
-    extension (default port 3999, fulfils requests through the Claude Code
+    extension (default port 3998, fulfils requests through the Claude Code
     extension you are signed into) and the standalone claude_bridge.js proxy.
     The extension only reads the LAST user message, so multi-turn conversations
     (e.g. Agent Chat) are flattened into a single transcript prompt first.
@@ -103,7 +103,7 @@ class BridgeProvider(LLMProvider):
     ]
 
     def __init__(self, settings=None):
-        self.base_url = (settings.bridge_url or "http://localhost:3999").rstrip("/")
+        self.base_url = (settings.bridge_url or "http://localhost:3998").rstrip("/")
         self.model = settings.llm_model or "claude-opus-4-8"
 
     @staticmethod
@@ -174,7 +174,7 @@ class _CliBridgeProvider(BridgeProvider):
     prefix = ""  # subclasses set: also the bare model alias
 
     def __init__(self, settings=None):
-        self.base_url = (settings.bridge_url or "http://localhost:3999").rstrip("/")
+        self.base_url = (settings.bridge_url or "http://localhost:3998").rstrip("/")
         model = settings.llm_model or self.prefix
         if model.startswith("claude-"):
             model = self.prefix

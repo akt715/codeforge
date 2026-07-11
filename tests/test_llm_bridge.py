@@ -67,7 +67,7 @@ def test_multi_turn_flattened_to_one_user_message(bridge_calls):
 
 def test_no_api_key_required():
     provider = _provider()
-    assert provider.base_url == "http://localhost:3999"
+    assert provider.base_url == "http://localhost:3998"
     assert provider.model  # falls back to a default model
 
 
@@ -82,7 +82,7 @@ def _cli_provider(provider: str, **overrides):
 def test_codex_and_copilot_registered_with_bridge_defaults():
     for name, default in (("codex", "codex"), ("copilot", "copilot")):
         p = _cli_provider(name, llm_model="")
-        assert p.base_url == "http://localhost:3999"
+        assert p.base_url == "http://localhost:3998"
         assert p.model == default
 
 

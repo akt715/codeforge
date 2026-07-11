@@ -108,7 +108,7 @@ class Settings(BaseSettings):
     chat_model: str = ""                   # faster model for Agent Chat ("" = llm_model)
     llm_max_tokens: int = 8192
     anthropic_api_key: str = ""
-    bridge_url: str = "http://localhost:3999"   # VS Code Claude Bridge (no API key)
+    bridge_url: str = "http://localhost:3998"   # VS Code Claude Bridge (no API key)
 
     # --- ingestion -----------------------------------------------------
     max_file_size_kb: int = 512
@@ -126,6 +126,7 @@ class Settings(BaseSettings):
     static_analysis_command: str = ""      # e.g. "mypy ."
     validation_timeout_seconds: int = 600
     max_generation_retries: int = 2
+    generation_concurrency: int = 3        # parallel per-file LLM generations
 
     # --- integrations ---------------------------------------------------
     github_token: str = ""

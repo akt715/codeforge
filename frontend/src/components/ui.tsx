@@ -13,6 +13,7 @@ const ICON_PATHS: Record<string, ReactNode> = {
   copy: <><rect x="9" y="9" width="13" height="13" rx="2" /><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" /></>,
   search: <><circle cx="11" cy="11" r="8" /><path d="M21 21l-4.35-4.35" /></>,
   play: <path d="M5 3l14 9-14 9V3z" />,
+  pause: <path d="M6 4h4v16H6zM14 4h4v16h-4z" />,
   save: <><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z" /><path d="M17 21v-8H7v8M7 3v5h8" /></>,
   undo: <path d="M9 14L4 9l5-5M4 9h12a5 5 0 0 1 5 5 5 5 0 0 1-5 5h-4" />,
   redo: <path d="M15 14l5-5-5-5M20 9H8a5 5 0 0 0-5 5 5 5 0 0 0 5 5h4" />,

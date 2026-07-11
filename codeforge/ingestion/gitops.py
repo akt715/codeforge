@@ -6,6 +6,7 @@ explicit working directory; nothing here touches global state.
 
 from __future__ import annotations
 
+import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -15,11 +16,20 @@ class GitError(RuntimeError):
     pass
 
 
+# Credentials embedded in remote URLs (https://user:token@host/...) must never
+# reach error messages — they end up in the workflows table and the UI.
+_URL_CREDS = re.compile(r"(?<=://)[^/@\s]+(?=@)")
+
+
+def _redact(text: str) -> str:
+    return _URL_CREDS.sub("***", text)
+
+
 def run_git(cwd: str | Path, *args: str, check: bool = True, timeout: int = 600) -> str:
     proc = subprocess.run(
         ["git", *args], cwd=str(cwd), capture_output=True, text=True, timeout=timeout)
     if check and proc.returncode != 0:
-        raise GitError(f"git {' '.join(args)} failed: {proc.stderr.strip()[:500]}")
+        raise GitError(_redact(f"git {' '.join(args)} failed: {proc.stderr.strip()[:500]}"))
     return proc.stdout
 
 
@@ -34,7 +44,7 @@ def clone(url: str, dest: Path, depth: int = 0, token: str = "") -> None:
     args += [auth_url, str(dest)]
     proc = subprocess.run(["git", *args], capture_output=True, text=True, timeout=1800)
     if proc.returncode != 0:
-        raise GitError(f"clone failed: {proc.stderr.strip()[:500]}")
+        raise GitError(_redact(f"clone failed: {proc.stderr.strip()[:500]}"))
 
 
 def fetch_and_update(repo_dir: Path, branch: str) -> None:

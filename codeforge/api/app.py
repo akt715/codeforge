@@ -839,6 +839,18 @@ def create_app(container: Container | None = None) -> FastAPI:
         except KeyError as exc:
             raise HTTPException(404, str(exc)) from exc
 
+    @app.post("/api/flow-runs/{run_id}/resume", dependencies=dep)
+    def flow_runs_resume(run_id: str) -> dict:
+        """Resume a failed run from the node it failed on — completed nodes
+        keep their outputs; a coding_workflow node re-attaches to its child
+        workflow when that child is still alive."""
+        try:
+            return c.flow_runs.resume(run_id)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
     @app.get("/api/flow-runs/{run_id}/trace", dependencies=dep)
     def flow_run_trace(run_id: str) -> dict:
         """Execution trace: every node in run order with status, duration,
@@ -1125,6 +1137,15 @@ def create_app(container: Container | None = None) -> FastAPI:
     def get_workflow(wf_id: str) -> dict:
         try:
             return c.workflows.get(wf_id)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+    @app.get("/api/workflows/{wf_id}/live-diff", dependencies=dep)
+    def workflow_live_diff(wf_id: str) -> dict:
+        """Real-time per-file diff of the agent's workspace while it edits,
+        plus generation progress — polled by the studio's live code preview."""
+        try:
+            return c.workflows.live_diff(wf_id)
         except KeyError as exc:
             raise HTTPException(404, str(exc)) from exc
 

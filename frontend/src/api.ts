@@ -253,6 +253,25 @@ export interface UsageSnapshot {
   note: string;
 }
 
+/* GET /api/workflows/{id}/live-diff — real-time per-file workspace diff +
+   generation progress, polled by the studio's live code preview. */
+export interface LiveDiffFile {
+  path: string; status: string;            // added | modified | deleted | renamed
+  additions: number; deletions: number;
+  lines: string[]; truncated: boolean;
+}
+
+export interface LiveDiffProgress {
+  files_total?: number; files_done?: number; files_failed?: number;
+  active?: string[]; current_action?: string; started_at?: number;
+  eta_seconds?: number | null;
+}
+
+export interface LiveDiffData {
+  workflow_id: string; state: string; editing: boolean;
+  files: LiveDiffFile[]; files_analyzed: number; progress: LiveDiffProgress;
+}
+
 /* GET /api/flow-runs/{id}/trace — costed per-node execution trace. */
 export interface TraceStep {
   node_id: string; type: string; label: string; status: string;

@@ -13,6 +13,7 @@ run resumes or ends it. Everything is observable on the event bus under the
 
 from __future__ import annotations
 
+import contextvars
 import logging
 import threading
 import time
@@ -31,6 +32,45 @@ log = logging.getLogger("codeforge.flows")
 
 RUNS = "runs"
 TERMINAL = {"completed", "failed", "rejected", "cancelled"}
+
+# Which run a node executor is currently running under, so a long-running
+# node (coding_workflow) can register the child resource it spawned and have
+# it torn down if the run is cancelled mid-node — without threading run_id
+# through every node executor's fixed (config, ctx, svc, node_def) signature.
+_current_run_id: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "flow_current_run_id", default=None)
+
+
+def current_run_id() -> str | None:
+    return _current_run_id.get()
+
+
+_child_workflows: dict[str, str] = {}   # run_id -> coding-workflow id
+_child_workflows_lock = threading.Lock()
+
+# Set by the runner around node execution so register_child_workflow can also
+# persist the child id into the run document — the run monitor needs it while
+# the node is still executing (to surface the child's approval gates), and
+# resume() needs it to re-attach after a failure.
+_child_sink: contextvars.ContextVar[Callable[[str, str, str], None] | None] = \
+    contextvars.ContextVar("flow_child_sink", default=None)
+
+
+def register_child_workflow(run_id: str, workflow_id: str, node_id: str = "") -> None:
+    with _child_workflows_lock:
+        _child_workflows[run_id] = workflow_id
+    sink = _child_sink.get()
+    if sink:
+        try:
+            sink(run_id, workflow_id, node_id)
+        except Exception:  # noqa: BLE001 — bookkeeping must not kill the node
+            log.exception("failed to record child workflow %s on run %s",
+                          workflow_id, run_id)
+
+
+def unregister_child_workflow(run_id: str) -> None:
+    with _child_workflows_lock:
+        _child_workflows.pop(run_id, None)
 
 
 @dataclass
@@ -153,7 +193,39 @@ class FlowRunner:
             run["finished_at"] = time.time()
             self.store.put(RUNS, run_id, run)
             self.bus.publish("flow.finished", run_id=run_id, status="cancelled")
+            # A coding_workflow node currently in flight is a separate engine
+            # with its own long-running background thread — cancelling the
+            # run alone leaves it running forever (orphaned, invisible,
+            # still burning a real LLM call). Cancel it too.
+            with _child_workflows_lock:
+                child = _child_workflows.get(run_id)
+            if child:
+                try:
+                    self.services.workflows.cancel(child)
+                except Exception:
+                    log.exception("failed to cancel child workflow %s for run %s",
+                                  child, run_id)
         return run
+
+    def resume(self, run_id: str) -> dict:
+        """Resume a failed run from the node it failed on. Completed nodes keep
+        their outputs; the failed node re-executes. A coding_workflow node
+        whose child is still alive (e.g. parked at an approval gate after the
+        node timed out) re-attaches to it instead of starting over."""
+        run = self.get(run_id)
+        if run["status"] != "failed":
+            raise ValueError(f"run is {run['status']} — only failed runs can be resumed")
+        if run["position"] < len(run["order"]):
+            node_id = run["order"][run["position"]]
+            run["node_states"][node_id] = {"status": "pending"}
+        run["status"] = "running"
+        run["error"] = ""
+        run["finished_at"] = None
+        self.store.put(RUNS, run_id, run)
+        self.bus.publish("flow.resumed", run_id=run_id, flow_id=run["flow_id"],
+                         flow_name=run["flow_name"])
+        self._spawn(run_id)
+        return self.get(run_id)
 
     def resume_after_restart(self) -> None:
         """Waiting runs stay put; 'running' runs re-advance from their current
@@ -161,6 +233,23 @@ class FlowRunner:
         for run in self.store.find(RUNS, filters={"status": "running"}, limit=100):
             log.info("resuming flow run %s at position %s", run["id"], run["position"])
             self._spawn(run["id"])
+
+    def _record_child_workflow(self, run_id: str, workflow_id: str, node_id: str) -> None:
+        """Persist a node's child coding-workflow id into the run context as
+        soon as it exists — the monitor surfaces its approval gates live, and
+        resume() re-attaches through it after a timeout/failure."""
+        run = self.store.get(RUNS, run_id)
+        if not run or run["status"] in TERMINAL:
+            return
+        nid = node_id or (run["order"][run["position"]]
+                          if run["position"] < len(run["order"]) else "")
+        if not nid:
+            return
+        existing = run["context"].get(nid)
+        merged = dict(existing) if isinstance(existing, dict) else {}
+        merged["workflow_id"] = workflow_id
+        run["context"][nid] = merged
+        self.store.put(RUNS, run_id, run)
 
     # ---------------- execution -------------------------------------------
     def _spawn(self, run_id: str) -> None:
@@ -233,6 +322,8 @@ class FlowRunner:
             started = time.time()
             # label LLM usage with this run/node so traces can be costed
             ctx_token = usage_ctx.set_context(f"flow:{run_id}:{node_id}")
+            run_token = _current_run_id.set(run_id)
+            sink_token = _child_sink.set(self._record_child_workflow)
             try:
                 config = render_value(dict(node_def.get("config", {})), run["context"])
                 output = EXECUTORS[node_def["type"]](config, run["context"],
@@ -253,6 +344,9 @@ class FlowRunner:
                 return
             finally:
                 usage_ctx.reset_context(ctx_token)
+                _current_run_id.reset(run_token)
+                _child_sink.reset(sink_token)
+                unregister_child_workflow(run_id)
 
             METRICS.inc("flow_nodes_executed_total")
             METRICS.inc(f"flow_node_{node_def['type'].replace('.', '_')}_total")

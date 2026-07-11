@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+from concurrent.futures import ThreadPoolExecutor
 
 from codeforge.agents.executor import ExecutionEngine
 from codeforge.agents.retriever import Retriever
@@ -25,42 +26,69 @@ Rules:
 
 
 class CodeGenerator:
-    def __init__(self, llm: LLMProvider, retriever: Retriever, executor: ExecutionEngine):
+    def __init__(self, llm: LLMProvider, retriever: Retriever, executor: ExecutionEngine,
+                 concurrency: int = 3):
         self.llm = llm
         self.retriever = retriever
         self.executor = executor
+        self.concurrency = max(1, int(concurrency))
 
     def apply_plan(self, workflow_id: str, repo_id: str, plan: dict,
-                   on_progress=None) -> list[dict]:
+                   on_progress=None, should_abort=None, on_file=None) -> list[dict]:
         """Apply every file change in the plan. Returns per-file results.
-        `on_progress(detail)` is called around each file so long multi-file
-        edits surface live status instead of minutes of silence."""
+        Files generate concurrently (up to `concurrency`): each file's LLM
+        call depends only on the plan and the repo's indexed context — never
+        on the other files being generated — so parallelism changes
+        wall-clock time, not output.
+        `on_progress(detail)` is the human-readable live feed;
+        `on_file(info)` is the structured feed for the live diff view;
+        `should_abort()` is polled around each file so a cancelled workflow
+        stops generating instead of burning LLM turns nobody will use."""
         progress = on_progress or (lambda detail: None)
+        notify = on_file or (lambda info: None)
+        abort = should_abort or (lambda: False)
         changes = plan.get("files_to_change", [])
-        results = []
-        for i, change in enumerate(changes, start=1):
+        total = len(changes)
+
+        def run_one(i: int, change: dict) -> dict | None:
             path, action = change["path"], change.get("action", "modify")
-            progress(f"{action} {path} ({i}/{len(changes)}) — generating…")
+            if abort():
+                log.info("workflow %s is terminal — skipping %s (%s/%s)",
+                         workflow_id, path, i + 1, total)
+                return None
+            info = {"path": path, "action": action, "index": i + 1, "total": total}
+            notify(info | {"status": "generating"})
+            progress(f"{action} {path} ({i + 1}/{total}) — generating…")
             try:
                 if action == "delete":
                     self.executor.delete_file(workflow_id, path)
-                    results.append({"path": path, "action": action, "ok": True})
-                    continue
+                    notify(info | {"status": "done"})
+                    progress(f"{path} ({i + 1}/{total}) — deleted")
+                    return {"path": path, "action": action, "ok": True}
                 current = self.executor.read_file(workflow_id, path)
                 new_content = self._generate(repo_id, plan, change, current)
                 if action == "modify" and current and new_content.strip() == current.strip():
-                    results.append({"path": path, "action": action, "ok": True,
-                                    "note": "no changes produced"})
-                    progress(f"{path} ({i}/{len(changes)}) — no changes produced")
-                    continue
+                    notify(info | {"status": "unchanged"})
+                    progress(f"{path} ({i + 1}/{total}) — no changes produced")
+                    return {"path": path, "action": action, "ok": True,
+                            "note": "no changes produced"}
                 self.executor.write_file(workflow_id, path, new_content)
-                results.append({"path": path, "action": action, "ok": True})
-                progress(f"{path} ({i}/{len(changes)}) — written")
+                notify(info | {"status": "done"})
+                progress(f"{path} ({i + 1}/{total}) — written")
+                return {"path": path, "action": action, "ok": True}
             except Exception as exc:
                 log.exception("generation failed for %s", path)
-                results.append({"path": path, "action": action, "ok": False, "error": str(exc)[:500]})
-                progress(f"{path} ({i}/{len(changes)}) — FAILED: {str(exc)[:120]}")
-        return results
+                notify(info | {"status": "failed", "error": str(exc)[:200]})
+                progress(f"{path} ({i + 1}/{total}) — FAILED: {str(exc)[:120]}")
+                return {"path": path, "action": action, "ok": False,
+                        "error": str(exc)[:500]}
+
+        if total == 0:
+            return []
+        with ThreadPoolExecutor(max_workers=min(self.concurrency, total),
+                                thread_name_prefix=f"gen-{workflow_id}") as pool:
+            results = list(pool.map(run_one, range(total), changes))
+        return [r for r in results if r is not None]
 
     def _generate(self, repo_id: str, plan: dict, change: dict, current: str) -> str:
         ctx = self.retriever.retrieve(repo_id, f"{plan['goal']} {change['path']} {change['reason']}",

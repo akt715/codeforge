@@ -63,6 +63,10 @@ class WF:
     AWAITING = {AWAITING_PLAN_APPROVAL, AWAITING_DIFF_APPROVAL, AWAITING_PR_APPROVAL}
 
 
+class WorkflowCancelled(Exception):
+    """A step noticed the workflow reached a terminal state mid-flight."""
+
+
 class WorkflowEngine:
     def __init__(self, db: Database, retriever: Retriever, planner: Planner,
                  generator: CodeGenerator, validator: Validator, reviewer: Reviewer,
@@ -82,6 +86,10 @@ class WorkflowEngine:
         self.max_retries = max_retries
         self._locks: dict[str, threading.Lock] = {}
         self._global = threading.Lock()
+        # wf_id -> in-flight generation progress for the live diff view
+        # (files done/total, files currently generating, per-file durations).
+        self._live: dict[str, dict] = {}
+        self._live_lock = threading.Lock()
 
     # ------------- public API -------------------------------------------
     def create(self, repo_id: str, goal: str, ticket_text: str = "",
@@ -148,6 +156,37 @@ class WorkflowEngine:
             self.executor.cleanup(wf_id)
         return self.get(wf_id)
 
+    def live_diff(self, wf_id: str) -> dict:
+        """Real-time view of the agent's edits: the workspace's current diff
+        split per file, plus generation progress (files done/total, files
+        being generated right now, ETA). Falls back to the stored diff once
+        the workspace is gone. Polled by the studio's live code preview."""
+        wf = self.get(wf_id)
+        ws = self.executor.workspace_path(wf_id)
+        diff_text, live_ws = "", False
+        if ws.exists():
+            try:
+                diff_text = self.executor.diff(wf_id)
+                live_ws = True
+            except Exception:  # noqa: BLE001 — mid-write git hiccup; next poll catches up
+                log.debug("live diff unavailable for %s", wf_id, exc_info=True)
+        if not diff_text:
+            diff_text = wf.get("diff_text") or ""
+        with self._live_lock:
+            live = {k: (list(v) if isinstance(v, list) else v)
+                    for k, v in (self._live.get(wf_id) or {}).items()}
+        durations = live.pop("durations", [])
+        eta = None
+        if durations and live.get("files_total"):
+            remaining = max(live["files_total"] - live.get("files_done", 0), 0)
+            workers = max(len(live.get("active", [])), 1)
+            eta = round(sum(durations) / len(durations) * remaining / workers)
+        return {"workflow_id": wf_id, "state": wf["state"],
+                "editing": live_ws and wf["state"] == WF.EDITING,
+                "files": parse_unified_diff(diff_text),
+                "files_analyzed": len((wf.get("context") or {}).get("files", [])),
+                "progress": live | {"eta_seconds": eta}}
+
     def resume_all_after_restart(self) -> None:
         """Workflows survive restarts: AWAITING_* stay put; transient states re-run."""
         rows = self.db.query(
@@ -174,14 +213,24 @@ class WorkflowEngine:
             return
         try:
             self._advance(wf_id)
+        except WorkflowCancelled as exc:
+            log.info("workflow %s stopped mid-step: %s", wf_id, exc)
         except Exception as exc:
             log.exception("workflow %s failed", wf_id)
+            # A step blowing up after a cancel/reject must not overwrite the
+            # terminal state with FAILED.
+            if self._is_terminal(wf_id):
+                return
             self.db.execute("UPDATE workflows SET state=?, error=?, updated_at=? WHERE id=?",
                             (WF.FAILED, str(exc)[:1000], time.time(), wf_id))
             self._event(wf_id, None, WF.FAILED, str(exc)[:300])
             METRICS.inc("workflows_failed")
         finally:
             lock.release()
+
+    def _is_terminal(self, wf_id: str) -> bool:
+        row = self.db.query_one("SELECT state FROM workflows WHERE id=?", (wf_id,))
+        return bool(row and row["state"] in WF.TERMINAL)
 
     def _advance(self, wf_id: str) -> None:
         while True:
@@ -205,6 +254,8 @@ class WorkflowEngine:
     def _with_retry(self, wf: dict, step_name: str, fn):
         last = None
         for attempt in range(self.max_retries + 1):
+            if self._is_terminal(wf["id"]):
+                raise WorkflowCancelled(f"{step_name} aborted (workflow is terminal)")
             try:
                 return fn()
             except Exception as exc:  # noqa: BLE001
@@ -245,6 +296,14 @@ class WorkflowEngine:
             wf["goal"], ctx, ticket_text=ticket["content"] if ticket else ""))
         self.db.execute("UPDATE workflows SET plan_json=?, updated_at=? WHERE id=?",
                         (json.dumps(plan), time.time(), wf["id"]))
+        if not plan.get("files_to_change"):
+            # The planner declining to name any file is a planning failure, not
+            # something to march through EDITING/VALIDATING with a no-op plan
+            # (auto-approve flows would otherwise fail much later with a
+            # misleading "no changes were produced by the generator").
+            raise RuntimeError(
+                "planner produced no file changes: "
+                f"{plan.get('summary', 'no reason given')[:500]}")
         self._set_state(wf["id"], WF.PLANNING, WF.AWAITING_PLAN_APPROVAL,
                         f"plan ready: {len(plan.get('files_to_change', []))} file(s), "
                         f"complexity={plan.get('estimated_complexity')}, "
@@ -260,8 +319,40 @@ class WorkflowEngine:
         repo = self.get_repo(wf["repo_id"])
         self.retriever.set_repo_root(wf["repo_id"], repo["local_path"])
         self.executor.prepare(wf["id"], repo["local_path"], wf["branch"])
+        total = len((wf["plan"] or {}).get("files_to_change", []))
+        live = {"files_total": total, "files_done": 0, "files_failed": 0,
+                "active": [], "current_action": "", "durations": [],
+                "started_at": time.time()}
+        with self._live_lock:
+            self._live[wf["id"]] = live
+        file_started: dict[str, float] = {}
+
+        def on_file(info: dict) -> None:
+            # structured per-file feed from the (possibly concurrent)
+            # generator — feeds the live diff view's progress/ETA
+            now = time.time()
+            with self._live_lock:
+                if info["status"] == "generating":
+                    file_started[info["path"]] = now
+                    if info["path"] not in live["active"]:
+                        live["active"].append(info["path"])
+                    live["current_action"] = f"{info['action']} {info['path']}"
+                else:
+                    live["files_done"] += 1
+                    if info["status"] == "failed":
+                        live["files_failed"] += 1
+                    if info["path"] in live["active"]:
+                        live["active"].remove(info["path"])
+                    started = file_started.pop(info["path"], None)
+                    if started is not None:
+                        live["durations"].append(now - started)
+
         results = self.generator.apply_plan(wf["id"], wf["repo_id"], wf["plan"],
-                                            on_progress=lambda d: self._progress(wf["id"], d))
+                                            on_progress=lambda d: self._progress(wf["id"], d),
+                                            should_abort=lambda: self._is_terminal(wf["id"]),
+                                            on_file=on_file)
+        if self._is_terminal(wf["id"]):
+            raise WorkflowCancelled("editing aborted (workflow is terminal)")
         failures = [r for r in results if not r.get("ok")]
         if failures and len(failures) == len(results):
             raise RuntimeError(f"all file generations failed: {failures[:3]}")
@@ -339,6 +430,9 @@ class WorkflowEngine:
             return
         self.db.execute("UPDATE workflows SET state=?, updated_at=? WHERE id=?",
                         (to_state, time.time(), wf_id))
+        if to_state in WF.TERMINAL:
+            with self._live_lock:
+                self._live.pop(wf_id, None)
         self._event(wf_id, from_state, to_state, detail)
         log.info("workflow %s: %s → %s (%s)", wf_id, from_state, to_state, detail,
                  extra={"workflow_id": wf_id})
@@ -349,3 +443,35 @@ class WorkflowEngine:
             "VALUES (?,?,?,?,?)", (wf_id, time.time(), from_state, to_state, detail))
         self.bus.publish("workflow.transition", workflow_id=wf_id,
                          from_state=from_state, to_state=to_state, detail=detail)
+
+
+def parse_unified_diff(diff_text: str, max_lines_per_file: int = 4000) -> list[dict]:
+    """Split `git diff` output into per-file entries for the live diff view:
+    path, status (added/modified/deleted/renamed), +/- counts, raw lines."""
+    files: list[dict] = []
+    cur: dict | None = None
+    for line in diff_text.splitlines():
+        if line.startswith("diff --git"):
+            parts = line.split(" b/", 1)
+            path = parts[1] if len(parts) == 2 else line.split()[-1]
+            cur = {"path": path, "status": "modified", "additions": 0,
+                   "deletions": 0, "lines": [], "truncated": False}
+            files.append(cur)
+            continue
+        if cur is None:
+            continue
+        if line.startswith("new file"):
+            cur["status"] = "added"
+        elif line.startswith("deleted file"):
+            cur["status"] = "deleted"
+        elif line.startswith("rename from"):
+            cur["status"] = "renamed"
+        if line.startswith("+") and not line.startswith("+++"):
+            cur["additions"] += 1
+        elif line.startswith("-") and not line.startswith("---"):
+            cur["deletions"] += 1
+        if len(cur["lines"]) < max_lines_per_file:
+            cur["lines"].append(line)
+        else:
+            cur["truncated"] = True
+    return files

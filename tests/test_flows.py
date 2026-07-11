@@ -292,3 +292,120 @@ def test_flow_api_validation_and_404s(client):
     assert bad.status_code == 422 and "start" in bad.text
     assert client.get("/api/flows/missing").status_code == 404
     assert client.post("/api/flow-runs/missing/approve").status_code == 404
+
+
+def test_cancelling_run_cancels_child_coding_workflow(client, container, indexed_repo, wait_until):
+    """Root-caused user report: cancelling a flow run whose coding_workflow
+    node is mid-flight left the underlying workflow running forever —
+    orphaned, invisible, still burning a real LLM call. Cancelling the run
+    must cancel the child workflow too, and the child must not resurrect
+    once its in-flight step finally returns (mirrors the coding-workflow
+    engine's own cancel/resurrect race protection)."""
+    import threading
+
+    release = threading.Event()
+    entered = threading.Event()
+    real_apply_plan = container.workflows.generator.apply_plan
+
+    def blocking_apply_plan(*args, **kwargs):
+        entered.set()
+        release.wait(timeout=10)
+        return real_apply_plan(*args, **kwargs)
+
+    container.workflows.generator.apply_plan = blocking_apply_plan
+    try:
+        flow = client.post("/api/flows", json={"name": "cancel-me", "nodes": [
+            _n("start", "start"),
+            _n("code", "coding_workflow", repo_id="{{start.repo_id}}",
+               goal="Add a subtract function to math_utils"),
+        ], "edges": [_e("start", "code")]}).json()
+        run = client.post(f"/api/flows/{flow['id']}/run",
+                          json={"inputs": {"repo_id": indexed_repo}}).json()
+
+        assert entered.wait(timeout=10), "coding workflow never reached the edit step"
+        # by the time apply_plan() runs, the workflow's DB row is already
+        # in EDITING (the state transition happens synchronously in
+        # approve_plan, before the background thread calls apply_plan)
+        row = container.workflows.db.query_one(
+            "SELECT id FROM workflows WHERE state='EDITING' ORDER BY created_at DESC LIMIT 1")
+        assert row, "no workflow found in EDITING state"
+        wf_id = row["id"]
+
+        cancelled = client.post(f"/api/flow-runs/{run['id']}/cancel").json()
+        assert cancelled["status"] == "cancelled"
+
+        wf = wait_until(
+            lambda: (w := client.get(f"/api/workflows/{wf_id}").json())["state"] == "CANCELLED" and w,
+            timeout=10)
+        assert wf["state"] == "CANCELLED"
+
+        # let the blocked generation finally return — it must not resurrect
+        # either the workflow or the flow run
+        release.set()
+        import time
+        time.sleep(0.5)
+        assert client.get(f"/api/workflows/{wf_id}").json()["state"] == "CANCELLED"
+        assert client.get(f"/api/flow-runs/{run['id']}").json()["status"] == "cancelled"
+    finally:
+        container.workflows.generator.apply_plan = real_apply_plan
+        release.set()
+
+def test_resume_failed_run_reattaches_child_coding_workflow(client, container, indexed_repo, wait_until):
+    """User report: a coding_workflow node timed out in DRAFTING_PR while its
+    child kept running and parked at AWAITING_PR_APPROVAL — with no way to
+    continue the run. Resuming the failed run must re-execute the failed node,
+    re-attach to the SAME child workflow (its id is persisted into the run
+    context while the node executes), and drive it to completion."""
+    import threading
+
+    release = threading.Event()
+    entered = threading.Event()
+    real_apply_plan = container.workflows.generator.apply_plan
+
+    def blocking_apply_plan(*args, **kwargs):
+        entered.set()
+        release.wait(timeout=30)
+        return real_apply_plan(*args, **kwargs)
+
+    container.workflows.generator.apply_plan = blocking_apply_plan
+    try:
+        flow = client.post("/api/flows", json={"name": "resume-me", "nodes": [
+            _n("start", "start"),
+            _n("code", "coding_workflow", repo_id="{{start.repo_id}}",
+               goal="Add a subtract function to math_utils", timeout_s=1),
+        ], "edges": [_e("start", "code")]}).json()
+        run = client.post(f"/api/flows/{flow['id']}/run",
+                          json={"inputs": {"repo_id": indexed_repo}}).json()
+
+        failed = _wait_run(client, wait_until, run["id"], statuses=("failed",), timeout=30)
+        assert "timed out" in failed["error"]
+        # the child workflow id is visible in the run context even though the
+        # node never finished — recorded at creation for the monitor/resume
+        wf_id = failed["context"]["code"]["workflow_id"]
+        assert wf_id
+        assert failed["node_states"]["code"]["status"] == "failed"
+
+        release.set()   # let the child's blocked edit step finish
+        resumed = client.post(f"/api/flow-runs/{run['id']}/resume").json()
+        assert resumed["status"] == "running"
+        assert resumed["error"] == ""
+        done = _wait_run(client, wait_until, run["id"], timeout=60)
+        assert done["context"]["code"]["workflow_id"] == wf_id, \
+            "resume must re-attach to the same child workflow, not start a new one"
+        assert client.get(f"/api/workflows/{wf_id}").json()["state"] == "COMPLETED"
+    finally:
+        container.workflows.generator.apply_plan = real_apply_plan
+        release.set()
+
+    # only failed runs can be resumed
+    assert client.post(f"/api/flow-runs/{run['id']}/resume").status_code == 409
+    assert client.post("/api/flow-runs/missing/resume").status_code == 404
+
+
+def test_context_fields_removed_from_node_palette(client):
+    """Per-node context config left the palette — context is attached through
+    the flow's Context section; old saved flows with inline sources still run."""
+    types = {t["type"]: t for t in client.get("/api/flows/node-types").json()}
+    for ntype in ("coding_workflow", "context_gather"):
+        names = {f["name"] for f in types[ntype]["fields"]}
+        assert "sources" not in names and "context_config_id" not in names, ntype

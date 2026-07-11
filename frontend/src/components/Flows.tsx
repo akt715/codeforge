@@ -230,6 +230,17 @@ function FlowList({ onEdit, onRun, onWorkflow }: {
               <span className="row">
                 <span className="small muted">{r.nodes_done}/{r.nodes_total} nodes</span>
                 <span className={`badge ${statusBadge[r.status] ?? ""}`}>{r.status}</span>
+                {r.status === "failed" && (
+                  <button className="ghost" title="resume from the failed step"
+                    onClick={async (e) => {
+                      e.stopPropagation();
+                      try {
+                        await api.post(`/api/flow-runs/${r.id}/resume`);
+                        toast("Run resumed from the failed step", "success");
+                        onRun(r.id);
+                      } catch (err) { toast(err, "error"); }
+                    }}><Icon name="play" /></button>
+                )}
                 {["completed", "failed", "rejected", "cancelled"].includes(r.status) && (
                   <button className="ghost" title="restart with the same inputs"
                     onClick={async (e) => {
@@ -1340,6 +1351,7 @@ function describeEvent(e: BusEvent, runId: string, startedAt: number): ActivityL
   if (e.topic.startsWith("flow.")) {
     if (e.run_id !== runId) return null;
     if (e.topic === "flow.started") return line("info", `run started — ${e.flow_name ?? ""}`);
+    if (e.topic === "flow.resumed") return line("info", "run resumed from the failed step");
     if (e.topic === "flow.node.started") return line("info", `${e.node_id} started (${e.type})`);
     if (e.topic === "flow.node.finished")
       return line("ok", `${e.node_id} ${e.status ?? "done"}${e.detail ? ` — ${e.detail}` : ""}`);
@@ -1505,6 +1517,50 @@ function RunTraceCard({ runId, status }: { runId: string; status: string }) {
   );
 }
 
+/* Surfaces a running coding_workflow node's approval gate at the top of the
+   run monitor, so gates are approvable without hunting for the node. The
+   child workflow id lands in the run context as soon as the node creates it. */
+function ChildGateBanner({ workflowId, onReview }: {
+  workflowId: string; onReview: () => void;
+}) {
+  const [wf, setWf] = useState<Workflow | null>(null);
+
+  useEffect(() => {
+    const load = () =>
+      api.get<Workflow>(`/api/workflows/${workflowId}`).then(setWf).catch(() => {});
+    load();
+    const t = setInterval(load, 1500);
+    return () => clearInterval(t);
+  }, [workflowId]);
+
+  if (!wf || !wf.state.startsWith("AWAITING")) return null;
+  const gate = wf.state === "AWAITING_PLAN_APPROVAL"
+    ? { label: "implementation plan", action: "approve-plan" }
+    : wf.state === "AWAITING_DIFF_APPROVAL"
+      ? { label: "generated diff", action: "approve-diff" }
+      : { label: "pull request", action: "approve-pr" };
+  return (
+    <div className="callout warn">
+      <strong>Approval needed — {gate.label}</strong>
+      <div className="small" style={{ margin: "4px 0" }}>
+        coding workflow: {wf.goal.slice(0, 120)}</div>
+      <div className="row">
+        <button className="success"
+          onClick={() => api.post(`/api/workflows/${wf.id}/${gate.action}`)
+            .then(() => toast(`${gate.label} approved`, "success"))
+            .catch((e) => toast(e, "error"))}>
+          <Icon name="check" /> Approve</button>
+        <button className="danger" onClick={() => {
+          const reason = prompt("Why reject?") ?? "";
+          api.post(`/api/workflows/${wf.id}/reject`, { reason })
+            .catch((e) => toast(e, "error"));
+        }}>Reject</button>
+        <button className="ghost" onClick={onReview}>Review details</button>
+      </div>
+    </div>
+  );
+}
+
 function RunMonitor({ runId, nodeTypes, onBack, onRun }: {
   runId: string; nodeTypes: NodeType[]; onBack: () => void;
   onRun: (runId: string) => void;
@@ -1512,15 +1568,28 @@ function RunMonitor({ runId, nodeTypes, onBack, onRun }: {
   const [run, setRun] = useState<FlowRun | null>(null);
   const [selected, setSelected] = useState<string[]>([]);
   const [note, setNote] = useState("");
+  // bumped when the run is resumed so polling restarts after it stopped
+  // on the terminal (failed) status
+  const [pollEpoch, setPollEpoch] = useState(0);
   const nodeMeta = useMemo(() => metaFor(nodeTypes), [nodeTypes]);
 
   useEffect(() => {
+    let t: ReturnType<typeof setInterval> | null = null;
     const load = () =>
-      api.get<FlowRun>(`/api/flow-runs/${runId}`).then(setRun).catch(() => {});
+      api.get<FlowRun>(`/api/flow-runs/${runId}`).then((r) => {
+        setRun(r);
+        // Stop polling once the run reaches a terminal status — otherwise
+        // this hits the API forever for as long as the tab stays open on
+        // a finished run.
+        if (["completed", "failed", "rejected", "cancelled"].includes(r.status) && t) {
+          clearInterval(t);
+          t = null;
+        }
+      }).catch(() => {});
     load();
-    const t = setInterval(load, 1000);
-    return () => clearInterval(t);
-  }, [runId]);
+    t = setInterval(load, 1000);
+    return () => { if (t) clearInterval(t); };
+  }, [runId, pollEpoch]);
 
   if (!run) {
     return <div><Skeleton h={30} w={340} /><div style={{ marginTop: 12 }}>
@@ -1547,18 +1616,41 @@ function RunMonitor({ runId, nodeTypes, onBack, onRun }: {
               .then(() => toast("Run cancelled")).catch((e) => toast(e, "error"))}>
             Cancel</button>
         ) : (
-          <button onClick={async () => {
-            try {
-              const r = await api.post<FlowRun>(`/api/flows/${run.flow_id}/run`,
-                { inputs: run.inputs });
-              toast("Run restarted with the same inputs", "success");
-              onRun(r.id);
-            } catch (e) { toast(e, "error"); }
-          }}><Icon name="redo" /> Restart</button>
+          <>
+            {run.status === "failed" && (
+              <button className="primary" title="re-run the failed node, keeping every completed step"
+                onClick={async () => {
+                  try {
+                    await api.post(`/api/flow-runs/${runId}/resume`);
+                    toast("Run resumed from the failed step", "success");
+                    setPollEpoch((e) => e + 1);
+                  } catch (e) { toast(e, "error"); }
+                }}><Icon name="play" /> Resume</button>
+            )}
+            <button onClick={async () => {
+              try {
+                const r = await api.post<FlowRun>(`/api/flows/${run.flow_id}/run`,
+                  { inputs: run.inputs });
+                toast("Run restarted with the same inputs", "success");
+                onRun(r.id);
+              } catch (e) { toast(e, "error"); }
+            }}><Icon name="redo" /> Restart</button>
+          </>
         )}
       </div>
 
       {run.error && <div className="callout err">{run.error}</div>}
+
+      {run.status === "running" && (() => {
+        // a coding_workflow node mid-execution: its child workflow id is in
+        // the run context — surface the child's approval gates up here
+        const nid = Object.keys(run.node_states).find((k) =>
+          run.node_states[k]?.status === "running"
+          && typeof run.context[k]?.workflow_id === "string");
+        return nid ? <ChildGateBanner
+          workflowId={run.context[nid].workflow_id as string}
+          onReview={() => setSelected([nid])} /> : null;
+      })()}
 
       {run.status === "waiting_approval" && run.waiting && (
         <div className="callout warn">
