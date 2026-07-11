@@ -458,3 +458,42 @@ def test_connector_catalog_lists_phase4_connectors(client):
     pat = next(f for f in catalog["azure_boards"]["config"]
                if f["setting"] == "azure_boards_pat")
     assert pat["secret"] is True and set(pat) == {"setting", "secret", "required", "set"}
+
+
+def test_ci_trigger_repo_falls_back_to_start_input_and_flow_context(client, container,
+                                                                     indexed_repo, wait_until):
+    """ci_trigger/ci_wait's Repository field claimed the same 'blank uses
+    start.repo_id or the flow's Context section' fallback that code_search
+    and coding_workflow already have — it wasn't actually wired to it.
+    A GitHub Actions run keyed off {{start.repo_id}} must not force the user
+    to repeat the repo in the node when it's already the run input."""
+    seen_urls = []
+
+    class FakeCICD:
+        name = "github_actions"
+
+        def trigger(self, pipeline, ref="", inputs=None, repo_url=""):
+            seen_urls.append(repo_url)
+            return {"run_id": "1", "url": "", "status": "completed"}
+
+        def run_status(self, run_id, repo_url=""):
+            seen_urls.append(repo_url)
+            return {"run_id": run_id, "status": "completed", "url": "", "result": "success"}
+
+    container.cicd = FakeCICD()
+    container.db.execute("UPDATE repos SET url=? WHERE id=?",
+                         ("https://github.com/acme/demo.git", indexed_repo))
+
+    flow = client.post("/api/flows", json={
+        "name": "ci-no-repeat", "nodes": [
+            _n("s", "start"),
+            _n("ci", "ci_trigger", pipeline="ci.yml"),          # no repo_id set
+            _n("wait", "ci_wait", run_id="{{ci.run_id}}", interval_s=0.01),  # no repo_id set
+            _n("e", "end", output="{{wait.result}}")],
+        "edges": [_e("s", "ci"), _e("ci", "wait"), _e("wait", "e")]}).json()
+
+    run = client.post(f"/api/flows/{flow['id']}/run",
+                      json={"inputs": {"repo_id": indexed_repo}}).json()
+    done = _wait_run(client, wait_until, run["id"])
+    assert done["status"] == "completed", done.get("error")
+    assert seen_urls and all(u == "https://github.com/acme/demo.git" for u in seen_urls)

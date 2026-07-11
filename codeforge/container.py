@@ -106,8 +106,17 @@ class Container:
             max_retries=self.settings.max_generation_retries,
         )
         self.prompts = PromptLibrary(self.storage.store("prompts"), llm=self.llm)
-        self.chat = ConversationManager(self.db, self._chat_llm(), self.retriever,
-                                        self.graph, bus=self.bus, knowledge=self.knowledge)
+        self.chat = ConversationManager(
+            self.db, self._chat_llm(), self.retriever, self.graph,
+            bus=self.bus, knowledge=self.knowledge,
+            # getters (not direct refs) + the same policy gate the flow
+            # engine uses: a reconfigure/policy change takes effect on the
+            # next chat turn without restarting the process.
+            get_github=lambda: self._allowed(self.github_browser),
+            get_tracker=lambda: self._allowed(self.issue_tracker),
+            get_doc_connectors=lambda: [d for d in self.doc_connectors
+                                        if self.policies.connector_allowed(d.name)],
+            resolver=self.resolver, get_repo=self.pipeline.get_repo)
         self.agent_profiles = AgentProfiles(self.storage.store("agents"))
         self.specialists = SpecialistAgent(self.llm, prompts=self.prompts,
                                            settings=self.settings,

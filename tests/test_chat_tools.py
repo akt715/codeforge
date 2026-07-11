@@ -1,0 +1,132 @@
+"""Agent Chat's connector tool loop: GitHub / Jira-Linear / Confluence-Notion
+access from the chat conversation, gated by whichever connectors are actually
+configured (and allowed by org policy) — same access flow nodes already had,
+now available conversationally without needing a flow."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+
+def test_system_prompt_only_advertises_configured_connectors(container):
+    chat = container.chat
+    # nothing configured by default in tests
+    assert "github_issues" not in chat._system_prompt()
+    assert "ticket_fetch" not in chat._system_prompt()
+    assert "confluence_search" not in chat._system_prompt()
+
+    class FakeGitHub:
+        name = "github"
+
+        def list_issues(self, *a, **kw):
+            return []
+
+    chat.get_github = lambda: FakeGitHub()
+    prompt = chat._system_prompt()
+    assert "github_issues" in prompt and "github_issue:" in prompt and "github_prs" in prompt
+    assert "ticket_fetch" not in prompt
+
+
+def test_github_tools_resolve_repo_and_call_provider(container, indexed_repo):
+    chat = container.chat
+    container.db.execute("UPDATE repos SET url=? WHERE id=?",
+                         ("https://github.com/acme/demo.git", indexed_repo))
+
+    calls = []
+
+    class FakeGitHub:
+        def list_issues(self, url, state="open", labels="", limit=20):
+            calls.append(("list_issues", url, state))
+            return [{"number": 7, "title": "bug"}]
+
+        def get_issue(self, url, number):
+            calls.append(("get_issue", url, number))
+            return {"number": number, "title": "bug", "description": "d"}
+
+        def list_pull_requests(self, url, state="open", limit=20):
+            calls.append(("list_pull_requests", url, state))
+            return [{"number": 3, "title": "pr"}]
+
+    chat.get_github = lambda: FakeGitHub()
+
+    # repo resolves from an explicit args.repo (id, name, or URL) — the
+    # conversation need not have a repo attached at all
+    out = chat._run_tool(None, {"tool": "github_issues",
+                                "args": {"repo": indexed_repo, "state": "open"}})
+    assert json.loads(out) == [{"number": 7, "title": "bug"}]
+
+    out = chat._run_tool(None, {"tool": "github_issue",
+                                "args": {"repo": indexed_repo, "number": 7}})
+    assert json.loads(out)["title"] == "bug"
+
+    out = chat._run_tool(None, {"tool": "github_prs",
+                                "args": {"repo": indexed_repo}})
+    assert json.loads(out) == [{"number": 3, "title": "pr"}]
+
+    # repo also falls back to the conversation's own repo when args.repo is absent
+    out = chat._run_tool(indexed_repo, {"tool": "github_issues", "args": {}})
+    assert json.loads(out) == [{"number": 7, "title": "bug"}]
+
+    assert all(u == "https://github.com/acme/demo.git" for _, u, *_ in calls)
+
+
+def test_github_tool_without_configured_connector_reports_clearly(container):
+    chat = container.chat
+    chat.get_github = lambda: None
+    out = chat._run_tool(None, {"tool": "github_issues", "args": {"repo": "x"}})
+    assert "not configured" in out or "is not configured" in out
+
+
+def test_ticket_fetch_tool_uses_issue_tracker(container):
+    chat = container.chat
+
+    class FakeTracker:
+        def get_issue(self, key):
+            assert key == "ABC-123"
+            return {"key": key, "title": "Fix the thing"}
+
+    chat.get_tracker = lambda: FakeTracker()
+    out = chat._run_tool(None, {"tool": "ticket_fetch", "args": {"key": "ABC-123"}})
+    assert json.loads(out)["title"] == "Fix the thing"
+
+    chat.get_tracker = lambda: None
+    out = chat._run_tool(None, {"tool": "ticket_fetch", "args": {"key": "ABC-123"}})
+    assert "no issue tracker configured" in out
+
+
+def test_confluence_search_tool_searches_fetched_pages(container):
+    chat = container.chat
+
+    class FakeConfluence:
+        def fetch(self, limit=50, **kw):
+            return [{"title": "Deploy runbook", "content": "Restart the service via systemctl",
+                     "url": "https://wiki/deploy"},
+                    {"title": "Onboarding", "content": "Welcome to the team", "url": ""}]
+
+    chat.get_doc_connectors = lambda: [FakeConfluence()]
+    out = chat._run_tool(None, {"tool": "confluence_search", "args": {"query": "restart"}})
+    hits = json.loads(out)
+    assert len(hits) == 1 and hits[0]["title"] == "Deploy runbook"
+
+    out = chat._run_tool(None, {"tool": "confluence_search", "args": {"query": "nothing-matches"}})
+    assert out == "no matching pages found"
+
+    chat.get_doc_connectors = lambda: []
+    out = chat._run_tool(None, {"tool": "confluence_search", "args": {"query": "x"}})
+    assert "no document connector configured" in out
+
+
+def test_resolve_repo_requires_a_repo(container):
+    chat = container.chat
+    with pytest.raises(ValueError, match="no repository"):
+        chat._resolve_repo({}, None)
+
+
+def test_container_wires_policy_gated_connectors_into_chat(container):
+    """Regression: chat must see the SAME policy-filtered connectors as the
+    flow engine (disabling a connector in org policy must also hide it from
+    chat), not a raw unfiltered reference."""
+    assert container.chat.get_github() is container._allowed(container.github_browser)
+    assert container.chat.get_tracker() is container._allowed(container.issue_tracker)

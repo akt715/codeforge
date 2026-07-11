@@ -30,17 +30,26 @@ You may request ONE tool call per turn by replying with ONLY:
 # actually configured — a tool CodeForge can't run must not appear as an
 # option, or the model will "helpfully" call it and get a config-missing error.
 CONNECTOR_TOOL_HELP = {
-    "github_issues": '- github_issues: {{"repo": "...", "state": "open"}}   '
+    "github_issues": '- github_issues: {"repo": "...", "state": "open"}   '
                      "→ list GitHub issues on a repo (id, name, or URL)\n",
-    "github_issue": '- github_issue: {{"repo": "...", "number": 42}}        '
+    "github_issue": '- github_issue: {"repo": "...", "number": 42}        '
                     "→ fetch one GitHub issue's title/description\n",
-    "github_prs": '- github_prs: {{"repo": "...", "state": "open"}}       '
+    "github_prs": '- github_prs: {"repo": "...", "state": "open"}       '
                   "→ list GitHub pull requests on a repo\n",
-    "ticket_fetch": '- ticket_fetch: {{"key": "ABC-123"}}                    '
+    "ticket_fetch": '- ticket_fetch: {"key": "ABC-123"}                    '
                     "→ fetch an issue from Jira/Linear/the configured tracker\n",
-    "confluence_search": '- confluence_search: {{"query": "..."}}               '
+    "confluence_search": '- confluence_search: {"query": "..."}               '
                          "→ search fetched Confluence/Notion pages by title/text\n",
 }
+
+
+def _arg_hint(args: dict) -> str:
+    """Short human-readable summary of a tool call's args for the live
+    progress feed — first non-empty field in priority order."""
+    for key in ("query", "path", "node_id", "repo", "key", "number"):
+        if args.get(key):
+            return str(args[key])[:60]
+    return ""
 
 
 class ConversationManager:
@@ -76,7 +85,7 @@ class ConversationManager:
             help_lines += CONNECTOR_TOOL_HELP["ticket_fetch"]
         if self.get_doc_connectors():
             help_lines += CONNECTOR_TOOL_HELP["confluence_search"]
-        return CHAT_SYSTEM.format(connected_tools=help_lines)
+        return CHAT_SYSTEM.replace("{connected_tools}", help_lines)
 
     def _progress(self, conversation_id: str, detail: str) -> None:
         """Live 'what am I doing' feed for the UI (chat.progress events)."""
@@ -143,8 +152,9 @@ class ConversationManager:
     def send(self, conversation_id: str, text: str, repo_id: str | None = None) -> dict:
         repo_id, messages = self._prepare(conversation_id, text, repo_id)
         self._progress(conversation_id, "asking the model…")
-        reply = self.llm.complete(CHAT_SYSTEM, messages, max_tokens=4000)
-        reply = self._maybe_run_tool(conversation_id, repo_id, messages, reply)
+        system = self._system_prompt()
+        reply = self.llm.complete(system, messages, max_tokens=4000)
+        reply = self._maybe_run_tool(conversation_id, repo_id, messages, reply, system)
         self._save(conversation_id, "assistant", reply)
         return {"conversation_id": conversation_id, "reply": reply}
 
@@ -159,13 +169,14 @@ class ConversationManager:
         forwarded live as the model produces them.
         """
         repo_id, messages = self._prepare(conversation_id, text, repo_id)
+        system = self._system_prompt()
         reply = ""
         for step in range(4):  # 1 initial turn + up to 3 tool round-trips
             self._progress(conversation_id, "asking the model…")
             chunks: list[str] = []
             pending = ""
             is_tool_call: bool | None = None
-            for chunk in self.llm.stream(CHAT_SYSTEM, messages, max_tokens=4000):
+            for chunk in self.llm.stream(system, messages, max_tokens=4000):
                 chunks.append(chunk)
                 if is_tool_call is None:
                     pending += chunk
@@ -187,10 +198,10 @@ class ConversationManager:
             if is_tool_call and call is None:
                 yield reply
                 break
-            if call is None or not repo_id:
+            if call is None:
                 break
             args = call.get("args", {})
-            arg_hint = str(args.get("query") or args.get("path") or args.get("node_id") or "")[:60]
+            arg_hint = _arg_hint(args)
             self._progress(conversation_id, f"running tool {call['tool']}({arg_hint})…")
             result = self._run_tool(repo_id, call)
             messages = messages + [
@@ -201,13 +212,14 @@ class ConversationManager:
         self._save(conversation_id, "assistant", reply)
 
     def _maybe_run_tool(self, conversation_id: str, repo_id: str | None,
-                        messages: list[dict], reply: str, max_steps: int = 3) -> str:
+                        messages: list[dict], reply: str, system: str,
+                        max_steps: int = 3) -> str:
         for _ in range(max_steps):
             call = self._parse_tool_call(reply)
-            if call is None or not repo_id:
+            if call is None:
                 return reply
             args = call.get("args", {})
-            arg_hint = str(args.get("query") or args.get("path") or args.get("node_id") or "")[:60]
+            arg_hint = _arg_hint(args)
             self._progress(conversation_id, f"running tool {call['tool']}({arg_hint})…")
             result = self._run_tool(repo_id, call)
             messages = messages + [
@@ -215,7 +227,7 @@ class ConversationManager:
                 {"role": "user", "content": f"TOOL RESULT:\n{result[:8000]}\n\nNow answer the user."},
             ]
             self._progress(conversation_id, "asking the model…")
-            reply = self.llm.complete(CHAT_SYSTEM, messages, max_tokens=4000)
+            reply = self.llm.complete(system, messages, max_tokens=4000)
         return reply
 
     @staticmethod
@@ -229,13 +241,33 @@ class ConversationManager:
         except ValueError:
             return None
 
-    def _run_tool(self, repo_id: str, call: dict) -> str:
+    def _resolve_repo(self, args: dict, repo_id: str | None) -> tuple[dict, str]:
+        """Repo dict + remote URL for a connector tool call: an explicit
+        args['repo'] wins (id, name, or pasted URL); otherwise fall back to
+        the conversation's repo, same "don't repeat what's already known"
+        pattern the flow shapes use for their Repository field."""
+        ref = str(args.get("repo") or repo_id or "").strip()
+        if not ref:
+            raise ValueError("no repository — pass args.repo or attach one to the conversation")
+        repo = self.resolver.repo_reference(ref) if self.resolver is not None else None
+        if repo is None and self.get_repo is not None:
+            repo = self.get_repo(ref)
+        if not repo or not repo.get("url"):
+            raise ValueError(f"repository {ref!r} has no remote URL")
+        return repo, repo["url"]
+
+    def _run_tool(self, repo_id: str | None, call: dict) -> str:
         args = call.get("args", {})
+        tool = call["tool"]
         try:
-            if call["tool"] == "search_code":
+            if tool == "search_code":
+                if not repo_id:
+                    return "error: no repository attached to this conversation"
                 ctx = self.retriever.retrieve(repo_id, str(args.get("query", "")), k=6)
                 return ctx.as_prompt(max_chars=8000)
-            if call["tool"] == "read_file":
+            if tool == "read_file":
+                if not repo_id:
+                    return "error: no repository attached to this conversation"
                 root = self.retriever._roots.get(repo_id)
                 if not root:
                     return "error: repo root unknown"
@@ -244,10 +276,54 @@ class ConversationManager:
                 start, end = int(args.get("start", 1)), int(args.get("end", 200))
                 body = "\n".join(f"{i+1}: {l}" for i, l in enumerate(lines[start-1:end], start-1))
                 return f"{args['path']}:\n{body}"
-            if call["tool"] == "neighbors":
+            if tool == "neighbors":
+                if not repo_id:
+                    return "error: no repository attached to this conversation"
                 adj = self.graph.neighbors(str(args.get("node_id", "")), limit=30)
                 return json.dumps([{"name": a["node"].qualified_name, "kind": a["node"].kind,
                                     "edge": a["edge_kind"], "dir": a["direction"]} for a in adj])
+            if tool == "github_issues":
+                gh = self.get_github()
+                if gh is None:
+                    return "error: GitHub is not configured (Settings → Connectors)"
+                _, url = self._resolve_repo(args, repo_id)
+                issues = gh.list_issues(url, state=str(args.get("state") or "open"),
+                                        labels=str(args.get("labels") or ""),
+                                        limit=int(args.get("limit") or 20))
+                return json.dumps(issues[:20])
+            if tool == "github_issue":
+                gh = self.get_github()
+                if gh is None:
+                    return "error: GitHub is not configured (Settings → Connectors)"
+                _, url = self._resolve_repo(args, repo_id)
+                return json.dumps(gh.get_issue(url, int(args["number"])))
+            if tool == "github_prs":
+                gh = self.get_github()
+                if gh is None:
+                    return "error: GitHub is not configured (Settings → Connectors)"
+                _, url = self._resolve_repo(args, repo_id)
+                prs = gh.list_pull_requests(url, state=str(args.get("state") or "open"),
+                                            limit=int(args.get("limit") or 20))
+                return json.dumps(prs[:20])
+            if tool == "ticket_fetch":
+                tracker = self.get_tracker()
+                if tracker is None:
+                    return "error: no issue tracker configured (Settings → Connectors)"
+                return json.dumps(tracker.get_issue(str(args["key"])))
+            if tool == "confluence_search":
+                connectors = self.get_doc_connectors()
+                if not connectors:
+                    return "error: no document connector configured (Settings → Connectors)"
+                query = str(args.get("query", "")).lower()
+                hits = []
+                for c in connectors:
+                    for page in c.fetch(limit=50):
+                        if query in page["title"].lower() or query in page["content"].lower():
+                            hits.append({"title": page["title"], "url": page.get("url", ""),
+                                        "excerpt": page["content"][:800]})
+                        if len(hits) >= 8:
+                            break
+                return json.dumps(hits) if hits else "no matching pages found"
         except Exception as exc:  # noqa: BLE001 — tool errors go back to the model
             return f"tool error: {exc}"
         return "unknown tool"
