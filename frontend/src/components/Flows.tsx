@@ -32,7 +32,7 @@ const TYPE_ICONS: Record<string, string> = {
 
 const statusBadge: Record<string, string> = {
   completed: "green", running: "blue", waiting_approval: "yellow",
-  failed: "red", rejected: "red", cancelled: "",
+  paused: "yellow", failed: "red", rejected: "red", cancelled: "",
 };
 
 const JSON_FIELDS = new Set(["sources", "variables", "payload"]);
@@ -230,13 +230,15 @@ function FlowList({ onEdit, onRun, onWorkflow }: {
               <span className="row">
                 <span className="small muted">{r.nodes_done}/{r.nodes_total} nodes</span>
                 <span className={`badge ${statusBadge[r.status] ?? ""}`}>{r.status}</span>
-                {r.status === "failed" && (
-                  <button className="ghost" title="resume from the failed step"
+                {["failed", "paused"].includes(r.status) && (
+                  <button className="ghost"
+                    title={r.status === "paused" ? "resume the paused run"
+                                                 : "resume from the failed step"}
                     onClick={async (e) => {
                       e.stopPropagation();
                       try {
                         await api.post(`/api/flow-runs/${r.id}/resume`);
-                        toast("Run resumed from the failed step", "success");
+                        toast("Run resumed", "success");
                         onRun(r.id);
                       } catch (err) { toast(err, "error"); }
                     }}><Icon name="play" /></button>
@@ -1351,7 +1353,10 @@ function describeEvent(e: BusEvent, runId: string, startedAt: number): ActivityL
   if (e.topic.startsWith("flow.")) {
     if (e.run_id !== runId) return null;
     if (e.topic === "flow.started") return line("info", `run started — ${e.flow_name ?? ""}`);
-    if (e.topic === "flow.resumed") return line("info", "run resumed from the failed step");
+    if (e.topic === "flow.resumed") return line("info", "run resumed");
+    if (e.topic === "flow.paused") return line("warn", "run paused — will stop at the next step boundary");
+    if (e.topic === "flow.node.retry")
+      return line("warn", `${e.node_id} failed (attempt ${e.attempt}/${e.max_attempts}) — retrying${e.error ? `: ${e.error}` : ""}`);
     if (e.topic === "flow.node.started") return line("info", `${e.node_id} started (${e.type})`);
     if (e.topic === "flow.node.finished")
       return line("ok", `${e.node_id} ${e.status ?? "done"}${e.detail ? ` — ${e.detail}` : ""}`);
@@ -1611,10 +1616,29 @@ function RunMonitor({ runId, nodeTypes, onBack, onRun }: {
         <span className={`badge ${statusBadge[run.status] ?? ""}`}>{run.status}</span>
         <span style={{ flex: 1 }} />
         {!["completed", "failed", "rejected", "cancelled"].includes(run.status) ? (
-          <button className="danger"
-            onClick={() => api.post(`/api/flow-runs/${runId}/cancel`)
-              .then(() => toast("Run cancelled")).catch((e) => toast(e, "error"))}>
-            Cancel</button>
+          <>
+            {run.status === "running" && (
+              <button title="stop at the next step boundary — the step in flight finishes and checkpoints first"
+                onClick={() => api.post(`/api/flow-runs/${runId}/pause`)
+                  .then(() => toast("Run will pause at the next step boundary"))
+                  .catch((e) => toast(e, "error"))}>
+                <Icon name="pause" /> Pause</button>
+            )}
+            {run.status === "paused" && (
+              <button className="primary" title="continue from where the run stopped"
+                onClick={async () => {
+                  try {
+                    await api.post(`/api/flow-runs/${runId}/resume`);
+                    toast("Run resumed", "success");
+                    setPollEpoch((e) => e + 1);
+                  } catch (e) { toast(e, "error"); }
+                }}><Icon name="play" /> Resume</button>
+            )}
+            <button className="danger"
+              onClick={() => api.post(`/api/flow-runs/${runId}/cancel`)
+                .then(() => toast("Run cancelled")).catch((e) => toast(e, "error"))}>
+              Cancel</button>
+          </>
         ) : (
           <>
             {run.status === "failed" && (

@@ -129,6 +129,7 @@ export interface BusEvent {
   run_id?: string; node_id?: string; type?: string; status?: string; error?: string;
   message?: string; detail?: string; flow_name?: string;
   workflow_id?: string; gate?: string; from_state?: string; to_state?: string;
+  attempt?: number; max_attempts?: number;
 }
 
 export interface Snippet {

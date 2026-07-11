@@ -207,15 +207,30 @@ class FlowRunner:
                                   child, run_id)
         return run
 
-    def resume(self, run_id: str) -> dict:
-        """Resume a failed run from the node it failed on. Completed nodes keep
-        their outputs; the failed node re-executes. A coding_workflow node
-        whose child is still alive (e.g. parked at an approval gate after the
-        node timed out) re-attaches to it instead of starting over."""
+    def pause(self, run_id: str) -> dict:
+        """Pause a running run at the next node boundary. A node already in
+        flight finishes and checkpoints its output (the CLI/LLM call cannot be
+        interrupted mid-turn); the run then stops instead of advancing.
+        Approval waits can't be paused — they're already stopped."""
         run = self.get(run_id)
-        if run["status"] != "failed":
-            raise ValueError(f"run is {run['status']} — only failed runs can be resumed")
-        if run["position"] < len(run["order"]):
+        if run["status"] != "running":
+            raise ValueError(f"run is {run['status']} — only running runs can be paused")
+        run["status"] = "paused"
+        self.store.put(RUNS, run_id, run)
+        self.bus.publish("flow.paused", run_id=run_id, flow_id=run["flow_id"])
+        return run
+
+    def resume(self, run_id: str) -> dict:
+        """Resume a paused run from where it stopped, or a failed run from the
+        node it failed on. Completed nodes keep their outputs; a failed node
+        re-executes. A coding_workflow node whose child is still alive (e.g.
+        parked at an approval gate after the node timed out) re-attaches to it
+        instead of starting over."""
+        run = self.get(run_id)
+        if run["status"] not in ("failed", "paused"):
+            raise ValueError(f"run is {run['status']} — only failed or paused "
+                             "runs can be resumed")
+        if run["status"] == "failed" and run["position"] < len(run["order"]):
             node_id = run["order"][run["position"]]
             run["node_states"][node_id] = {"status": "pending"}
         run["status"] = "running"
@@ -315,6 +330,13 @@ class FlowRunner:
                                  node_id=node_id, message=message)
                 return
 
+            # engine-level reliability knobs, read from the raw config (they
+            # are not templates): retry a transient node failure in place
+            # before failing the whole run.
+            raw_config = node_def.get("config", {})
+            max_attempts = 1 + max(0, int(raw_config.get("retries") or 0))
+            retry_delay = max(0.0, float(raw_config.get("retry_delay_s") or 5))
+
             run["node_states"][node_id] = {"status": "running", "started_at": time.time()}
             self.store.put(RUNS, run_id, run)
             self.bus.publish("flow.node.started", run_id=run_id, node_id=node_id,
@@ -324,24 +346,49 @@ class FlowRunner:
             ctx_token = usage_ctx.set_context(f"flow:{run_id}:{node_id}")
             run_token = _current_run_id.set(run_id)
             sink_token = _child_sink.set(self._record_child_workflow)
+            attempt = 0
             try:
-                config = render_value(dict(node_def.get("config", {})), run["context"])
-                output = EXECUTORS[node_def["type"]](config, run["context"],
-                                                     self.services, node_def)
-            except Exception as exc:  # noqa: BLE001 — node failure ends the run
-                METRICS.inc("flow_node_failures_total")
-                run = self.get(run_id)   # a cancel may have landed mid-execution
-                run["node_states"][node_id] = {
-                    "status": "failed", "error": str(exc)[:800],
-                    "duration_ms": round((time.time() - started) * 1000)}
-                if run["status"] == "running":
-                    run["status"] = "failed"
-                    run["error"] = f"node '{node_def.get('label') or node_id}': {str(exc)[:500]}"
-                    run["finished_at"] = time.time()
-                    self.bus.publish("flow.finished", run_id=run_id, status="failed",
-                                     node_id=node_id, error=str(exc)[:300])
-                self.store.put(RUNS, run_id, run)
-                return
+                while True:
+                    attempt += 1
+                    try:
+                        config = render_value(dict(node_def.get("config", {})),
+                                              run["context"])
+                        output = EXECUTORS[node_def["type"]](config, run["context"],
+                                                             self.services, node_def)
+                        break
+                    except Exception as exc:  # noqa: BLE001 — retry, then fail the run
+                        METRICS.inc("flow_node_failures_total")
+                        if attempt < max_attempts:
+                            self.bus.publish("flow.node.retry", run_id=run_id,
+                                             node_id=node_id, attempt=attempt,
+                                             max_attempts=max_attempts,
+                                             error=str(exc)[:300])
+                            run = self.get(run_id)
+                            # a cancel/pause during backoff must win
+                            if run["status"] != "running":
+                                run["node_states"][node_id] = {
+                                    "status": "pending", "attempts": attempt}
+                                self.store.put(RUNS, run_id, run)
+                                return
+                            run["node_states"][node_id] = {
+                                "status": "running", "started_at": started,
+                                "attempts": attempt, "last_error": str(exc)[:300]}
+                            self.store.put(RUNS, run_id, run)
+                            time.sleep(retry_delay)
+                            continue
+                        run = self.get(run_id)   # a cancel may have landed mid-execution
+                        run["node_states"][node_id] = {
+                            "status": "failed", "error": str(exc)[:800],
+                            "attempts": attempt,
+                            "duration_ms": round((time.time() - started) * 1000)}
+                        if run["status"] == "running":
+                            run["status"] = "failed"
+                            run["error"] = f"node '{node_def.get('label') or node_id}': {str(exc)[:500]}"
+                            run["finished_at"] = time.time()
+                            self.bus.publish("flow.finished", run_id=run_id, status="failed",
+                                             node_id=node_id, error=str(exc)[:300])
+                        self.store.put(RUNS, run_id, run)
+                        return
             finally:
                 usage_ctx.reset_context(ctx_token)
                 _current_run_id.reset(run_token)
@@ -359,9 +406,14 @@ class FlowRunner:
                 run["context"]["start"] = output
             run["node_states"][node_id] = {
                 "status": "done", "output": output,
-                "duration_ms": round((time.time() - started) * 1000)}
+                "duration_ms": round((time.time() - started) * 1000),
+                **({"attempts": attempt} if attempt > 1 else {})}
             if run["status"] != "running":
-                self.store.put(RUNS, run_id, run)   # keep the terminal status
+                if run["status"] == "paused":
+                    # the node completed and checkpointed — resume must
+                    # continue AFTER it, not re-execute it
+                    run["position"] += 1
+                self.store.put(RUNS, run_id, run)   # keep the terminal/paused status
                 return
             run["position"] += 1
             self.store.put(RUNS, run_id, run)

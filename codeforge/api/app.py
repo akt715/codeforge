@@ -843,11 +843,23 @@ def create_app(container: Container | None = None) -> FastAPI:
         except KeyError as exc:
             raise HTTPException(404, str(exc)) from exc
 
+    @app.post("/api/flow-runs/{run_id}/pause", dependencies=dep)
+    def flow_runs_pause(run_id: str) -> dict:
+        """Pause a running run at the next node boundary; a node already in
+        flight finishes and checkpoints first. Resume continues after it."""
+        try:
+            return c.flow_runs.pause(run_id)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
     @app.post("/api/flow-runs/{run_id}/resume", dependencies=dep)
     def flow_runs_resume(run_id: str) -> dict:
-        """Resume a failed run from the node it failed on — completed nodes
-        keep their outputs; a coding_workflow node re-attaches to its child
-        workflow when that child is still alive."""
+        """Resume a paused run from where it stopped, or a failed run from the
+        node it failed on — completed nodes keep their outputs; a
+        coding_workflow node re-attaches to its child workflow when that
+        child is still alive."""
         try:
             return c.flow_runs.resume(run_id)
         except KeyError as exc:

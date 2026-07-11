@@ -41,10 +41,29 @@ def node(spec: NodeSpec):
     return deco
 
 
+# Reliability knobs the ENGINE honors on any node whose work can transiently
+# fail (network, LLM, CI). Appended in the palette metadata rather than on
+# each NodeSpec so every current and future node in these categories gets
+# them without re-declaring; pure flow-control nodes (condition, transform,
+# delay, gates) have nothing worth retrying.
+_RETRYABLE_CATEGORIES = {"connector", "agent", "knowledge", "code"}
+_RELIABILITY_FIELDS = (
+    field("retries", "Retries",
+          help="re-run this step up to N extra times if it fails "
+               "(0 = fail the run on first error)"),
+    field("retry_delay_s", "Retry delay (s)",
+          help="seconds to wait between attempts (default 5)"),
+)
+
+
 def describe_node_types() -> list[dict]:
     """Palette metadata for the designer UI."""
     return [{"type": s.type, "title": s.title, "category": s.category,
-             "description": s.description, "fields": list(s.fields), "gate": s.gate}
+             "description": s.description,
+             "fields": list(s.fields) + (list(_RELIABILITY_FIELDS)
+                                         if s.category in _RETRYABLE_CATEGORIES
+                                         and not s.gate else []),
+             "gate": s.gate}
             for s in NODE_SPECS.values()]
 
 
