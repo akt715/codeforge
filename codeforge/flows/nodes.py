@@ -614,14 +614,20 @@ def _make_specialist(role: str, title: str, focus: str):
          field("context", "Context", "textarea",
                help="supporting material, e.g. {{scan.context}}"),
          field("instructions", "Extra instructions", "textarea"),
+         field("repo_id", "Repository",
+               help="lets the agent investigate the code with its tools "
+                    "(search/read/graph) — blank uses start.repo_id or the "
+                    "repo in the flow's Context section"),
          *_llm_override_fields()))
 
     @node(spec)
     def _specialist(config, ctx, svc, node_def, _role=role):
+        repo_ref = _node_repo_ref_optional(config, ctx)
         return svc.specialists.run(_role, str(config["subject"]),
                                    context=str(config.get("context", "")),
                                    instructions=str(config.get("instructions", "")),
-                                   llm_overrides=_overrides(config))
+                                   llm_overrides=_overrides(config),
+                                   repo_id=_repo_id(svc, repo_ref) if repo_ref else "")
     return _specialist
 
 

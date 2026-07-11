@@ -34,9 +34,48 @@ ROLES: dict[str, tuple[str, str]] = {
     "database": ("Database Engineer", "schema design, indexes, migrations, query plans"),
     "cloud": ("Cloud Engineer", "IAM, cost, managed services, scalability, resilience"),
     "release": ("Release Manager", "versioning, changelogs, rollout risk, release gating"),
+    "reviewer": ("Code Reviewer",
+                 "correctness, edge cases, readability, maintainability, test coverage"),
+    "docs": ("Documentation Engineer",
+             "developer docs, API references, readmes, docstrings, examples, "
+             "onboarding clarity"),
 }
 
 VERDICTS = ("approve", "concerns", "block", "out_of_domain")
+
+# Which investigation tools each role may use. Tools only appear when their
+# backing service AND (for code tools) a repository are actually available,
+# so the model is never offered a tool that would error on config grounds.
+# Graph traversal goes to the roles whose job is structure/impact analysis;
+# knowledge search to the roles that lean on runbooks/changelogs/org docs.
+ROLE_TOOLS: dict[str, tuple[str, ...]] = {
+    "architect": ("search_code", "read_file", "neighbors"),
+    "reviewer": ("search_code", "read_file", "neighbors"),
+    "performance": ("search_code", "read_file", "neighbors"),
+    "database": ("search_code", "read_file", "neighbors"),
+    "security": ("search_code", "read_file"),
+    "data": ("search_code", "read_file"),
+    "devops": ("search_code", "read_file", "kb_search"),
+    "cloud": ("search_code", "read_file", "kb_search"),
+    "release": ("search_code", "read_file", "kb_search"),
+    "docs": ("search_code", "read_file", "kb_search"),
+}
+
+TOOL_HELP = {
+    "search_code": '- search_code: {"query": "..."}                → semantic search over the attached repository',
+    "read_file": '- read_file: {"path": "...", "start": 1, "end": 200} → read those lines of a repo file',
+    "neighbors": '- neighbors: {"node_id": "pkg.mod.func"}       → code-graph callers/callees/imports of a symbol',
+    "kb_search": '- kb_search: {"query": "..."}                  → search the personal/team/org knowledge base',
+}
+
+SPECIALIST_TOOLS = """
+
+Before answering you may investigate. To call a tool, reply with ONLY:
+{{"tool": "<name>", "args": {{...}}}}
+Available tools:
+{tools}
+You have at most {max_steps} tool calls; after that reply with ONLY the final
+JSON report. Ground findings in what the tools actually returned."""
 
 SPECIALIST_SYSTEM = """TASK:specialist
 You are the {title} on an engineering team. Your specialty: {focus}.
@@ -90,12 +129,16 @@ class AgentProfiles:
 
 class SpecialistAgent:
     def __init__(self, llm: LLMProvider, prompts=None, settings=None,
-                 profiles=None, usage=None):
+                 profiles=None, usage=None, retriever=None, graph=None,
+                 knowledge=None):
         self.llm = llm            # kept current by the container on hot-swap
         self.prompts = prompts    # optional PromptLibrary for per-role overrides
         self.settings = settings  # base Settings for per-agent provider builds
         self.profiles = profiles  # optional AgentProfiles
         self.usage = usage        # optional UsageTracker — meters per-agent builds
+        self.retriever = retriever  # code search + file reads for tool calls
+        self.graph = graph          # code-graph traversal for tool calls
+        self.knowledge = knowledge  # KB search for tool calls
         self._provider_cache: dict[tuple, LLMProvider] = {}
 
     # ---------------- LLM routing ---------------------------------------
@@ -128,9 +171,57 @@ class SpecialistAgent:
         pick up new base settings (keys, bridge URL)."""
         self._provider_cache.clear()
 
+    # ---------------- tools ----------------------------------------------
+    def _available_tools(self, role: str, repo_id: str) -> list[str]:
+        """The role's granted tools, filtered to what can actually run."""
+        tools = []
+        for name in ROLE_TOOLS.get(role, ()):
+            if name in ("search_code", "read_file"):
+                if repo_id and self.retriever is not None:
+                    tools.append(name)
+            elif name == "neighbors":
+                if repo_id and self.graph is not None:
+                    tools.append(name)
+            elif name == "kb_search":
+                if self.knowledge is not None:
+                    tools.append(name)
+        return tools
+
+    def _run_tool(self, repo_id: str, call: dict) -> str:
+        import json as _json
+        args = call.get("args") or {}
+        try:
+            if call["tool"] == "search_code":
+                ctx = self.retriever.retrieve(repo_id, str(args.get("query", "")), k=6)
+                return ctx.as_prompt(max_chars=6000)
+            if call["tool"] == "read_file":
+                root = self.retriever._roots.get(repo_id)
+                if not root:
+                    return "error: repo root unknown"
+                root = root.resolve()
+                path = (root / str(args.get("path", ""))).resolve()
+                if not path.is_relative_to(root):
+                    return "error: path escapes the repository"
+                lines = path.read_text(errors="replace").splitlines()
+                start, end = int(args.get("start", 1)), int(args.get("end", 200))
+                return "\n".join(f"{i+1}: {l}" for i, l in
+                                 enumerate(lines[start-1:end], start-1))
+            if call["tool"] == "neighbors":
+                adj = self.graph.neighbors(str(args.get("node_id", "")), limit=30)
+                return _json.dumps([{"name": a["node"].qualified_name,
+                                     "kind": a["node"].kind,
+                                     "edge": a["edge_kind"], "dir": a["direction"]}
+                                    for a in adj])
+            if call["tool"] == "kb_search":
+                return self.knowledge.as_context(str(args.get("query", "")), k=4)
+        except Exception as exc:  # noqa: BLE001 — tool errors go back to the model
+            return f"tool error: {exc}"
+        return "unknown tool"
+
     # ---------------- execution ------------------------------------------
     def run(self, role: str, subject: str, context: str = "",
-            instructions: str = "", llm_overrides: dict | None = None) -> dict:
+            instructions: str = "", llm_overrides: dict | None = None,
+            repo_id: str = "") -> dict:
         if role not in ROLES:
             raise ValueError(f"unknown specialist role {role!r}; known: {sorted(ROLES)}")
         profile = self.profiles.get(role) if self.profiles else {}
@@ -142,9 +233,47 @@ class SpecialistAgent:
         llm = self.provider_for(role, llm_overrides)
         user = self._user_message(role, subject, context, instructions)
         max_tokens = int(profile.get("max_tokens") or 2000)
-        report = llm.complete_json(
-            SPECIALIST_SYSTEM.format(title=title, focus=focus),
-            [{"role": "user", "content": user}], max_tokens=max_tokens)
+        system = SPECIALIST_SYSTEM.format(title=title, focus=focus)
+
+        tools = self._available_tools(role, repo_id)
+        tools_used: list[str] = []
+        if tools:
+            max_steps = 3
+            system += SPECIALIST_TOOLS.format(
+                tools="\n".join(TOOL_HELP[t] for t in tools), max_steps=max_steps)
+            messages = [{"role": "user", "content": user}]
+            report = None
+            from codeforge.llm.base import extract_json
+            for _ in range(max_steps + 1):
+                text = llm.complete(system, messages, max_tokens=max_tokens)
+                try:
+                    parsed = extract_json(text)
+                except ValueError:
+                    parsed = text
+                # a tool call has "tool" and no verdict; anything else is final
+                if isinstance(parsed, dict) and parsed.get("tool") in tools \
+                        and "verdict" not in parsed:
+                    tools_used.append(parsed["tool"])
+                    result = self._run_tool(repo_id, parsed)
+                    messages = messages + [
+                        {"role": "assistant", "content": text[:2000]},
+                        {"role": "user",
+                         "content": f"TOOL RESULT:\n{result[:6000]}\n\n"
+                                    "Continue: another tool call, or the final "
+                                    "JSON report."}]
+                    continue
+                report = parsed
+                break
+            if report is None or not isinstance(report, dict):
+                # tool budget burned without a report — demand the JSON
+                report = llm.complete_json(
+                    system, messages + [{"role": "user",
+                                         "content": "Reply with ONLY the final "
+                                                    "JSON report now."}],
+                    max_tokens=max_tokens)
+        else:
+            report = llm.complete_json(
+                system, [{"role": "user", "content": user}], max_tokens=max_tokens)
         if not isinstance(report, dict):
             report = {"summary": str(report)[:500], "verdict": "concerns",
                       "findings": [], "risks": []}
@@ -160,6 +289,7 @@ class SpecialistAgent:
         report["title"] = title
         report["result"] = report["verdict"]   # flows branch on edge `when` labels
         report["model_used"] = getattr(llm, "model", "") or getattr(llm, "name", "")
+        report["tools_used"] = tools_used
         return report
 
     def _user_message(self, role: str, subject: str, context: str,

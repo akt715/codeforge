@@ -936,14 +936,17 @@ def create_app(container: Container | None = None) -> FastAPI:
     # ---------------- agents (specialist + test agent profiles) ----------------
     @app.get("/api/agents", dependencies=dep)
     def agents_list() -> list[dict]:
-        from codeforge.agents.specialists import ROLES
+        from codeforge.agents.specialists import ROLE_TOOLS, ROLES
         entries = [{"role": role, "title": title, "focus": focus,
                     "node_type": f"agent.{role}",
+                    "tools": list(ROLE_TOOLS.get(role, ())),
                     "profile": c.agent_profiles.get(role)}
                    for role, (title, focus) in ROLES.items()]
         entries.append({"role": "test", "title": "Test Engineer",
                         "focus": "detects, writes, and runs test suites",
                         "node_type": "agent.test",
+                        "tools": ["detect_test_suite", "run_tests",
+                                  "generate_tests"],
                         "profile": c.agent_profiles.get("test")})
         return entries
 

@@ -228,3 +228,72 @@ def test_disabled_test_agent_blocks_the_node(client, container, wait_until,
     run = client.post(f"/api/flows/{flow['id']}/run", json={"inputs": {}}).json()
     done = _wait_run(client, wait_until, run["id"], statuses=("failed",))
     assert "disabled" in done["error"]
+
+
+# ---------------- specialist investigation tools ---------------------------
+
+class ScriptedLLM:
+    """Replies from a fixed script; records every (system, messages) call."""
+    name = "scripted"
+    model = "scripted"
+
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.calls = []
+
+    def complete(self, system, messages, max_tokens=4096, temperature=0.2):
+        self.calls.append({"system": system, "messages": messages})
+        return self.replies.pop(0)
+
+    def complete_json(self, system, messages, max_tokens=4096, retries=2):
+        import json
+        return json.loads(self.complete(system, messages, max_tokens))
+
+
+def test_specialist_tools_grants_match_the_role():
+    from codeforge.agents.specialists import ROLE_TOOLS, ROLES
+    assert set(ROLE_TOOLS) == set(ROLES)          # every role has a grant list
+    assert "neighbors" in ROLE_TOOLS["architect"]      # structure analysis
+    assert "neighbors" in ROLE_TOOLS["reviewer"]
+    assert "neighbors" not in ROLE_TOOLS["release"]    # not their job
+    assert "kb_search" in ROLE_TOOLS["docs"]           # org docs matter here
+    for role, tools in ROLE_TOOLS.items():
+        assert {"search_code", "read_file"} <= set(tools), role
+
+
+def test_specialist_investigates_with_tools_before_reporting(container, indexed_repo):
+    llm = ScriptedLLM([
+        '{"tool": "search_code", "args": {"query": "add function"}}',
+        '{"summary": "Looked at the code.", "verdict": "approve",'
+        ' "findings": [], "risks": []}',
+    ])
+    container.specialists.llm = llm
+    report = container.specialists.run("reviewer", "review the math utils",
+                                       repo_id=indexed_repo)
+    assert report["verdict"] == "approve"
+    assert report["tools_used"] == ["search_code"]
+    # the tool section advertised only the reviewer's grants, and the second
+    # turn carried the tool result back to the model
+    assert "search_code" in llm.calls[0]["system"]
+    assert "TOOL RESULT" in llm.calls[1]["messages"][-1]["content"]
+
+
+def test_specialist_without_repo_gets_no_code_tools(container):
+    llm = ScriptedLLM([
+        '{"summary": "No repo attached.", "verdict": "concerns",'
+        ' "findings": [], "risks": []}',
+    ])
+    container.specialists.llm = llm
+    report = container.specialists.run("reviewer", "review something")
+    assert report["tools_used"] == []
+    # reviewer has no kb_search grant, so with no repo there is no tool
+    # section at all — single-shot JSON path
+    assert "You may investigate" not in llm.calls[0]["system"]
+
+
+def test_agents_api_lists_tools_per_role(client):
+    agents = {a["role"]: a for a in client.get("/api/agents").json()}
+    assert "neighbors" in agents["architect"]["tools"]
+    assert "kb_search" in agents["docs"]["tools"]
+    assert agents["test"]["tools"] == ["detect_test_suite", "run_tests",
+                                       "generate_tests"]

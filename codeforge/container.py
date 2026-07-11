@@ -119,6 +119,8 @@ class Container:
             resolver=self.resolver, get_repo=self.pipeline.get_repo)
         self.agent_profiles = AgentProfiles(self.storage.store("agents"))
         self.specialists = SpecialistAgent(self.llm, prompts=self.prompts,
+                                           retriever=self.retriever, graph=self.graph,
+                                           knowledge=self.knowledge,
                                            settings=self.settings,
                                            profiles=self.agent_profiles,
                                            usage=self.usage)

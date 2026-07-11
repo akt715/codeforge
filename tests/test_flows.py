@@ -188,7 +188,8 @@ def test_specialist_and_knowledge_nodes(client, container, wait_until):
 
 def test_specialist_roles_and_prompt_override(container):
     assert set(ROLES) == {"architect", "security", "performance", "devops",
-                          "data", "database", "cloud", "release"}
+                          "data", "database", "cloud", "release",
+                          "reviewer", "docs"}
     report = container.specialists.run("architect", "split the billing module")
     assert report["role"] == "architect" and report["title"] == "Architect"
 
