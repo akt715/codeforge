@@ -130,6 +130,16 @@ usage tracking to show the client cost-per-ticket.
 Items 1–3 are the money-printing loop: **schedule → run with gates → branded
 report → delivered to Slack/email**. Build those first; 4–5 next.
 
+**Status (2026-07-13): items 1–6 are shipped.** The recurring loop
+(1 scheduler · 2 branded reports · 3 delivery), 4 white-label branding
+(product name + accent, in UI and reports), 5 one-command client seeding
+(`codeforge seed-client --offer <id> --repo <path|url> --brand <name>`), and
+6 the portfolio rollup (`/api/org/overview` + Dashboard table) are all built,
+tested, and live-verified. The specialist agents were also reworked for
+evidence-gated accuracy (per-role review methods, severity rubric, grounded
+file:line findings) and audited live against real foreign codebases. Only
+item 7 (SSO/OIDC) remains, deferred until an enterprise deal needs it.
+
 ## Real-talk risks
 
 - **$30k/mo is a 90th-percentile outcome** and typically takes 9–18 months;
