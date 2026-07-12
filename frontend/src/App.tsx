@@ -1,11 +1,12 @@
 import { useEffect, useState } from "react";
-import { api, Repo } from "./api";
+import { api, Attention, Repo } from "./api";
 import Dashboard from "./components/Dashboard";
 import Pipeline from "./components/Pipeline";
 import GraphView from "./components/GraphView";
 import Files from "./components/Files";
 import Chat from "./components/Chat";
-import Flows from "./components/Flows";
+import Flows, { StudioView } from "./components/Flows";
+import Inbox from "./components/Inbox";
 import Search from "./components/Search";
 import Knowledge from "./components/Knowledge";
 import Prompts from "./components/Prompts";
@@ -19,6 +20,7 @@ import { Toaster } from "./components/ui";
 
 const PAGES = [
   ["dashboard", "Dashboard"],
+  ["inbox", "Inbox"],
   ["pipeline", "Pipeline"],
   ["graph", "Knowledge Graph"],
   ["files", "File Explorer"],
@@ -41,6 +43,24 @@ export default function App() {
   const [page, setPage] = useState<PageId>("dashboard");
   const [repos, setRepos] = useState<Repo[]>([]);
   const [repoId, setRepoId] = useState<string>("");
+  // Deep-link into the Workflow Studio (from Chat cards / Inbox rows).
+  // A fresh object per click so Flows' identity-keyed effect always fires.
+  const [studioTarget, setStudioTarget] = useState<StudioView | null>(null);
+  const [needsReview, setNeedsReview] = useState(0);
+
+  const openStudio = (view: StudioView) => {
+    setStudioTarget({ ...view });
+    setPage("flows");
+  };
+
+  useEffect(() => {
+    const poll = () =>
+      api.get<Attention>("/api/attention")
+        .then((a) => setNeedsReview(a.counts.needs_review)).catch(() => {});
+    poll();
+    const t = setInterval(poll, 5000);
+    return () => clearInterval(t);
+  }, []);
 
   const refreshRepos = () =>
     api.get<Repo[]>("/api/repos").then((r) => {
@@ -73,7 +93,10 @@ export default function App() {
         )}
         {PAGES.map(([id, label]) => (
           <div key={id} className={`nav-item ${page === id ? "active" : ""}`}
-            onClick={() => setPage(id)}>{label}</div>
+            onClick={() => { setStudioTarget(null); setPage(id); }}>{label}
+            {id === "inbox" && needsReview > 0 &&
+              <span className="nav-badge">{needsReview}</span>}
+          </div>
         ))}
         <div style={{ flex: 1 }} />
         <div className="nav-item small muted">v0.1.0</div>
@@ -86,8 +109,10 @@ export default function App() {
         {page === "graph" && <GraphView repo={repo} />}
         {page === "files" && <Files repo={repo} />}
         {page === "search" && <Search repo={repo} />}
-        {page === "chat" && <Chat repo={repo} />}
-        {page === "flows" && <Flows onNavigate={(p) => setPage(p as PageId)} />}
+        {page === "inbox" && <Inbox onOpenStudio={openStudio} />}
+        {page === "chat" && <Chat repo={repo} onOpenStudio={openStudio} />}
+        {page === "flows" && <Flows onNavigate={(p) => setPage(p as PageId)}
+          initial={studioTarget} />}
         {page === "agents" && <Agents />}
         {page === "connectors" && <Connectors />}
         {page === "knowledge" && <Knowledge />}

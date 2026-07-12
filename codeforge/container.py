@@ -116,7 +116,10 @@ class Container:
             get_tracker=lambda: self._allowed(self.issue_tracker),
             get_doc_connectors=lambda: [d for d in self.doc_connectors
                                         if self.policies.connector_allowed(d.name)],
-            resolver=self.resolver, get_repo=self.pipeline.get_repo)
+            resolver=self.resolver, get_repo=self.pipeline.get_repo,
+            # flow authoring from chat — getters because flows/flow_runs are
+            # constructed further down this __init__
+            get_flows=lambda: self.flows, get_flow_runs=lambda: self.flow_runs)
         self.agent_profiles = AgentProfiles(self.storage.store("agents"))
         self.specialists = SpecialistAgent(self.llm, prompts=self.prompts,
                                            retriever=self.retriever, graph=self.graph,

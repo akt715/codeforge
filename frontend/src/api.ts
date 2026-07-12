@@ -130,6 +130,20 @@ export interface BusEvent {
   message?: string; detail?: string; flow_name?: string;
   workflow_id?: string; gate?: string; from_state?: string; to_state?: string;
   attempt?: number; max_attempts?: number;
+  // chat.flow_action — a workflow the agent created/updated/ran from chat
+  conversation_id?: string; action?: string; flow_id?: string;
+}
+
+/* GET /api/attention — approval gates, failures, and live work in one call;
+   powers the Inbox page and the sidebar badge. */
+export interface AttentionItem {
+  kind: string; id: string; title: string; since: number;
+  gate?: string; detail?: string; state?: string; status?: string; repo_id?: string;
+}
+
+export interface Attention {
+  gates: AttentionItem[]; failures: AttentionItem[]; running: AttentionItem[];
+  counts: { needs_review: number; failed: number; running: number };
 }
 
 export interface Snippet {

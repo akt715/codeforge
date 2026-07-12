@@ -12,8 +12,9 @@ import WorkflowDetail, { WF_STATE_BADGE } from "./WorkflowDetail";
    run monitor with approval gates, and the code change console. All business
    logic lives server-side. */
 
-type View = { kind: "list" } | { kind: "edit"; flowId: string }
+export type StudioView = { kind: "list" } | { kind: "edit"; flowId: string }
   | { kind: "run"; runId: string } | { kind: "workflow"; workflowId: string };
+type View = StudioView;
 
 const CATEGORY_ORDER = ["flow", "agent", "code", "knowledge", "connector"];
 
@@ -53,10 +54,16 @@ function metaFor(nodeTypes: NodeType[]): (type: string) => NodeMeta {
   };
 }
 
-export default function Flows({ onNavigate }: { onNavigate?: (page: string) => void }) {
-  const [view, setView] = useState<View>({ kind: "list" });
+export default function Flows({ onNavigate, initial }: {
+  onNavigate?: (page: string) => void;
+  // Deep-link from Chat / Inbox: App passes a fresh object per click, so the
+  // identity-keyed effect re-fires even for the same target twice.
+  initial?: StudioView | null;
+}) {
+  const [view, setView] = useState<View>(initial ?? { kind: "list" });
   const [nodeTypes, setNodeTypes] = useState<NodeType[]>([]);
 
+  useEffect(() => { if (initial) setView(initial); }, [initial]);
   useEffect(() => {
     api.get<NodeType[]>("/api/flows/node-types").then(setNodeTypes).catch(() => {});
   }, []);

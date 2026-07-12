@@ -83,6 +83,7 @@ code, pre, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; 
 .logo { font-weight: 700; font-size: 16px; padding: 6px 16px 14px; color: var(--primary); }
 .logo span { color: var(--fg); }
 .nav-item { padding: 8px 16px; cursor: pointer; color: var(--fg2);
+  display: flex; align-items: center; gap: 6px;
   border-left: 2px solid transparent; transition: background 0.12s, color 0.12s; }
 .nav-item:hover { color: var(--fg); background: var(--primary-light); }
 .nav-item.active { color: var(--primary); font-weight: 500;
@@ -608,3 +609,16 @@ details.advanced summary:hover { color: var(--fg); }
 }
 .connector-card { margin: 0; }
 .connector-card.dimmed { opacity: 0.55; }
+
+/* ---------- inbox + chat workflow cards ---------- */
+.ellipsis { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.inbox-item { display: flex; align-items: center; gap: 8px; margin-bottom: 8px;
+  padding: 10px 14px; }
+.flow-card { display: flex; align-items: center; gap: 8px; margin: -6px 0 12px;
+  padding: 8px 12px; max-width: 85%; font-size: 13px;
+  background: var(--primary-light); border: 1px solid var(--border);
+  border-radius: 8px; color: var(--fg); }
+.flow-card svg { color: var(--primary); flex: none; }
+.nav-badge { margin-left: auto; background: var(--primary); color: #fff;
+  border-radius: 9px; padding: 0 6px; font-size: 10.5px; line-height: 16px;
+  font-weight: 600; }

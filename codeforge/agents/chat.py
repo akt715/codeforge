@@ -24,7 +24,26 @@ You may request ONE tool call per turn by replying with ONLY:
 - search_code: {"query": "..."}          → semantic + keyword search
 - read_file:   {"path": "...", "start": 1, "end": 120}
 - neighbors:   {"node_id": "..."}         → graph adjacency of a symbol
-{connected_tools}Otherwise reply to the user in markdown."""
+{connected_tools}
+WORKFLOWS — you can build and run automation workflows for the user:
+- list_node_types: {}                     → the step catalog (call before building)
+- list_flows: {}                          → the user's saved workflows
+- get_flow: {"flow_id": "..."}           → one workflow's full definition
+- create_flow: {"name": "...", "description": "...", "nodes": [...], "edges": [...]}
+- update_flow: {"flow_id": "...", "name"?, "description"?, "nodes"?, "edges"?,
+                "node_config"?: {"<node_id>": {<config key>: <value>}}}
+- run_flow: {"flow_id": "...", "inputs": {...}}
+Workflow rules: nodes are {"id", "type", "label", "config"} — omit x/y, the
+platform lays them out. Exactly one 'start' node; finish with an 'end' node
+(both are added for you if missing). Edges are {"source", "target"} plus
+"when": "true"/"false" only out of a condition node. A config value can
+reference an earlier node's output as {{node_id.field}}. Fill every required
+field (list_node_types marks them); fields with source "repos" take a repo id —
+use the conversation's repository unless told otherwise. Prefer update_flow
+with node_config for small configuration changes. After create/update, tell
+the user what the workflow does and which fields you set; run it only when
+they asked for a run, and report the run id when you do.
+Otherwise reply to the user in markdown."""
 
 # Declared once so the system prompt only advertises tools whose connector is
 # actually configured — a tool CodeForge can't run must not appear as an
@@ -46,16 +65,62 @@ CONNECTOR_TOOL_HELP = {
 def _arg_hint(args: dict) -> str:
     """Short human-readable summary of a tool call's args for the live
     progress feed — first non-empty field in priority order."""
-    for key in ("query", "path", "node_id", "repo", "key", "number"):
+    for key in ("query", "path", "node_id", "repo", "key", "number", "name", "flow_id"):
         if args.get(key):
             return str(args[key])[:60]
     return ""
 
 
+def _normalize_flow_graph(nodes: list, edges: list) -> tuple[list[dict], list[dict]]:
+    """Make an LLM-authored graph designer-ready: fill ids/labels/config,
+    add missing start/end nodes, and lay nodes out left→right in execution
+    order so the flow opens cleanly in the Workflow Studio."""
+    from codeforge.flows.model import topological_order
+
+    nodes = [dict(n) for n in nodes if isinstance(n, dict)]
+    edges = [{"source": e.get("source", ""), "target": e.get("target", ""),
+              "when": e.get("when", "")}
+             for e in edges if isinstance(e, dict)]
+    for i, n in enumerate(nodes):
+        n.setdefault("type", "transform")
+        n["id"] = str(n.get("id") or f"{n['type']}_{i + 1}")
+        n.setdefault("label", n["id"].replace("_", " "))
+        if not isinstance(n.get("config"), dict):
+            n["config"] = {}
+
+    ids = {n["id"] for n in nodes}
+    if not any(n["type"] == "start" for n in nodes):
+        first = next((n["id"] for n in nodes
+                      if not any(e["target"] == n["id"] for e in edges)),
+                     nodes[0]["id"] if nodes else "")
+        nodes.insert(0, {"id": "start", "type": "start", "label": "Start", "config": {}})
+        if first:
+            edges.insert(0, {"source": "start", "target": first, "when": ""})
+    if not any(n["type"] == "end" for n in nodes):
+        sinks = [n["id"] for n in nodes if n["type"] != "end"
+                 and not any(e["source"] == n["id"] for e in edges)]
+        nodes.append({"id": "end", "type": "end", "label": "End", "config": {}})
+        for sink in sinks:
+            edges.append({"source": sink, "target": "end", "when": ""})
+    edges = [e for e in edges
+             if e["source"] in ids | {"start", "end"} and e["target"] in ids | {"start", "end"}]
+
+    try:
+        order = topological_order(nodes, edges)
+    except (ValueError, KeyError):
+        order = [n["id"] for n in nodes]
+    for n in nodes:
+        idx = order.index(n["id"]) if n["id"] in order else len(order)
+        n["x"] = float(n.get("x") or 80 + idx * 230)
+        n["y"] = float(n.get("y") or 220)
+    return nodes, edges
+
+
 class ConversationManager:
     def __init__(self, db: Database, llm: LLMProvider, retriever: Retriever, graph: GraphStore,
                  bus=None, knowledge=None, get_github=None, get_tracker=None,
-                 get_doc_connectors=None, resolver=None, get_repo=None):
+                 get_doc_connectors=None, resolver=None, get_repo=None,
+                 get_flows=None, get_flow_runs=None):
         self.db = db
         self.llm = llm
         self.retriever = retriever
@@ -71,6 +136,10 @@ class ConversationManager:
         self.get_doc_connectors = get_doc_connectors or (lambda: [])
         self.resolver = resolver
         self.get_repo = get_repo
+        # Flow authoring (FlowStore / FlowRunner): getters because the
+        # container wires chat before the flow engine exists.
+        self.get_flows = get_flows or (lambda: None)
+        self.get_flow_runs = get_flow_runs or (lambda: None)
 
     def _system_prompt(self) -> str:
         """Only advertise connector tools that are actually configured (and
@@ -203,7 +272,7 @@ class ConversationManager:
             args = call.get("args", {})
             arg_hint = _arg_hint(args)
             self._progress(conversation_id, f"running tool {call['tool']}({arg_hint})…")
-            result = self._run_tool(repo_id, call)
+            result = self._run_tool(repo_id, call, conversation_id)
             messages = messages + [
                 {"role": "assistant", "content": reply},
                 {"role": "user", "content": f"TOOL RESULT:\n{result[:8000]}\n\nNow answer the user."},
@@ -221,7 +290,7 @@ class ConversationManager:
             args = call.get("args", {})
             arg_hint = _arg_hint(args)
             self._progress(conversation_id, f"running tool {call['tool']}({arg_hint})…")
-            result = self._run_tool(repo_id, call)
+            result = self._run_tool(repo_id, call, conversation_id)
             messages = messages + [
                 {"role": "assistant", "content": reply},
                 {"role": "user", "content": f"TOOL RESULT:\n{result[:8000]}\n\nNow answer the user."},
@@ -256,10 +325,103 @@ class ConversationManager:
             raise ValueError(f"repository {ref!r} has no remote URL")
         return repo, repo["url"]
 
-    def _run_tool(self, repo_id: str | None, call: dict) -> str:
+    def _flow_action(self, conversation_id: str, action: str, flow: dict,
+                     run_id: str = "") -> None:
+        """Announce a chat-driven flow change on the bus — the chat UI renders
+        these as workflow cards (open in studio / view run) under the reply."""
+        if self.bus:
+            self.bus.publish("chat.flow_action", conversation_id=conversation_id,
+                             action=action, flow_id=flow.get("id", ""),
+                             flow_name=flow.get("name", ""), run_id=run_id)
+
+    def _run_flow_tool(self, tool: str, args: dict, repo_id: str | None,
+                       conversation_id: str) -> str:
+        flows = self.get_flows()
+        runner = self.get_flow_runs()
+        if flows is None or runner is None:
+            return "error: workflow authoring is not available on this deployment"
+        if tool == "list_node_types":
+            from codeforge.flows.nodes import describe_node_types
+            catalog = [{"type": t["type"], "title": t["title"],
+                        "category": t["category"], "description": t["description"],
+                        "gate": t["gate"],
+                        "fields": [{k: f[k] for k in
+                                    ("name", "label", "kind", "required", "options",
+                                     "source", "help") if f.get(k) or k in ("name", "required")}
+                                   for f in t["fields"] if not f.get("advanced")]}
+                       for t in describe_node_types() if not t.get("hidden")]
+            hint = {"conversation_repo_id": repo_id} if repo_id else {}
+            return json.dumps({**hint, "node_types": catalog})
+        if tool == "list_flows":
+            return json.dumps([{"id": f["id"], "name": f["name"],
+                                "description": f.get("description", ""),
+                                "nodes": f.get("node_count", 0),
+                                "version": f.get("version", 1)}
+                               for f in flows.list()])
+        if tool == "get_flow":
+            f = flows.get(str(args.get("flow_id", "")))
+            return json.dumps({k: f.get(k) for k in
+                               ("id", "name", "description", "nodes", "edges", "version")})
+        if tool == "create_flow":
+            nodes, edges = _normalize_flow_graph(args.get("nodes") or [],
+                                                 args.get("edges") or [])
+            flow = flows.create(str(args.get("name") or "Chat workflow"), nodes, edges,
+                                description=str(args.get("description") or
+                                                "created from Agent Chat"))
+            self._flow_action(conversation_id, "created", flow)
+            return json.dumps({"created": True, "flow_id": flow["id"],
+                               "name": flow["name"],
+                               "nodes": [n["id"] for n in flow["nodes"]],
+                               "note": "the user can open it under Studio"})
+        if tool == "update_flow":
+            flow_id = str(args.get("flow_id", ""))
+            head = flows.get(flow_id)
+            nodes, edges = args.get("nodes"), args.get("edges")
+            if nodes is not None or edges is not None:
+                nodes, edges = _normalize_flow_graph(
+                    nodes if nodes is not None else head["nodes"],
+                    edges if edges is not None else head["edges"])
+            per_node = args.get("node_config") or {}
+            if per_node:
+                nodes = [dict(n) for n in (nodes if nodes is not None else head["nodes"])]
+                edges = edges if edges is not None else head["edges"]
+                known = {n["id"] for n in nodes}
+                unknown = [nid for nid in per_node if nid not in known]
+                if unknown:
+                    return (f"error: no node(s) {unknown} in flow {flow_id}; "
+                            f"it has {sorted(known)}")
+                for n in nodes:
+                    if n["id"] in per_node and isinstance(per_node[n["id"]], dict):
+                        n["config"] = {**n.get("config", {}), **per_node[n["id"]]}
+            flow = flows.update(
+                flow_id, name=args.get("name"), nodes=nodes, edges=edges,
+                description=args.get("description"), change_note="edited from Agent Chat")
+            self._flow_action(conversation_id, "updated", flow)
+            return json.dumps({"updated": True, "flow_id": flow["id"],
+                               "name": flow["name"], "version": flow["version"]})
+        if tool == "run_flow":
+            flow_id = str(args.get("flow_id", ""))
+            inputs = args.get("inputs") if isinstance(args.get("inputs"), dict) else {}
+            run = runner.start(flow_id, {k: str(v) for k, v in inputs.items()})
+            self._flow_action(conversation_id, "run_started",
+                              {"id": flow_id, "name": run.get("flow_name", "")},
+                              run_id=run["id"])
+            return json.dumps({"started": True, "run_id": run["id"],
+                               "flow_name": run.get("flow_name", ""),
+                               "status": run.get("status", "running"),
+                               "note": "the user can watch it under Studio → run"})
+        return "unknown tool"
+
+    FLOW_TOOLS = ("list_node_types", "list_flows", "get_flow", "create_flow",
+                  "update_flow", "run_flow")
+
+    def _run_tool(self, repo_id: str | None, call: dict,
+                  conversation_id: str = "") -> str:
         args = call.get("args", {})
         tool = call["tool"]
         try:
+            if tool in self.FLOW_TOOLS:
+                return self._run_flow_tool(tool, args, repo_id, conversation_id)
             if tool == "search_code":
                 if not repo_id:
                     return "error: no repository attached to this conversation"

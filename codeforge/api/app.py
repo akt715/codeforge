@@ -908,6 +908,51 @@ def create_app(container: Container | None = None) -> FastAPI:
                 "llm_totals": totals,
                 "note": "tokens estimated; llm usage is since last restart"}
 
+    @app.get("/api/attention", dependencies=dep)
+    def attention() -> dict:
+        """Everything competing for the operator's attention, in one call:
+        open approval gates (flow runs + coding workflows), recent failures,
+        and what is running right now. Powers the Inbox and its sidebar badge."""
+        from codeforge.orchestrator.workflow import WF
+        gates: list[dict] = []
+        failures: list[dict] = []
+        running: list[dict] = []
+        for r in c.flow_runs.list(limit=100):
+            if r["status"] == "waiting_approval" and r.get("waiting"):
+                gates.append({"kind": "flow_gate", "id": r["id"],
+                              "title": r["flow_name"],
+                              "gate": r["waiting"].get("label") or r["waiting"]["node_id"],
+                              "detail": r["waiting"].get("message", ""),
+                              "since": r["started_at"]})
+            elif r["status"] == "failed":
+                failures.append({"kind": "flow_failed", "id": r["id"],
+                                 "title": r["flow_name"], "detail": r.get("error", ""),
+                                 "since": r.get("finished_at") or r["started_at"]})
+            elif r["status"] in ("running", "paused"):
+                running.append({"kind": "flow_run", "id": r["id"],
+                                "title": r["flow_name"], "status": r["status"],
+                                "since": r["started_at"]})
+        gate_names = {WF.AWAITING_PLAN_APPROVAL: "plan",
+                      WF.AWAITING_DIFF_APPROVAL: "diff",
+                      WF.AWAITING_PR_APPROVAL: "PR"}
+        for w in c.workflows.list(limit=100):
+            base = {"id": w["id"], "title": w["goal"], "repo_id": w["repo_id"],
+                    "since": w["updated_at"]}
+            if w["state"] in WF.AWAITING:
+                gates.append({"kind": "workflow_gate", "state": w["state"],
+                              "gate": gate_names[w["state"]], "detail": "", **base})
+            elif w["state"] == WF.FAILED:
+                failures.append({"kind": "workflow_failed",
+                                 "detail": w.get("error", ""), **base})
+            elif w["state"] not in WF.TERMINAL:
+                running.append({"kind": "workflow", "status": w["state"], **base})
+        gates.sort(key=lambda i: i["since"], reverse=True)
+        failures.sort(key=lambda i: i["since"], reverse=True)
+        running.sort(key=lambda i: i["since"], reverse=True)
+        return {"gates": gates, "failures": failures[:15], "running": running,
+                "counts": {"needs_review": len(gates), "failed": len(failures),
+                           "running": len(running)}}
+
     # ---------------- security & governance (Phase 5) --------------------------
     @app.post("/api/keys", dependencies=dep, status_code=201)
     def create_api_key(body: ApiKeyCreate) -> dict:

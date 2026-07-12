@@ -130,3 +130,72 @@ def test_container_wires_policy_gated_connectors_into_chat(container):
     chat), not a raw unfiltered reference."""
     assert container.chat.get_github() is container._allowed(container.github_browser)
     assert container.chat.get_tracker() is container._allowed(container.issue_tracker)
+
+
+# ---------------- flow authoring from chat ------------------------------------
+
+def test_system_prompt_always_advertises_flow_tools(container):
+    prompt = container.chat._system_prompt()
+    for tool in ("list_node_types", "create_flow", "update_flow", "run_flow"):
+        assert tool in prompt
+
+
+def test_chat_creates_configures_and_runs_a_flow(container):
+    chat = container.chat
+
+    out = json.loads(chat._run_tool(None, {"tool": "list_node_types", "args": {}}))
+    types = {t["type"] for t in out["node_types"]}
+    assert {"start", "end", "transform", "approval"} <= types
+    assert all(not t.get("hidden") for t in out["node_types"])
+
+    # create: no start/end/positions supplied — normalized server-side
+    out = chat._run_tool(None, {"tool": "create_flow", "args": {
+        "name": "Greeting", "description": "says hello",
+        "nodes": [{"id": "greet", "type": "transform",
+                   "config": {"template": "hello {{start.who}}"}}],
+        "edges": [],
+    }}, conversation_id="convo1")
+    created = json.loads(out)
+    assert created["created"] and "greet" in created["nodes"]
+    flow = container.flows.get(created["flow_id"])
+    assert [n["type"] for n in flow["nodes"]] == ["start", "transform", "end"]
+
+    # configure: merge one node's config without resending the graph
+    out = chat._run_tool(None, {"tool": "update_flow", "args": {
+        "flow_id": created["flow_id"],
+        "node_config": {"greet": {"template": "hi {{start.who}}"}},
+    }}, conversation_id="convo1")
+    assert json.loads(out)["version"] == 2
+    flow = container.flows.get(created["flow_id"])
+    greet = next(n for n in flow["nodes"] if n["id"] == "greet")
+    assert greet["config"]["template"] == "hi {{start.who}}"
+
+    # unknown node id is a readable tool error, not a crash
+    out = chat._run_tool(None, {"tool": "update_flow", "args": {
+        "flow_id": created["flow_id"], "node_config": {"nope": {"a": 1}}}})
+    assert out.startswith("error:") and "nope" in out
+
+    # run it
+    out = chat._run_tool(None, {"tool": "run_flow", "args": {
+        "flow_id": created["flow_id"], "inputs": {"who": "world"},
+    }}, conversation_id="convo1")
+    started = json.loads(out)
+    assert started["started"]
+    run = container.flow_runs.get(started["run_id"])
+    assert run["flow_id"] == created["flow_id"]
+
+    # every mutation was announced for the chat UI's workflow cards
+    actions = [e for e in container.bus.recent("chat.flow_action", limit=50)
+               if e.get("conversation_id") == "convo1"]
+    assert [e["action"] for e in actions] == ["created", "updated", "run_started"]
+    assert actions[-1]["run_id"] == started["run_id"]
+
+
+def test_chat_flow_tool_errors_surface_to_the_model(container):
+    chat = container.chat
+    out = chat._run_tool(None, {"tool": "get_flow", "args": {"flow_id": "missing"}})
+    assert "tool error" in out or "not found" in out
+    # invalid graphs come back as errors the model can correct
+    out = chat._run_tool(None, {"tool": "create_flow", "args": {
+        "name": "Bad", "nodes": [{"id": "a", "type": "not_a_type"}], "edges": []}})
+    assert "tool error" in out and "not_a_type" in out
