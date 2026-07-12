@@ -26,6 +26,7 @@ from codeforge.db import Database
 from codeforge.events import EventBus
 from codeforge.flows.engine import FlowRunner, FlowServices
 from codeforge.flows.model import FlowStore
+from codeforge.flows.scheduler import FlowScheduler
 from codeforge.ingestion.pipeline import PipelineService
 from codeforge.approvals import ApprovalTokens
 from codeforge.integrations.base import (create_cicd_provider, create_doc_connectors,
@@ -151,6 +152,8 @@ class Container:
                          agent_profiles=self.agent_profiles,
                          policies=self.policies),
             self.bus)
+        self.flow_schedules = FlowScheduler(
+            self.storage.store("flows"), self.flows, self.flow_runs, self.bus)
 
         self._wire_notifications()
 
@@ -159,6 +162,7 @@ class Container:
         self.pipeline.start_scheduler()
         self.workflows.resume_all_after_restart()
         self.flow_runs.resume_after_restart()
+        self.flow_schedules.start()
 
     # --- runtime reconfiguration ---------------------------------------
     def _chat_llm(self):

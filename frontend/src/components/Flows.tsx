@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AgentInfo, api, BusEvent, Connector, ContextConfig, ContextSource, FlowDef,
-  FlowEdge, FlowNode, FlowRun, FlowTemplate, NodeType, NodeTypeField, Prompt, Repo,
-  ResolveResult, RunTrace, Workflow } from "../api";
+  FlowEdge, FlowNode, FlowRun, FlowSchedule, FlowTemplate, NodeType, NodeTypeField,
+  Prompt, Repo, ResolveResult, RunTrace, Workflow } from "../api";
 import FlowCanvas, { CanvasHandle, NodeMeta } from "./FlowCanvas";
 import { CommandPalette, ContextMenu, EmptyState, Icon, MenuItem, Modal,
   PaletteAction, Skeleton, toast, useLocalStorage } from "./ui";
@@ -636,6 +636,7 @@ function Designer({ flowId, nodeTypes, onBack, onRun, onNavigate }: {
   const [dirty, setDirty] = useState(false);
   const [busy, setBusy] = useState(false);
   const [runOpen, setRunOpen] = useState(false);
+  const [schedOpen, setSchedOpen] = useState(false);
   const [cmdOpen, setCmdOpen] = useState(false);
   const [paletteQuery, setPaletteQuery] = useState("");
   const [menu, setMenu] = useState<{ x: number; y: number; items: MenuItem[] } | null>(null);
@@ -1043,6 +1044,8 @@ function Designer({ flowId, nodeTypes, onBack, onRun, onNavigate }: {
           <Icon name="command" /></button>
         <button disabled={busy || !dirty} onClick={save} title="save (⌘S)">
           <Icon name="save" /> {dirty ? "Save" : "Saved"}</button>
+        <button className="ghost" title="recurring runs" onClick={() => setSchedOpen(true)}>
+          <Icon name="clock" /></button>
         <button className="primary" disabled={busy} onClick={() => setRunOpen(true)}>
           <Icon name="play" /> Run</button>
       </div>
@@ -1204,6 +1207,10 @@ function Designer({ flowId, nodeTypes, onBack, onRun, onNavigate }: {
       {runOpen && (
         <RunModal flowId={flowId} nodes={nodes} repos={repos} busy={busy}
           onClose={() => setRunOpen(false)} onStart={startRun} />
+      )}
+      {schedOpen && (
+        <ScheduleModal flowId={flowId} nodes={nodes} repos={repos}
+          onClose={() => setSchedOpen(false)} />
       )}
       {cmdOpen && <CommandPalette actions={cmdActions} onClose={() => setCmdOpen(false)} />}
       {menu && <ContextMenu x={menu.x} y={menu.y} items={menu.items}
@@ -1436,6 +1443,143 @@ function ConfigField({ f, node, repos, prompts, connectors, onNavigate,
       </>}
       {f.help && <div className="small muted">{f.help}</div>}
     </div>
+  );
+}
+
+/* Recurring runs: list + create schedules for a flow. The spec stays tiny —
+   hourly / daily / weekly / every-N-minutes — and inputs reuse the same
+   {{start.*}} detection as the Run dialog. */
+function ScheduleModal({ flowId, nodes, repos, onClose }: {
+  flowId: string; nodes: FlowNode[]; repos: Repo[]; onClose: () => void;
+}) {
+  const keys = useMemo(() => {
+    const found = new Set<string>();
+    const re = /\{\{\s*start\.([A-Za-z_][\w]*)/g;
+    const text = JSON.stringify(nodes.map((n) => n.config));
+    for (let m = re.exec(text); m; m = re.exec(text)) found.add(m[1]);
+    return [...found];
+  }, [nodes]);
+
+  const [schedules, setSchedules] = useState<FlowSchedule[]>([]);
+  const [every, setEvery] = useState("week");
+  const [weekday, setWeekday] = useState("0");
+  const [at, setAt] = useState("09:00");
+  const [minutes, setMinutes] = useState("30");
+  const [vals, setVals] = useState<Record<string, string>>(() => {
+    try { return JSON.parse(localStorage.getItem(`cf-run-${flowId}`) ?? "{}"); }
+    catch { return {}; }
+  });
+  const [busy, setBusy] = useState(false);
+
+  const reload = () =>
+    api.get<FlowSchedule[]>(`/api/schedules?flow_id=${flowId}`)
+      .then(setSchedules).catch(() => {});
+  useEffect(() => { reload(); }, [flowId]);
+
+  const create = async () => {
+    const spec = every === "minutes" ? { every_minutes: Number(minutes) || 30 }
+      : every === "hour" ? { every: "hour" }
+      : every === "day" ? { every: "day", at }
+      : { every: "week", weekday: Number(weekday), at };
+    setBusy(true);
+    try {
+      await api.post("/api/schedules", {
+        flow_id: flowId, spec,
+        inputs: Object.fromEntries(keys.map((k) => [k, vals[k] ?? ""])),
+      });
+      toast("Schedule created", "success");
+      reload();
+    } catch (e) { toast(String(e), "error"); }
+    finally { setBusy(false); }
+  };
+
+  const toggle = (s: FlowSchedule) =>
+    api.put(`/api/schedules/${s.id}`, { enabled: !s.enabled })
+      .then(reload).catch((e) => toast(String(e), "error"));
+  const remove = (s: FlowSchedule) =>
+    api.del(`/api/schedules/${s.id}`)
+      .then(reload).catch((e) => toast(String(e), "error"));
+
+  const WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday",
+    "Saturday", "Sunday"];
+
+  return (
+    <Modal title="Recurring runs" onClose={onClose}>
+      {schedules.length > 0 && (
+        <div style={{ marginBottom: 14 }}>
+          {schedules.map((s) => (
+            <div key={s.id} className="row spread" style={{ padding: "6px 0" }}>
+              <span>
+                <Icon name="clock" size={13} /> {s.describe}
+                {!s.enabled && <span className="badge"> paused</span>}
+                {s.last_error && <span className="small" style={{ color: "var(--danger, #b91c1c)" }}>
+                  {" "}— {s.last_error}</span>}
+                {s.next_run_at && s.enabled && (
+                  <span className="muted small">
+                    {" "}· next {new Date(s.next_run_at * 1000).toLocaleString()}</span>
+                )}
+              </span>
+              <span className="row">
+                <button className="small" onClick={() => toggle(s)}>
+                  {s.enabled ? "Pause" : "Resume"}</button>
+                <button className="small" onClick={() => remove(s)}>Delete</button>
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+      {schedules.length === 0 && (
+        <div className="muted small" style={{ marginBottom: 12 }}>
+          No schedules yet — recurring runs execute unattended and pause at
+          approval gates like any other run.</div>
+      )}
+
+      <label>Repeat</label>
+      <div className="row">
+        <select value={every} onChange={(e) => setEvery(e.target.value)}>
+          <option value="hour">Hourly</option>
+          <option value="day">Daily</option>
+          <option value="week">Weekly</option>
+          <option value="minutes">Every N minutes</option>
+        </select>
+        {every === "week" && (
+          <select value={weekday} onChange={(e) => setWeekday(e.target.value)}>
+            {WEEKDAYS.map((d, i) => <option key={d} value={i}>{d}</option>)}
+          </select>
+        )}
+        {(every === "day" || every === "week") && (
+          <input type="time" value={at} style={{ width: 110 }}
+            onChange={(e) => setAt(e.target.value)} />
+        )}
+        {every === "minutes" && (
+          <input type="number" min={1} value={minutes} style={{ width: 90 }}
+            onChange={(e) => setMinutes(e.target.value)} />
+        )}
+      </div>
+      {keys.map((k) => (
+        <div key={k}>
+          <label>{k.replace(/_/g, " ")}</label>
+          {k.toLowerCase().includes("repo") && repos.length > 0 ? (
+            <select value={vals[k] ?? ""}
+              onChange={(e) => setVals({ ...vals, [k]: e.target.value })}>
+              <option value="">choose a repository…</option>
+              {repos.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
+            </select>
+          ) : (
+            <input value={vals[k] ?? ""} placeholder={`{{start.${k}}}`}
+              onChange={(e) => setVals({ ...vals, [k]: e.target.value })} />
+          )}
+        </div>
+      ))}
+      <div className="row spread" style={{ marginTop: 14 }}>
+        <span className="muted small">Runs start on the server — no browser needed.</span>
+        <span className="row">
+          <button onClick={onClose}>Close</button>
+          <button className="primary" disabled={busy} onClick={create}>
+            <Icon name="clock" /> Add schedule</button>
+        </span>
+      </div>
+    </Modal>
   );
 }
 

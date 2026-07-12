@@ -203,6 +203,22 @@ class FlowRunCreate(BaseModel):
     inputs: dict[str, str] = {}
 
 
+class ScheduleCreate(BaseModel):
+    """Recurring run of a flow. spec: {"every": "hour"} |
+    {"every": "day", "at": "09:00"} |
+    {"every": "week", "weekday": 0, "at": "09:00"} | {"every_minutes": 30}."""
+    flow_id: str
+    spec: dict
+    inputs: dict[str, str] = {}
+    enabled: bool = True
+
+
+class ScheduleUpdate(BaseModel):
+    spec: dict | None = None
+    inputs: dict[str, str] | None = None
+    enabled: bool | None = None
+
+
 class FlowGateBody(BaseModel):
     note: str = ""
     reason: str = ""
@@ -810,6 +826,37 @@ def create_app(container: Container | None = None) -> FastAPI:
             return c.flows.rollback(flow_id, body.version)
         except KeyError as exc:
             raise HTTPException(404, str(exc)) from exc
+
+    @app.get("/api/schedules", dependencies=dep)
+    def schedules_list(flow_id: str | None = None) -> list[dict]:
+        return c.flow_schedules.list(flow_id=flow_id)
+
+    @app.post("/api/schedules", dependencies=dep, status_code=201)
+    def schedules_create(body: ScheduleCreate) -> dict:
+        try:
+            return c.flow_schedules.create(body.flow_id, body.spec,
+                                           inputs=body.inputs,
+                                           enabled=body.enabled)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @app.put("/api/schedules/{schedule_id}", dependencies=dep)
+    def schedules_update(schedule_id: str, body: ScheduleUpdate) -> dict:
+        try:
+            return c.flow_schedules.update(schedule_id, spec=body.spec,
+                                           inputs=body.inputs,
+                                           enabled=body.enabled)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @app.delete("/api/schedules/{schedule_id}", dependencies=dep)
+    def schedules_delete(schedule_id: str) -> dict:
+        c.flow_schedules.delete(schedule_id)
+        return {"deleted": schedule_id}
 
     @app.post("/api/flows/{flow_id}/run", dependencies=dep, status_code=201)
     def flows_run(flow_id: str, body: FlowRunCreate) -> dict:

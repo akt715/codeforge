@@ -235,6 +235,17 @@ export interface FlowTemplate {
   id: string; name: string; description: string; inputs: string[]; node_count: number;
 }
 
+/* Recurring run of a flow (GET/POST /api/schedules). spec examples:
+   {every: "hour"} · {every: "day", at: "09:00"} ·
+   {every: "week", weekday: 0, at: "09:00"} · {every_minutes: 30} */
+export interface FlowSchedule {
+  id: string; flow_id: string;
+  spec: { every?: string; at?: string; weekday?: number | string; every_minutes?: number };
+  inputs: Record<string, string>; enabled: boolean;
+  next_run_at: number | null; last_run_at: number | null;
+  last_run_id: string; last_error: string; describe: string;
+}
+
 /* GET /api/agents — specialist + test agent catalog with per-role profiles. */
 export interface AgentProfile {
   role: string; provider: string; model: string; max_tokens: number;

@@ -240,7 +240,7 @@ class ConversationManager:
         repo_id, messages = self._prepare(conversation_id, text, repo_id)
         system = self._system_prompt()
         reply = ""
-        for step in range(4):  # 1 initial turn + up to 3 tool round-trips
+        for step in range(9):  # 1 initial turn + up to 8 tool round-trips
             self._progress(conversation_id, "asking the model…")
             chunks: list[str] = []
             pending = ""
@@ -278,12 +278,27 @@ class ConversationManager:
                 {"role": "user", "content": f"TOOL RESULT:\n{result[:8000]}\n\nNow answer the user."},
             ]
 
+        if self._parse_tool_call(reply) is not None:
+            # Budget exhausted mid-protocol. The pending call already ran at
+            # the end of the last iteration; demand a plain-text wrap-up so
+            # raw tool JSON never reaches the chat.
+            self._progress(conversation_id, "asking the model…")
+            messages = messages[:-1] + [
+                {"role": "user", "content": messages[-1]["content"]
+                 + " Do not request another tool."}]
+            final = self.llm.complete(system, messages, max_tokens=4000)
+            reply = (final if self._parse_tool_call(final) is None else
+                     "I hit the per-turn tool limit before I could summarize — "
+                     "the last action did run. Ask me to continue if anything "
+                     "is missing.")
+            yield reply
+
         self._save(conversation_id, "assistant", reply)
 
     def _maybe_run_tool(self, conversation_id: str, repo_id: str | None,
                         messages: list[dict], reply: str, system: str,
-                        max_steps: int = 3) -> str:
-        for _ in range(max_steps):
+                        max_steps: int = 8) -> str:
+        for step in range(max_steps):
             call = self._parse_tool_call(reply)
             if call is None:
                 return reply
@@ -291,12 +306,20 @@ class ConversationManager:
             arg_hint = _arg_hint(args)
             self._progress(conversation_id, f"running tool {call['tool']}({arg_hint})…")
             result = self._run_tool(repo_id, call, conversation_id)
+            demand = ("Now answer the user." if step < max_steps - 1 else
+                      "Now answer the user. Do not request another tool.")
             messages = messages + [
                 {"role": "assistant", "content": reply},
-                {"role": "user", "content": f"TOOL RESULT:\n{result[:8000]}\n\nNow answer the user."},
+                {"role": "user", "content": f"TOOL RESULT:\n{result[:8000]}\n\n{demand}"},
             ]
             self._progress(conversation_id, "asking the model…")
             reply = self.llm.complete(system, messages, max_tokens=4000)
+        if self._parse_tool_call(reply) is not None:
+            # Still asking for tools after the budget: never leak protocol
+            # JSON into the chat.
+            reply = ("I hit the per-turn tool limit before I could summarize — "
+                     "the last action did run. Ask me to continue if anything "
+                     "is missing.")
         return reply
 
     @staticmethod
