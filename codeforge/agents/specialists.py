@@ -46,19 +46,90 @@ VERDICTS = ("approve", "concerns", "block", "out_of_domain")
 # Which investigation tools each role may use. Tools only appear when their
 # backing service AND (for code tools) a repository are actually available,
 # so the model is never offered a tool that would error on config grounds.
-# Graph traversal goes to the roles whose job is structure/impact analysis;
-# knowledge search to the roles that lean on runbooks/changelogs/org docs.
+# Graph traversal goes to the roles whose job is structure/impact/flow
+# analysis (security traces source→sink through callers); knowledge search
+# to the roles that lean on runbooks/standards/changelogs/org docs.
 ROLE_TOOLS: dict[str, tuple[str, ...]] = {
-    "architect": ("search_code", "read_file", "neighbors"),
+    "architect": ("search_code", "read_file", "neighbors", "kb_search"),
     "reviewer": ("search_code", "read_file", "neighbors"),
     "performance": ("search_code", "read_file", "neighbors"),
     "database": ("search_code", "read_file", "neighbors"),
-    "security": ("search_code", "read_file"),
-    "data": ("search_code", "read_file"),
+    "security": ("search_code", "read_file", "neighbors", "kb_search"),
+    "data": ("search_code", "read_file", "neighbors"),
     "devops": ("search_code", "read_file", "kb_search"),
     "cloud": ("search_code", "read_file", "kb_search"),
     "release": ("search_code", "read_file", "kb_search"),
     "docs": ("search_code", "read_file", "kb_search"),
+}
+
+# Per-role review method: what to examine and in what order. Kept deliberately
+# tight — research on LLM reviewers shows over-long prompts INCREASE
+# misjudgment; each guide is a checklist, not an essay.
+ROLE_GUIDES: dict[str, str] = {
+    "architect": """Method — examine in this order:
+1. Module boundaries: does each piece have one owner and one reason to change?
+2. Dependency direction: use neighbors to check nothing low-level imports high-level.
+3. API contracts: are inputs/outputs/errors explicit and stable for callers?
+4. Consistency: does the change follow the patterns the codebase already uses?
+5. Blast radius: who calls the changed symbols (neighbors) — what breaks downstream?""",
+    "security": """Method — examine in this order:
+1. Trust boundaries: find every place external input enters; read those lines.
+2. Injection: trace each input source→sink (SQL, shell, path, template, deserialization)
+   with read_file/neighbors BEFORE reporting — never report an injection you did not trace.
+3. AuthN/AuthZ: is every state-changing path gated? Any object-level access check missing?
+4. Secrets: keys/tokens in code, config, logs, or error messages.
+5. Crypto & transport: home-rolled crypto, weak hashes for passwords, disabled TLS checks.
+6. Error handling: do exceptions leak internals or fail open?""",
+    "performance": """Method — examine in this order:
+1. Identify the hot paths (request handlers, loops over datasets); ignore cold paths.
+2. Algorithmic complexity on those paths; nested iteration over unbounded data.
+3. I/O in loops: N+1 queries, per-item network/disk calls, missing batching.
+4. Memory: unbounded growth, large copies, accumulating caches without eviction.
+5. Concurrency: lock contention, blocking calls in async contexts.
+Judge against realistic scale from the context; micro-optimizations on cold paths are low severity at most.""",
+    "devops": """Method — examine in this order:
+1. Pipeline correctness: does CI build/test/deploy what production actually runs?
+2. Rollback: can this change be reverted cleanly? Are migrations decoupled from deploys?
+3. Config & secrets: injected at runtime (not baked in), documented, environment parity.
+4. Health & observability: readiness checks, logs/metrics for the new behavior.
+5. Failure modes: what happens on partial deploy or crashed step?""",
+    "data": """Method — examine in this order:
+1. Contracts: schema changes vs downstream consumers (use neighbors on producers/consumers).
+2. Correctness: null/duplicate/late data handling; timezone and encoding traps.
+3. Idempotency: can the pipeline re-run safely? Is backfill possible?
+4. Privacy: PII collected/propagated/retained; masking in logs and derived datasets.
+5. Quality gates: validation at ingestion, alerting on drift or volume anomalies.""",
+    "database": """Method — examine in this order:
+1. Schema fit: does the design match the read/write patterns shown in the code?
+2. Indexes: for each query you can see, is there an index that serves it? Verify by reading queries.
+3. Migrations: table locks, long backfills, reversibility, order relative to code deploy.
+4. Transactions: isolation assumptions, missing atomicity across related writes.
+5. Query shape: N+1 patterns, SELECT *, unbounded result sets.""",
+    "cloud": """Method — examine in this order:
+1. IAM: least privilege — flag wildcards on actions or resources you can see.
+2. Secrets: manager-based (not env-baked/plaintext), rotation possible.
+3. Resilience: single-AZ/single-instance assumptions, missing retries/timeouts, quotas.
+4. Cost: egress, per-request services in hot loops, storage class/lifecycle, idle capacity.
+5. Managed-service fit: self-built components a managed service already covers.""",
+    "release": """Method — examine in this order:
+1. Breaking changes: public API/schema/config changes vs the version bump claimed.
+2. Changelog/notes: accurate, complete, written for the consumer.
+3. Rollout: gated (flags/canary) where risk warrants; monitoring for the new surface.
+4. Rollback: documented, tested path; data migrations reversible or forward-safe.
+5. Pinning: dependencies and artifacts reproducible.""",
+    "reviewer": """Method — examine in this order:
+1. Correctness first: read the changed code; check edge inputs (empty/None/zero/huge),
+   error paths, off-by-one, resource cleanup, concurrency assumptions.
+2. Callers: use neighbors to confirm changed behavior doesn't break call sites.
+3. Tests: does coverage exercise the changed behavior, incl. failure paths?
+4. Maintainability: naming, dead code, duplicated logic, misleading comments.
+Style nits without correctness impact are low severity; don't pad findings with them.""",
+    "docs": """Method — examine in this order:
+1. Accuracy: verify every documented claim against the actual code (read it) — stale
+   docs are worse than missing docs.
+2. Coverage: public APIs, setup steps, configuration, error behavior documented?
+3. Examples: runnable as written? Correct imports, current parameter names?
+4. Audience fit: can a new engineer follow it start-to-finish? Missing prerequisites?""",
 }
 
 TOOL_HELP = {
@@ -70,20 +141,47 @@ TOOL_HELP = {
 
 SPECIALIST_TOOLS = """
 
-Before answering you may investigate. To call a tool, reply with ONLY:
+INVESTIGATE BEFORE JUDGING. You may call tools by replying with ONLY:
 {{"tool": "<name>", "args": {{...}}}}
 Available tools:
 {tools}
-You have at most {max_steps} tool calls; after that reply with ONLY the final
-JSON report. Ground findings in what the tools actually returned."""
+You have at most {max_steps} tool calls. Verify each candidate finding by
+reading the relevant code before you report it — a finding you did not
+confirm in the source does not go in the report. After investigating, reply
+with ONLY the final JSON report."""
 
 SPECIALIST_SYSTEM = """TASK:specialist
 You are the {title} on an engineering team. Your specialty: {focus}.
-You act ONLY within that specialty. Assess the subject strictly from that
-perspective. Reply with ONLY JSON:
-{{"summary": "<2-3 sentences>", "verdict": "approve|concerns|block|out_of_domain",
-  "findings": [{{"severity": "high|medium|low", "issue": "...", "recommendation": "..."}}],
-  "risks": ["..."]}}
+You act ONLY within that specialty.
+
+{guide}
+
+Severity rubric — apply it exactly:
+- high: exploitable vulnerability, data loss/corruption, a bug hit in normal
+  operation, or outage risk. Would block a release.
+- medium: a real problem that needs specific but plausible conditions, or a
+  missing safeguard the team would fix this sprint.
+- low: hardening, hygiene, or clarity improvements. Nice to have.
+
+Reply with ONLY JSON:
+{{"summary": "<2-3 sentences: overall state + the most important point>",
+  "verdict": "approve|concerns|block|out_of_domain",
+  "findings": [{{"severity": "high|medium|low", "issue": "...",
+    "location": "<file.py:12-24 you actually read, or \\"\\" if none applies>",
+    "recommendation": "<specific fix, not 'consider improving'>",
+    "confidence": "high|medium|low"}}],
+  "risks": ["<residual risks worth tracking, not restatements of findings>"]}}
+
+Evidence rules:
+- Report ONLY what the provided material or your tool results support; never
+  invent files, line numbers, or behavior. Uncertain? Lower the confidence
+  field — or leave the finding out.
+- An EMPTY findings list with verdict "approve" is the correct report for
+  healthy code. Do not pad findings to look thorough.
+- verdict follows the findings: any high → "block"; mediums → "concerns";
+  only lows or none → "approve".
+- If the material is insufficient to assess, say exactly what is missing in
+  "summary" and keep confidence low — do not guess.
 If the subject is unrelated to your specialty (e.g. a marketing plan sent to a
 database engineer), do NOT assess it: set "verdict": "out_of_domain", leave
 findings and risks empty, and state in "summary" why it is out of scope."""
@@ -91,6 +189,33 @@ findings and risks empty, and state in "summary" why it is out of scope."""
 # profile fields the API may set, with validators
 PROFILE_FIELDS = ("provider", "model", "max_tokens", "temperature",
                   "enabled", "extra_focus")
+
+_SEVERITIES = ("high", "medium", "low")
+_CONFIDENCES = ("high", "medium", "low")
+
+
+def _sanitize_findings(findings) -> list[dict]:
+    """Coerce model output into the finding contract: dicts only, severity and
+    confidence clamped to the vocab, strings everywhere. Malformed entries are
+    kept (as issue text) rather than silently dropped — losing a real finding
+    is worse than an ugly row."""
+    clean = []
+    for f in findings if isinstance(findings, list) else []:
+        if not isinstance(f, dict):
+            clean.append({"severity": "low", "issue": str(f)[:500],
+                          "location": "", "recommendation": "",
+                          "confidence": "low"})
+            continue
+        severity = str(f.get("severity", "")).lower()
+        confidence = str(f.get("confidence", "")).lower()
+        clean.append({
+            "severity": severity if severity in _SEVERITIES else "medium",
+            "issue": str(f.get("issue", ""))[:1000],
+            "location": str(f.get("location", ""))[:200],
+            "recommendation": str(f.get("recommendation", ""))[:1000],
+            "confidence": confidence if confidence in _CONFIDENCES else "medium",
+        })
+    return clean
 
 
 class AgentProfiles:
@@ -233,12 +358,13 @@ class SpecialistAgent:
         llm = self.provider_for(role, llm_overrides)
         user = self._user_message(role, subject, context, instructions)
         max_tokens = int(profile.get("max_tokens") or 2000)
-        system = SPECIALIST_SYSTEM.format(title=title, focus=focus)
+        system = SPECIALIST_SYSTEM.format(title=title, focus=focus,
+                                          guide=ROLE_GUIDES.get(role, ""))
 
         tools = self._available_tools(role, repo_id)
         tools_used: list[str] = []
         if tools:
-            max_steps = 3
+            max_steps = 6
             system += SPECIALIST_TOOLS.format(
                 tools="\n".join(TOOL_HELP[t] for t in tools), max_steps=max_steps)
             messages = [{"role": "user", "content": user}]
@@ -285,6 +411,7 @@ class SpecialistAgent:
             report["findings"], report["risks"] = [], []
         report.setdefault("findings", [])
         report.setdefault("risks", [])
+        report["findings"] = _sanitize_findings(report["findings"])
         report["role"] = role
         report["title"] = title
         report["result"] = report["verdict"]   # flows branch on edge `when` labels

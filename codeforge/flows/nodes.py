@@ -10,7 +10,8 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from codeforge.agents.specialists import ROLE_TOOLS, ROLES, SPECIALIST_SYSTEM
+from codeforge.agents.specialists import (ROLE_GUIDES, ROLE_TOOLS, ROLES,
+                                          SPECIALIST_SYSTEM)
 
 
 def field(name: str, label: str, kind: str = "text", default: Any = "",
@@ -835,7 +836,9 @@ def _make_specialist(role: str, title: str, focus: str):
                     "repo in the flow's Context section"),
          *_llm_override_fields()),
         agent=_agent_card(role, title, focus, ROLE_TOOLS.get(role, ()),
-                          SPECIALIST_SYSTEM.format(title=title, focus=focus)))
+                          SPECIALIST_SYSTEM.format(
+                              title=title, focus=focus,
+                              guide=ROLE_GUIDES.get(role, ""))))
 
     @node(spec)
     def _specialist(config, ctx, svc, node_def, _role=role):

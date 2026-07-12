@@ -85,19 +85,29 @@ def _pill(status: str) -> str:
 
 def _findings_table(findings: list) -> str:
     rows = []
+    has_location = any(isinstance(f, dict) and f.get("location")
+                       for f in findings)
     for f in findings:
         if not isinstance(f, dict):
             continue
         sev = str(f.get("severity", "")).lower()
         color = _SEVERITY_COLORS.get(sev, "#6b7280")
+        confidence = str(f.get("confidence", "")).lower()
+        conf = (f'<div style="color:#9ca3af;font-size:11.5px">'
+                f'{_e(confidence)} confidence</div>'
+                if confidence and confidence != "high" else "")
+        location = (f'<td><code style="font-size:12px">'
+                    f'{_e(f.get("location", "") or "—")}</code></td>'
+                    if has_location else "")
         rows.append(
             f'<tr><td style="color:{color};font-weight:600;white-space:nowrap">'
-            f'{_e(sev or "info")}</td>'
-            f'<td>{_e(f.get("issue", ""))}</td>'
+            f'{_e(sev or "info")}{conf}</td>'
+            f'<td>{_e(f.get("issue", ""))}</td>{location}'
             f'<td>{_e(f.get("recommendation", ""))}</td></tr>')
     if not rows:
         return ""
-    return ('<table><thead><tr><th>Severity</th><th>Finding</th>'
+    loc_head = "<th>Location</th>" if has_location else ""
+    return (f'<table><thead><tr><th>Severity</th><th>Finding</th>{loc_head}'
             '<th>Recommendation</th></tr></thead><tbody>'
             + "".join(rows) + "</tbody></table>")
 

@@ -358,7 +358,9 @@ class MockProvider(LLMProvider):
                 "verdict": "approve",
                 "findings": [{"severity": "low",
                               "issue": "Mock finding for demonstration purposes.",
-                              "recommendation": "No action required."}],
+                              "location": "payments/processor.py:17",
+                              "recommendation": "No action required.",
+                              "confidence": "high"}],
                 "risks": ["Mock provider does not analyze real semantics."]})
         if "TASK:testgen" in system:
             return json.dumps({
