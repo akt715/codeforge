@@ -241,7 +241,7 @@ export interface FlowTemplate {
 export interface FlowSchedule {
   id: string; flow_id: string;
   spec: { every?: string; at?: string; weekday?: number | string; every_minutes?: number };
-  inputs: Record<string, string>; enabled: boolean;
+  inputs: Record<string, string>; enabled: boolean; deliver?: boolean;
   next_run_at: number | null; last_run_at: number | null;
   last_run_id: string; last_error: string; describe: string;
 }

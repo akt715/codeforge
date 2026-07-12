@@ -112,12 +112,13 @@ class FlowScheduler:
 
     # ---------------- CRUD ------------------------------------------------
     def create(self, flow_id: str, spec: dict, inputs: dict | None = None,
-               enabled: bool = True) -> dict:
+               enabled: bool = True, deliver: bool = False) -> dict:
         self.flows.get(flow_id)                      # KeyError for the API's 404
         due = next_run(spec)                         # ValueError -> 422
         schedule_id = uuid.uuid4().hex[:12]
         doc = {"flow_id": flow_id, "spec": spec, "inputs": inputs or {},
-               "enabled": enabled, "next_run_at": due.timestamp(),
+               "enabled": enabled, "deliver": deliver,
+               "next_run_at": due.timestamp(),
                "last_run_at": None, "last_run_id": "", "last_error": ""}
         self.store.put(SCHEDULES, schedule_id, doc)
         return self.get(schedule_id)
@@ -134,10 +135,13 @@ class FlowScheduler:
         return [{**r, "describe": describe(r.get("spec", {}))} for r in rows]
 
     def update(self, schedule_id: str, spec: dict | None = None,
-               inputs: dict | None = None, enabled: bool | None = None) -> dict:
+               inputs: dict | None = None, enabled: bool | None = None,
+               deliver: bool | None = None) -> dict:
         doc = self.store.get(SCHEDULES, schedule_id)
         if not doc:
             raise KeyError(f"schedule {schedule_id} not found")
+        if deliver is not None:
+            doc["deliver"] = bool(deliver)
         if spec is not None:
             doc["spec"] = spec
             doc["next_run_at"] = next_run(spec).timestamp()
@@ -171,7 +175,10 @@ class FlowScheduler:
                 sched["spec"], datetime.fromtimestamp(now)).timestamp()
             sched["last_run_at"] = now
             try:
-                run = self.runner.start(sched["flow_id"], dict(sched.get("inputs") or {}))
+                run = self.runner.start(
+                    sched["flow_id"], dict(sched.get("inputs") or {}),
+                    meta={"schedule_id": sid,
+                          "deliver": bool(sched.get("deliver"))})
                 sched["last_run_id"] = run["id"]
                 sched["last_error"] = ""
                 started.append(run["id"])

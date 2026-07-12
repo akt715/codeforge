@@ -56,6 +56,7 @@ EDITABLE_RUNTIME_FIELDS = frozenset({
     "format_command", "test_command", "lint_command", "static_analysis_command",
     "validation_timeout_seconds", "pipeline_concurrency",
     "sync_interval_minutes", "include_git_history", "public_base_url",
+    "brand_name",
 })
 EDITABLE_FIELDS = (EDITABLE_LLM_FIELDS | EDITABLE_BACKEND_FIELDS
                    | EDITABLE_CONNECTOR_FIELDS | EDITABLE_RUNTIME_FIELDS)
@@ -167,6 +168,7 @@ class Settings(BaseSettings):
                                            # ("" = auto-generated, persisted in data_dir)
     public_base_url: str = ""              # external URL for links in notifications
                                            # ("" = http://localhost:<api_port>)
+    brand_name: str = "CodeForge"          # name shown on client-facing run reports
 
     # --- server ----------------------------------------------------------
     api_host: str = "127.0.0.1"

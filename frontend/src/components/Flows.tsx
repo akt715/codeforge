@@ -1469,6 +1469,7 @@ function ScheduleModal({ flowId, nodes, repos, onClose }: {
     try { return JSON.parse(localStorage.getItem(`cf-run-${flowId}`) ?? "{}"); }
     catch { return {}; }
   });
+  const [deliver, setDeliver] = useState(true);
   const [busy, setBusy] = useState(false);
 
   const reload = () =>
@@ -1484,7 +1485,7 @@ function ScheduleModal({ flowId, nodes, repos, onClose }: {
     setBusy(true);
     try {
       await api.post("/api/schedules", {
-        flow_id: flowId, spec,
+        flow_id: flowId, spec, deliver,
         inputs: Object.fromEntries(keys.map((k) => [k, vals[k] ?? ""])),
       });
       toast("Schedule created", "success");
@@ -1511,6 +1512,7 @@ function ScheduleModal({ flowId, nodes, repos, onClose }: {
             <div key={s.id} className="row spread" style={{ padding: "6px 0" }}>
               <span>
                 <Icon name="clock" size={13} /> {s.describe}
+                {s.deliver && <span className="muted small"> · delivers report</span>}
                 {!s.enabled && <span className="badge"> paused</span>}
                 {s.last_error && <span className="small" style={{ color: "var(--danger, #b91c1c)" }}>
                   {" "}— {s.last_error}</span>}
@@ -1571,6 +1573,11 @@ function ScheduleModal({ flowId, nodes, repos, onClose }: {
           )}
         </div>
       ))}
+      <label className="row" style={{ gap: 6, marginTop: 10, cursor: "pointer" }}>
+        <input type="checkbox" checked={deliver}
+          onChange={(e) => setDeliver(e.target.checked)} />
+        Send the run report via configured notifiers when done
+      </label>
       <div className="row spread" style={{ marginTop: 14 }}>
         <span className="muted small">Runs start on the server — no browser needed.</span>
         <span className="row">
@@ -1967,6 +1974,14 @@ function RunMonitor({ runId, nodeTypes, onBack, onRun }: {
                   } catch (e) { toast(e, "error"); }
                 }}><Icon name="play" /> Resume</button>
             )}
+            <button title="open the shareable client report (signed 30-day link)"
+              onClick={async () => {
+                try {
+                  const r = await api.post<{ url: string }>(
+                    `/api/flow-runs/${runId}/report/link`);
+                  window.open(r.url, "_blank");
+                } catch (e) { toast(e, "error"); }
+              }}><Icon name="file" /> Report</button>
             <button onClick={async () => {
               try {
                 const r = await api.post<FlowRun>(`/api/flows/${run.flow_id}/run`,

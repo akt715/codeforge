@@ -106,7 +106,10 @@ class FlowRunner:
         self._global = threading.Lock()
 
     # ---------------- public API ----------------------------------------
-    def start(self, flow_id: str, inputs: dict | None = None) -> dict:
+    def start(self, flow_id: str, inputs: dict | None = None,
+              meta: dict | None = None) -> dict:
+        """`meta` rides along on the run doc without entering templating —
+        e.g. the scheduler tags runs it starts with schedule_id/deliver."""
         definition = self.flows.get(flow_id)
         order = topological_order(definition["nodes"], definition["edges"])
         run_id = uuid.uuid4().hex[:12]
@@ -120,7 +123,8 @@ class FlowRunner:
             "flow_id": flow_id, "flow_name": definition["name"],
             "flow_version": definition["version"],
             "status": "running", "error": "", "waiting": None,
-            "inputs": inputs or {}, "flow_context": flow_context,
+            "inputs": inputs or {}, "meta": meta or {},
+            "flow_context": flow_context,
             "nodes": definition["nodes"], "edges": definition["edges"],
             "order": order, "position": 0,
             "node_states": {nid: {"status": "pending"} for nid in order},

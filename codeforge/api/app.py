@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field
 
 from codeforge import __version__
 from codeforge.container import Container
+from codeforge.flows.report import REPORT_CLAIM, build_trace, render_report
 from codeforge.observability import LOG_BUFFER, METRICS
 
 
@@ -211,12 +212,14 @@ class ScheduleCreate(BaseModel):
     spec: dict
     inputs: dict[str, str] = {}
     enabled: bool = True
+    deliver: bool = False       # send the run report via notifiers when done
 
 
 class ScheduleUpdate(BaseModel):
     spec: dict | None = None
     inputs: dict[str, str] | None = None
     enabled: bool | None = None
+    deliver: bool | None = None
 
 
 class FlowGateBody(BaseModel):
@@ -836,7 +839,8 @@ def create_app(container: Container | None = None) -> FastAPI:
         try:
             return c.flow_schedules.create(body.flow_id, body.spec,
                                            inputs=body.inputs,
-                                           enabled=body.enabled)
+                                           enabled=body.enabled,
+                                           deliver=body.deliver)
         except KeyError as exc:
             raise HTTPException(404, str(exc)) from exc
         except ValueError as exc:
@@ -847,7 +851,8 @@ def create_app(container: Container | None = None) -> FastAPI:
         try:
             return c.flow_schedules.update(schedule_id, spec=body.spec,
                                            inputs=body.inputs,
-                                           enabled=body.enabled)
+                                           enabled=body.enabled,
+                                           deliver=body.deliver)
         except KeyError as exc:
             raise HTTPException(404, str(exc)) from exc
         except ValueError as exc:
@@ -933,27 +938,49 @@ def create_app(container: Container | None = None) -> FastAPI:
             run = c.flow_runs.get(run_id)
         except KeyError as exc:
             raise HTTPException(404, str(exc)) from exc
-        llm_by_node = c.usage.for_context_prefix(f"flow:{run_id}:")
-        types = {n["id"]: n["type"] for n in run["nodes"]}
-        labels = {n["id"]: n.get("label", "") for n in run["nodes"]}
-        steps, totals = [], {"calls": 0, "prompt_tokens": 0,
-                             "completion_tokens": 0, "cost": 0.0}
-        for node_id in run["order"]:
-            state = run["node_states"].get(node_id, {})
-            llm = llm_by_node.get(f"flow:{run_id}:{node_id}")
-            if llm:
-                for k in totals:
-                    totals[k] = round(totals[k] + llm[k], 6)
-            steps.append({"node_id": node_id, "type": types.get(node_id, ""),
-                          "label": labels.get(node_id, ""),
-                          "status": state.get("status", "pending"),
-                          "duration_ms": state.get("duration_ms", 0),
-                          "error": state.get("error", ""), "llm": llm})
-        return {"run_id": run_id, "flow_name": run["flow_name"],
-                "status": run["status"], "started_at": run["started_at"],
-                "finished_at": run["finished_at"], "steps": steps,
-                "llm_totals": totals,
-                "note": "tokens estimated; llm usage is since last restart"}
+        return build_trace(run, c.usage)
+
+    def _report_html(run_id: str) -> str:
+        run = c.flow_runs.get(run_id)               # KeyError -> caller's 404
+        return render_report(run, build_trace(run, c.usage),
+                             brand=c.settings.brand_name or "CodeForge")
+
+    @app.get("/api/flow-runs/{run_id}/report", dependencies=dep)
+    def flow_run_report(run_id: str) -> Response:
+        """Client-facing run report: one self-contained branded HTML page
+        (print-to-PDF friendly, safe to forward)."""
+        try:
+            return Response(_report_html(run_id), media_type="text/html")
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+    @app.post("/api/flow-runs/{run_id}/report/link", dependencies=dep)
+    def flow_run_report_link(run_id: str) -> dict:
+        """Signed shareable URL for the report (30 days) — same
+        token-is-the-credential model as approval links, so the recipient
+        needs no account."""
+        try:
+            c.flow_runs.get(run_id)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        token = c.approval_tokens.sign(run_id, REPORT_CLAIM,
+                                       ttl_s=30 * 24 * 3600)
+        return {"url": c.public_url(f"/api/reports/{token}")}
+
+    @app.get("/api/reports/{token}")
+    def shared_report(token: str) -> Response:
+        # NO auth — the signed token IS the credential (like /api/approvals).
+        try:
+            claim = c.approval_tokens.verify(token)
+        except ValueError as exc:
+            raise HTTPException(403, str(exc)) from exc
+        if claim.get("node_id") != REPORT_CLAIM:
+            raise HTTPException(403, "not a report token")
+        try:
+            return Response(_report_html(claim["run_id"]),
+                            media_type="text/html")
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
 
     @app.get("/api/attention", dependencies=dep)
     def attention() -> dict:

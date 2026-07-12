@@ -365,6 +365,31 @@ class Container:
                     reject_url=f"{link}?action=reject",
                     details_url=self.public_url("/flows"))
 
+        def on_flow_finished(event: dict) -> None:
+            """Runs tagged deliver=True (scheduled retainer runs) send their
+            branded report as a signed 30-day link when they finish."""
+            if event.get("status") not in ("completed", "failed"):
+                return
+            run_id = event.get("run_id", "")
+            try:
+                run = self.flow_runs.get(run_id)
+            except KeyError:
+                return
+            if not (run.get("meta") or {}).get("deliver"):
+                return
+            from codeforge.flows.report import REPORT_CLAIM
+            token = self.approval_tokens.sign(run_id, REPORT_CLAIM,
+                                              ttl_s=30 * 24 * 3600)
+            brand = self.settings.brand_name or "CodeForge"
+            for notifier in self._active_notifiers():
+                notifier.notify(
+                    f"{brand}: {run.get('flow_name', 'workflow')} "
+                    f"{event['status']}",
+                    f"Scheduled run finished ({event['status']}). "
+                    "The full report is linked below.",
+                    url=self.public_url(f"/api/reports/{token}"))
+
         self.bus.subscribe("workflow.awaiting_approval", on_gate)
         self.bus.subscribe("workflow.completed", on_done)
         self.bus.subscribe("flow.awaiting_approval", on_flow_gate)
+        self.bus.subscribe("flow.finished", on_flow_finished)
