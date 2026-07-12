@@ -47,6 +47,22 @@ export default function App() {
   // A fresh object per click so Flows' identity-keyed effect always fires.
   const [studioTarget, setStudioTarget] = useState<StudioView | null>(null);
   const [needsReview, setNeedsReview] = useState(0);
+  const [brand, setBrand] = useState("CodeForge");
+
+  // White-label: product name + accent color come from the server so a
+  // client deployment looks like the client's tool, not ours.
+  useEffect(() => {
+    api.get<{ name: string; accent: string }>("/api/branding").then((b) => {
+      setBrand(b.name || "CodeForge");
+      document.title = b.name || "CodeForge";
+      if (b.accent) {
+        const root = document.documentElement.style;
+        root.setProperty("--primary", b.accent);
+        root.setProperty("--primary-hover", b.accent);
+        root.setProperty("--accent", b.accent);
+      }
+    }).catch(() => {});
+  }, []);
 
   const openStudio = (view: StudioView) => {
     setStudioTarget({ ...view });
@@ -82,7 +98,8 @@ export default function App() {
   return (
     <div className="layout">
       <div className="sidebar">
-        <div className="logo">Code<span>Forge</span></div>
+        <div className="logo">{brand === "CodeForge"
+          ? <>Code<span>Forge</span></> : brand}</div>
         {repos.length > 0 && (
           <div style={{ padding: "0 12px 12px" }}>
             <select style={{ width: "100%" }} value={repoId}

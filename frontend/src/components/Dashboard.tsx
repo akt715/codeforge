@@ -1,6 +1,77 @@
 import { useEffect, useState } from "react";
-import { api, Repo } from "../api";
+import { api, OrgOverviewData, Repo } from "../api";
 import { Icon, useLocalStorage } from "./ui";
+
+/* Portfolio rollup across every repo: latest review verdict, open findings by
+   severity, and recurring-run status. Hidden until there's a review to show,
+   so single-repo users never see it. The retainer control panel. */
+function OrgOverview({ onOpen, onNavigate }:
+  { onOpen: (id: string) => void; onNavigate?: (page: string) => void }) {
+  const [data, setData] = useState<OrgOverviewData | null>(null);
+  useEffect(() => {
+    const load = () => api.get<OrgOverviewData>("/api/org/overview")
+      .then(setData).catch(() => {});
+    load();
+    const t = setInterval(load, 8000);
+    return () => clearInterval(t);
+  }, []);
+
+  const reviewed = data?.repos.filter((r) => r.verdict || r.schedules) ?? [];
+  if (reviewed.length < 2) return null;   // rollup earns its space at 2+ repos
+
+  const V_COLOR: Record<string, string> = {
+    approve: "green", concerns: "amber", block: "red", out_of_domain: "" };
+  const fmtNext = (t: number | null) =>
+    t ? new Date(t * 1000).toLocaleDateString(undefined,
+      { month: "short", day: "numeric" }) : "—";
+
+  return (
+    <div className="card">
+      <div className="row spread">
+        <h3>Portfolio — {data!.totals.repos} repos ·{" "}
+          {data!.totals.with_schedules} on a schedule</h3>
+        <span className="row" style={{ gap: 10 }}>
+          {(["high", "medium", "low"] as const).map((s) => (
+            <span key={s} className={`badge ${s === "high" ? "red"
+              : s === "medium" ? "amber" : ""}`}>
+              {data!.totals.findings[s]} {s}</span>
+          ))}
+        </span>
+      </div>
+      <div style={{ overflowX: "auto", marginTop: 10 }}>
+        <table className="rollup">
+          <thead><tr>
+            <th>Repository</th><th>Latest verdict</th><th>Open findings</th>
+            <th>Schedule</th><th>Next run</th>
+          </tr></thead>
+          <tbody>
+            {reviewed.map((r) => (
+              <tr key={r.repo_id} style={{ cursor: "pointer" }}
+                onClick={() => r.last_run_id
+                  ? onNavigate?.("flows") : onOpen(r.repo_id)}>
+                <td><strong>{r.name}</strong></td>
+                <td>{r.verdict
+                  ? <span className={`badge ${V_COLOR[r.verdict] ?? ""}`}>
+                      {r.verdict}</span>
+                  : <span className="muted small">not reviewed</span>}</td>
+                <td className="small">
+                  {r.findings.high + r.findings.medium + r.findings.low === 0
+                    ? <span className="muted">none</span>
+                    : `${r.findings.high}H · ${r.findings.medium}M · ${r.findings.low}L`}
+                </td>
+                <td className="small">
+                  {r.schedules
+                    ? <>{r.schedules}× {r.delivers && <Icon name="file" size={12} />}</>
+                    : <span className="muted">—</span>}</td>
+                <td className="small muted">{fmtNext(r.next_run_at)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
 
 /* First-run checklist driven by live platform state — each step knows
    whether it is already done and where to go to do it. Dismissible. */
@@ -86,6 +157,7 @@ export default function Dashboard({ repos, onChanged, onOpen, onNavigate }:
     <div>
       <h1>Repository Dashboard</h1>
       {onNavigate && <GettingStarted repos={repos} onNavigate={onNavigate} />}
+      <OrgOverview onOpen={onOpen} onNavigate={onNavigate} />
       <div className="card">
         <h3>Add repository</h3>
         <div className="row">

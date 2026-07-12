@@ -288,7 +288,7 @@ def test_specialist_without_repo_gets_no_code_tools(container):
     assert report["tools_used"] == []
     # reviewer has no kb_search grant, so with no repo there is no tool
     # section at all — single-shot JSON path
-    assert "You may investigate" not in llm.calls[0]["system"]
+    assert "INVESTIGATE BEFORE JUDGING" not in llm.calls[0]["system"]
 
 
 def test_agents_api_lists_tools_per_role(client):
@@ -297,3 +297,37 @@ def test_agents_api_lists_tools_per_role(client):
     assert "kb_search" in agents["docs"]["tools"]
     assert agents["test"]["tools"] == ["detect_test_suite", "run_tests",
                                        "generate_tests"]
+
+
+# ---------------- role guides + evidence contract ---------------------------
+
+def test_every_role_has_a_guide_and_it_reaches_the_prompt():
+    from codeforge.agents.specialists import ROLE_GUIDES, ROLES, SPECIALIST_SYSTEM
+    assert set(ROLE_GUIDES) == set(ROLES)
+    for role, guide in ROLE_GUIDES.items():
+        assert "Method — examine in this order" in guide, role
+    system = SPECIALIST_SYSTEM.format(title="Security Engineer",
+                                      focus="x", guide=ROLE_GUIDES["security"])
+    assert "TASK:specialist" in system            # mock-provider switch marker
+    assert "Severity rubric" in system
+    assert "trust boundaries" in system.lower()   # the role guide made it in
+    assert '"confidence"' in system and '"location"' in system
+
+
+def test_findings_are_sanitized_to_the_contract(container):
+    llm = ScriptedLLM([
+        '{"summary": "ok", "verdict": "concerns", "findings": ['
+        '  {"severity": "CRITICAL!!", "issue": "bad thing"},'
+        '  "a bare string finding",'
+        '  {"severity": "low", "issue": "fine", "location": "a.py:1",'
+        '   "recommendation": "fix", "confidence": "high"}'
+        '], "risks": []}',
+    ])
+    container.specialists.llm = llm
+    report = container.specialists.run("reviewer", "review something")
+    f0, f1, f2 = report["findings"]
+    assert f0["severity"] == "medium"             # unknown vocab clamped
+    assert f0["confidence"] == "medium"
+    assert f1["issue"] == "a bare string finding"  # malformed kept, not dropped
+    assert f2 == {"severity": "low", "issue": "fine", "location": "a.py:1",
+                  "recommendation": "fix", "confidence": "high"}

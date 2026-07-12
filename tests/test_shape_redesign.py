@@ -55,13 +55,14 @@ def test_agent_shapes_expose_capability_cards():
     types = {t["type"]: t for t in describe_node_types()}
     card = types["agent.architect"]["agent"]
     assert card["purpose"].startswith("system design")
-    assert {t["id"] for t in card["tools"]} == {"search_code", "read_file", "neighbors"}
+    assert {t["id"] for t in card["tools"]} == {"search_code", "read_file",
+                                                "neighbors", "kb_search"}
     assert any("Read-only repository" in p for p in card["permissions"])
     assert "TASK:specialist" in card["system_prompt"]
     assert card["prompt_override_name"] == "specialist/architect"
     # kb-tooled roles read the knowledge stores; code-only roles are stateless
     assert "knowledge" in types["agent.devops"]["agent"]["memory"]
-    assert "Stateless" in types["agent.architect"]["agent"]["memory"]
+    assert "Stateless" in types["agent.reviewer"]["agent"]["memory"]
 
 
 def test_ticket_update_show_when_gates_fields():

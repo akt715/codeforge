@@ -314,6 +314,51 @@ function BackendsCard({ s, onSaved }: { s: SettingsSnapshot; onSaved: () => void
   );
 }
 
+/* White-label card: product name (UI sidebar, browser tab, client reports)
+   and accent color. Applied live on save; reload to see the sidebar update. */
+function BrandingCard({ s, onSaved }: {
+  s: SettingsSnapshot; onSaved: () => void;
+}) {
+  const [name, setName] = useState(String(s.brand_name ?? "CodeForge"));
+  const [accent, setAccent] = useState(String(s.brand_accent ?? "") || "#4F46E5");
+  const [busy, setBusy] = useState(false);
+
+  const save = async () => {
+    setBusy(true);
+    try {
+      await api.put("/api/settings/branding",
+        { brand_name: name, brand_accent: accent });
+      toast("Branding saved — reload to apply everywhere", "success");
+      onSaved();
+    } catch (e) { toast(String(e), "error"); }
+    finally { setBusy(false); }
+  };
+
+  return (
+    <div className="card">
+      <h2>Branding</h2>
+      <div className="muted small" style={{ marginBottom: 8 }}>
+        White-label this deployment: the name and accent appear in the UI,
+        browser tab, notifications, and client-facing run reports.
+      </div>
+      <label>Product name</label>
+      <input value={name} maxLength={60}
+        onChange={(e) => setName(e.target.value)} />
+      <label>Accent color</label>
+      <div className="row">
+        <input type="color" value={accent} style={{ width: 44, padding: 2 }}
+          onChange={(e) => setAccent(e.target.value)} />
+        <input value={accent} style={{ width: 110 }}
+          onChange={(e) => setAccent(e.target.value)} />
+      </div>
+      <div className="row" style={{ marginTop: 10 }}>
+        <button className="primary" disabled={busy || !name.trim()} onClick={save}>
+          Save</button>
+      </div>
+    </div>
+  );
+}
+
 export default function Settings() {
   const [settings, setSettings] = useState<SettingsSnapshot | null>(null);
   const [metrics, setMetrics] = useState<SettingsMap | null>(null);
@@ -344,6 +389,7 @@ export default function Settings() {
       <h1>Settings</h1>
       <div className="grid">
         <LLMCard s={settings} onSaved={loadSettings} />
+        <BrandingCard s={settings} onSaved={loadSettings} />
         <BackendsCard s={settings} onSaved={loadSettings} />
         <div className="card">
           <h2>Connectors</h2>

@@ -246,6 +246,19 @@ export interface FlowSchedule {
   last_run_id: string; last_error: string; describe: string;
 }
 
+/* GET /api/org/overview — portfolio rollup across every registered repo. */
+export interface OrgRepoRow {
+  repo_id: string; name: string; verdict: string;
+  findings: { high: number; medium: number; low: number };
+  schedules: number; next_run_at: number | null; delivers: boolean;
+  last_run_id: string; last_run_status: string; last_run_at: number | null;
+}
+export interface OrgOverviewData {
+  repos: OrgRepoRow[];
+  totals: { repos: number; with_schedules: number;
+    findings: { high: number; medium: number; low: number } };
+}
+
 /* GET /api/agents — specialist + test agent catalog with per-role profiles. */
 export interface AgentProfile {
   role: string; provider: string; model: string; max_tokens: number;

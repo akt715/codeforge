@@ -222,6 +222,12 @@ class ScheduleUpdate(BaseModel):
     deliver: bool | None = None
 
 
+class BrandingUpdate(BaseModel):
+    """White-label: product name in UI + reports, #rrggbb accent color."""
+    brand_name: str | None = None
+    brand_accent: str | None = None
+
+
 class FlowGateBody(BaseModel):
     note: str = ""
     reason: str = ""
@@ -354,6 +360,20 @@ def create_app(container: Container | None = None) -> FastAPI:
     @app.get("/api/settings", dependencies=dep)
     def get_settings() -> dict:
         return c.settings_snapshot()
+
+    @app.get("/api/branding")
+    def branding() -> dict:
+        # un-gated: the UI needs the product name/accent before login,
+        # and neither is a secret
+        return c.branding()
+
+    @app.put("/api/settings/branding", dependencies=dep)
+    def update_branding(body: BrandingUpdate) -> dict:
+        try:
+            return c.reconfigure_branding(brand_name=body.brand_name,
+                                          brand_accent=body.brand_accent)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
 
     @app.put("/api/settings/llm", dependencies=dep)
     def update_llm(body: LLMSettingsUpdate) -> dict:
@@ -943,7 +963,8 @@ def create_app(container: Container | None = None) -> FastAPI:
     def _report_html(run_id: str) -> str:
         run = c.flow_runs.get(run_id)               # KeyError -> caller's 404
         return render_report(run, build_trace(run, c.usage),
-                             brand=c.settings.brand_name or "CodeForge")
+                             brand=c.settings.brand_name or "CodeForge",
+                             accent=c.settings.brand_accent or "#4F46E5")
 
     @app.get("/api/flow-runs/{run_id}/report", dependencies=dep)
     def flow_run_report(run_id: str) -> Response:
@@ -981,6 +1002,63 @@ def create_app(container: Container | None = None) -> FastAPI:
                             media_type="text/html")
         except KeyError as exc:
             raise HTTPException(404, str(exc)) from exc
+
+    @app.get("/api/org/overview", dependencies=dep)
+    def org_overview() -> dict:
+        """Portfolio rollup across every registered repo: latest review
+        verdict, open findings by severity, active schedules, and last run.
+        One deployment, N client repos — the retainer control panel."""
+        latest_run_by_repo: dict[str, dict] = {}
+        for r in c.flow_runs.list(limit=300):
+            repo_id = (r.get("inputs") or {}).get("repo_id", "")
+            if repo_id and repo_id not in latest_run_by_repo:
+                latest_run_by_repo[repo_id] = r    # list() is newest-first
+
+        sched_by_repo: dict[str, list[dict]] = {}
+        for s in c.flow_schedules.list():
+            repo_id = (s.get("inputs") or {}).get("repo_id", "")
+            if repo_id:
+                sched_by_repo.setdefault(repo_id, []).append(s)
+
+        repos = []
+        totals = {"high": 0, "medium": 0, "low": 0}
+        for repo in c.pipeline.list_repos():
+            slim = latest_run_by_repo.get(repo["id"])
+            # list() returns slim docs (no context); fetch the full run to read
+            # the agents' verdicts and findings out of the node outputs.
+            run = c.flow_runs.get(slim["id"]) if slim else None
+            sev = {"high": 0, "medium": 0, "low": 0}
+            verdict = ""
+            if run:
+                for node_out in (run.get("context") or {}).values():
+                    if not isinstance(node_out, dict):
+                        continue
+                    if node_out.get("verdict") and not verdict:
+                        verdict = node_out["verdict"]
+                    for f in node_out.get("findings") or []:
+                        s = str(f.get("severity", "")).lower()
+                        if s in sev:
+                            sev[s] += 1
+            for k in totals:
+                totals[k] += sev[k]
+            scheds = sched_by_repo.get(repo["id"], [])
+            repos.append({
+                "repo_id": repo["id"], "name": repo["name"],
+                "verdict": verdict,
+                "findings": sev,
+                "schedules": len(scheds),
+                "next_run_at": min((s["next_run_at"] for s in scheds
+                                    if s.get("enabled") and s.get("next_run_at")),
+                                   default=None),
+                "delivers": any(s.get("deliver") for s in scheds),
+                "last_run_id": run["id"] if run else "",
+                "last_run_status": run["status"] if run else "",
+                "last_run_at": run.get("started_at") if run else None,
+            })
+        return {"repos": repos,
+                "totals": {"repos": len(repos),
+                           "with_schedules": sum(1 for r in repos if r["schedules"]),
+                           "findings": totals}}
 
     @app.get("/api/attention", dependencies=dep)
     def attention() -> dict:

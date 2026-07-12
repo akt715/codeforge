@@ -165,6 +165,22 @@ def cmd_seed_demo(args) -> int:
     return 0
 
 
+def cmd_seed_client(args) -> int:
+    if args.data_dir:
+        os.environ["CODEFORGE_DATA_DIR"] = args.data_dir
+    from codeforge.container import Container
+    from codeforge.offers import seed_client
+    try:
+        result = seed_client(Container(), args.offer, args.repo,
+                             goal=args.goal or "", brand=args.brand or "",
+                             schedule=not args.no_schedule)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    print(result)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="codeforge", description="CodeForge — AI engineering platform")
@@ -191,6 +207,20 @@ def main(argv: list[str] | None = None) -> int:
     status.add_argument("--data-dir", help="data directory")
     demo = sub.add_parser("seed-demo", help="seed the demo workspace")
     demo.add_argument("--data-dir", help="data directory")
+    client = sub.add_parser(
+        "seed-client", help="provision a client engagement: register + index "
+                            "the repo, install the offer's workflows, wire "
+                            "the recurring report schedule")
+    client.add_argument("--offer", required=True,
+                        help="security-review | code-review-board | "
+                             "release-readiness | ticket-to-pr")
+    client.add_argument("--repo", required=True,
+                        help="local path, GitHub URL, or registered repo name")
+    client.add_argument("--goal", help="override the offer's default goal")
+    client.add_argument("--brand", help="white-label product name for this deployment")
+    client.add_argument("--no-schedule", action="store_true",
+                        help="install workflows only, no recurring runs")
+    client.add_argument("--data-dir", help="data directory")
     bridge = sub.add_parser(
         "bridge", help="run the bundled local bridge for the bridge/codex "
                        "providers (needs Node.js + a signed-in CLI)")
@@ -199,7 +229,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     command = args.command or "start"
     return {"start": cmd_start, "stop": cmd_stop, "status": cmd_status,
-            "seed-demo": cmd_seed_demo, "bridge": cmd_bridge}[command](args)
+            "seed-demo": cmd_seed_demo, "seed-client": cmd_seed_client,
+            "bridge": cmd_bridge}[command](args)
 
 
 if __name__ == "__main__":

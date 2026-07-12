@@ -135,7 +135,15 @@ textarea { width: 100%; font-family: inherit; }
 .badge.green { color: var(--green); border-color: var(--green); }
 .badge.red { color: var(--red); border-color: var(--red); }
 .badge.yellow { color: var(--yellow); border-color: var(--yellow); }
+.badge.amber { color: var(--yellow); border-color: var(--yellow); }
 .badge.blue { color: var(--blue); border-color: var(--blue); }
+
+table.rollup { border-collapse: collapse; width: 100%; font-size: 13.5px; }
+table.rollup th { text-align: left; padding: 6px 10px; color: var(--fg2);
+  font-size: 11.5px; text-transform: uppercase; letter-spacing: .04em;
+  border-bottom: 1px solid var(--divider); }
+table.rollup td { padding: 8px 10px; border-bottom: 1px solid var(--divider); }
+table.rollup tbody tr:hover { background: var(--primary-light); }
 .badge.purple { color: var(--purple); border-color: var(--purple); }
 
 .progress-outer { background: var(--bg3); border: 1px solid var(--border); border-radius: 6px;

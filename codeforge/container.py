@@ -15,6 +15,7 @@ from codeforge.agents.reviewer import Reviewer
 from codeforge.agents.specialists import AgentProfiles, SpecialistAgent
 from codeforge.agents.test_agent import TestAgent
 from codeforge.agents.validator import Validator
+import re
 import time
 
 from codeforge.config import (BACKEND_CHOICES, EDITABLE_BACKEND_FIELDS,
@@ -224,6 +225,33 @@ class Container:
                 "latency_ms": round((time.time() - start) * 1000),
                 "sample": (reply or "").strip()[:200]}
 
+    def reconfigure_branding(self, brand_name: str | None = None,
+                             brand_accent: str | None = None) -> dict:
+        """White-label the deployment at runtime: product name in the UI and
+        client reports, accent color in the UI. Persisted like other runtime
+        overrides."""
+        changes: dict = {}
+        if brand_name is not None:
+            name = brand_name.strip()
+            if not name:
+                raise ValueError("brand_name cannot be empty")
+            changes["brand_name"] = name[:60]
+        if brand_accent is not None:
+            accent = brand_accent.strip()
+            if accent and not re.fullmatch(r"#[0-9a-fA-F]{6}", accent):
+                raise ValueError("brand_accent must be a #rrggbb hex color")
+            changes["brand_accent"] = accent
+        if not changes:
+            raise ValueError("no branding fields provided")
+        self.settings = self.settings.model_copy(update=changes)
+        self.storage.settings = self.settings
+        save_overrides(self.settings.data_dir, changes)
+        return self.branding()
+
+    def branding(self) -> dict:
+        return {"name": self.settings.brand_name or "CodeForge",
+                "accent": self.settings.brand_accent or ""}
+
     def reconfigure_connectors(self, **changes) -> dict:
         """Apply connector credentials at runtime and persist them. Integrations
         are stateless REST adapters, so they are simply rebuilt; empty strings
@@ -316,6 +344,7 @@ class Container:
             "jira_configured": bool(s.jira_base_url),
             "slack_configured": bool(s.slack_webhook_url),
             "auth_enabled": bool(s.auth_token),
+            "brand_name": s.brand_name, "brand_accent": s.brand_accent,
             "catalog": {
                 "llm_providers": available_llm_providers(),
                 "llm_models": known_models_by_provider(),
