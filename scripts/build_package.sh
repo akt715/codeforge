@@ -22,3 +22,10 @@ rm -rf dist build *.egg-info
 
 echo "==> done:"
 ls -lh dist/
+
+RELEASE_DIR="${CODEFORGE_RELEASE_DIR:-$HOME/CodeForge-Release}"
+echo "==> copying build to release folder ($RELEASE_DIR)"
+mkdir -p "$RELEASE_DIR"
+cp -R dist/. "$RELEASE_DIR/"
+echo "==> release folder:"
+ls -lh "$RELEASE_DIR"

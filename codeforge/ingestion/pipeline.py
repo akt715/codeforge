@@ -42,6 +42,9 @@ IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{3,}")
 RUNNING, PAUSED, STOPPING, STOPPED = "running", "paused", "stopping", "stopped"
 CANCELLED, COMPLETED, FAILED, PENDING = "cancelled", "completed", "failed", "pending"
 ACTIVE_STATES = {PENDING, RUNNING, PAUSED, STOPPING}
+# Immutable once reached. STOPPED is deliberately not terminal — stop() keeps
+# the remaining queue precisely so resume() can pick the run back up.
+TERMINAL_STATES = (COMPLETED, FAILED, CANCELLED)
 
 
 class _RunControl:
@@ -175,11 +178,16 @@ class PipelineService:
         return self.run_status(run_id)
 
     def pause(self, run_id: str) -> dict:
+        run = self._run_row(run_id)
         ctl = self._controls.get(run_id)
         if ctl:
             ctl.pause.set()
-        self._set_status(run_id, PAUSED)
-        self.bus.publish("pipeline.paused", run_id=run_id)
+        # only an in-flight run can pause — a pause click on a finished run
+        # must not rewrite its status (the _set_status guard backstops the
+        # race where the run completes between this read and the write)
+        if run["status"] in (PENDING, RUNNING):
+            self._set_status(run_id, PAUSED)
+            self.bus.publish("pipeline.paused", run_id=run_id)
         return self.run_status(run_id)
 
     def resume(self, run_id: str) -> dict:
@@ -256,6 +264,24 @@ class PipelineService:
     # ================= progress =========================================
     def run_status(self, run_id: str) -> dict:
         run = self._run_row(run_id)
+        # Heal orphans: a run whose status says active but whose worker
+        # thread no longer exists in this process can never progress or
+        # finish (e.g. the process was SIGKILLed mid-run, or another process
+        # sharing this DB died without its crash handler firing). Same remedy
+        # as recover_after_restart: park it paused so Resume respawns it.
+        # (Like restart recovery, this assumes one server process per DB.)
+        # PAUSED itself is excluded — a paused run legitimately has no worker.
+        if run["status"] in (PENDING, RUNNING, STOPPING):
+            with self._lock:
+                thread = self._threads.get(run_id)
+                alive = thread is not None and thread.is_alive()
+            if not alive:
+                log.warning("run %s is %s with no live worker — healing to paused",
+                            run_id, run["status"])
+                self._set_status(run_id, PAUSED)
+                self.db.execute("UPDATE file_tasks SET status='pending' "
+                                "WHERE run_id=? AND status='processing'", (run_id,))
+                run = self._run_row(run_id)
         counts = {r["status"]: r["c"] for r in self.db.query(
             "SELECT status, COUNT(*) c FROM file_tasks WHERE run_id=? GROUP BY status", (run_id,))}
         completed = counts.get(COMPLETED, 0)
@@ -359,8 +385,12 @@ class PipelineService:
             repo = self.get_repo(repo_id)
             repo_dir = Path(repo["local_path"])
             linker = GraphLinker(self.graph, repo_id)
-            self.db.execute("UPDATE pipeline_runs SET status='running', started_at=COALESCE(started_at,?)"
-                            " WHERE id=?", (time.time(), run_id))
+            # guarded: a cancel that lands before the worker gets here must
+            # not be flipped back to running
+            self.db.execute(
+                "UPDATE pipeline_runs SET status='running', started_at=COALESCE(started_at,?)"
+                " WHERE id=? AND status NOT IN ('completed','failed','cancelled')",
+                (time.time(), run_id))
             pool = ThreadPoolExecutor(max_workers=max(1, self.settings.pipeline_concurrency))
 
             while True:
@@ -389,6 +419,14 @@ class PipelineService:
             ctl.current_stage = "linking"
             self._update_current(run_id, "", "linking")
             link_stats = linker.global_pass()
+            # a cancel/stop that arrived during the linking stage was not seen
+            # by the loop's checks — honor it instead of declaring completion
+            if ctl.cancel.is_set():
+                return
+            if ctl.stop.is_set():
+                self._set_status(run_id, STOPPED)
+                self.bus.publish("pipeline.stopped", run_id=run_id)
+                return
             if gitops.is_git_repo(repo_dir):
                 self.db.execute("UPDATE repos SET last_indexed_commit=?, updated_at=? WHERE id=?",
                                 (gitops.head_commit(repo_dir), time.time(), repo_id))
@@ -402,8 +440,12 @@ class PipelineService:
                      extra={"repo_id": repo_id, "run_id": run_id})
         except Exception as exc:
             log.exception("pipeline run %s crashed", run_id)
-            self.db.execute("UPDATE pipeline_runs SET status='failed', error=?, finished_at=? WHERE id=?",
-                            (str(exc)[:1000], time.time(), run_id))
+            # guarded like _set_status: a crash on the way out of an already
+            # cancelled/completed run must not rewrite its terminal status
+            self.db.execute(
+                "UPDATE pipeline_runs SET status='failed', error=?, finished_at=? "
+                "WHERE id=? AND status NOT IN ('completed','failed','cancelled')",
+                (str(exc)[:1000], time.time(), run_id))
             self.bus.publish("pipeline.failed", run_id=run_id, error=str(exc)[:300])
         finally:
             with self._lock:
@@ -534,11 +576,20 @@ class PipelineService:
         return row
 
     def _set_status(self, run_id: str, status: str, finished: bool = False) -> None:
+        """Transition-guarded status write: terminal states are immutable.
+        Status writes race across threads (control endpoints vs the worker's
+        final write) — an unguarded UPDATE let a late `resume`/`pause` stamp
+        a completed run back to running forever, and let the worker's
+        COMPLETED clobber a cancel that landed during the linking stage.
+        Last-writer-wins is replaced by first-terminal-wins."""
+        guard = f" AND status NOT IN ({','.join('?' * len(TERMINAL_STATES))})"
         if finished:
-            self.db.execute("UPDATE pipeline_runs SET status=?, finished_at=? WHERE id=?",
-                            (status, time.time(), run_id))
+            self.db.execute(
+                f"UPDATE pipeline_runs SET status=?, finished_at=? WHERE id=?{guard}",
+                (status, time.time(), run_id, *TERMINAL_STATES))
         else:
-            self.db.execute("UPDATE pipeline_runs SET status=? WHERE id=?", (status, run_id))
+            self.db.execute(f"UPDATE pipeline_runs SET status=? WHERE id=?{guard}",
+                            (status, run_id, *TERMINAL_STATES))
 
     def _update_current(self, run_id: str, path: str, stage: str) -> None:
         self.db.execute("UPDATE pipeline_runs SET current_file=?, current_stage=? WHERE id=?",
