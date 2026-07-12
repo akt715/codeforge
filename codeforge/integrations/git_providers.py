@@ -23,9 +23,9 @@ def _slug(repo_url: str) -> str:
 @register_git_provider("github")
 @connector(ConnectorManifest(
     id="github", kind="git", title="GitHub",
-    capabilities=("create_pull_request", "get_issue", "repo_slug",
-                  "list_issues", "list_pull_requests", "list_labels",
-                  "list_milestones", "list_releases", "fork"),
+    capabilities=("create_pull_request", "get_issue", "get_pull_request",
+                  "repo_slug", "list_issues", "list_pull_requests",
+                  "list_labels", "list_milestones", "list_releases", "fork"),
     config=(ConfigField("github_token", secret=True),)))
 class GitHubProvider(GitProvider):
     name = "github"
@@ -100,6 +100,21 @@ class GitHubProvider(GitProvider):
         return {"key": f"#{number}", "title": data.get("title", ""),
                 "description": data.get("body") or "", "status": data.get("state", ""),
                 "url": data.get("html_url", "")}
+
+    def get_pull_request(self, repo_url: str, number: int) -> dict:
+        """One PR with the review-relevant metadata a fetched issue lacks:
+        head/base branches, draft state, and merge status."""
+        slug = self.repo_slug(repo_url)
+        data = httpx.get(f"{self.api}/repos/{slug}/pulls/{number}",
+                         headers=self._headers(), timeout=30).json()
+        return {"key": f"#{number}", "title": data.get("title", ""),
+                "description": data.get("body") or "",
+                "status": data.get("state", ""), "url": data.get("html_url", ""),
+                "head": (data.get("head") or {}).get("ref", ""),
+                "base": (data.get("base") or {}).get("ref", ""),
+                "draft": data.get("draft", False),
+                "merged": data.get("merged", False),
+                "author": (data.get("user") or {}).get("login", "")}
 
     def _get_list(self, slug: str, path: str, params: dict) -> list[dict]:
         resp = httpx.get(f"{self.api}/repos/{slug}/{path}", headers=self._headers(),

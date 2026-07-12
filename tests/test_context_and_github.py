@@ -258,7 +258,8 @@ def test_github_template_installs(client):
     assert any(t["id"] == "github-issue-to-pr" for t in templates)
     flow = client.post("/api/flows/library/github-issue-to-pr/install")
     assert flow.status_code == 201, flow.text
-    assert any(n["type"] == "github_issue_fetch" for n in flow.json()["nodes"])
+    # the template fetches through the unified auto-detecting shape
+    assert any(n["type"] == "fetch_resource" for n in flow.json()["nodes"])
 
 def test_github_provider_can_push_and_ensure_fork(monkeypatch):
     gh = GitHubProvider(token="t")

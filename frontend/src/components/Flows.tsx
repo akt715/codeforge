@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { api, BusEvent, ContextConfig, ContextSource, FlowDef, FlowEdge, FlowNode,
-  FlowRun, FlowTemplate, NodeType, NodeTypeField, Repo, ResolveResult, RunTrace,
-  Workflow } from "../api";
+import { AgentInfo, api, BusEvent, Connector, ContextConfig, ContextSource, FlowDef,
+  FlowEdge, FlowNode, FlowRun, FlowTemplate, NodeType, NodeTypeField, Prompt, Repo,
+  ResolveResult, RunTrace, Workflow } from "../api";
 import FlowCanvas, { CanvasHandle, NodeMeta } from "./FlowCanvas";
 import { CommandPalette, ContextMenu, EmptyState, Icon, MenuItem, Modal,
   PaletteAction, Skeleton, toast, useLocalStorage } from "./ui";
@@ -23,7 +23,8 @@ const CATEGORY_ICONS: Record<string, string> = {
 const TYPE_ICONS: Record<string, string> = {
   start: "play", end: "flag", approval: "user-check", condition: "git-branch",
   transform: "terminal", delay: "clock", ticket_fetch: "tag", ticket_comment: "message",
-  github_issues: "github", github_issue_fetch: "github", notify: "bell",
+  github_issues: "github", github_issue_fetch: "github", fetch_resource: "github",
+  notify: "bell",
   webhook: "globe", context_gather: "layout", kb_search: "search", kb_save: "bookmark",
   prompt: "terminal", code_search: "search", coding_workflow: "code",
   ticket_update: "tag", ticket_transition: "tag", ci_trigger: "zap",
@@ -35,7 +36,14 @@ const statusBadge: Record<string, string> = {
   paused: "yellow", failed: "red", rejected: "red", cancelled: "",
 };
 
-const JSON_FIELDS = new Set(["sources", "variables", "payload"]);
+const JSON_FIELDS = new Set(["sources", "variables", "payload", "fields", "inputs"]);
+
+/* A field hidden by its show_when condition (e.g. ticket_update's Comment
+   when the action is "change_status") is neither rendered nor validated. */
+function fieldVisible(f: NodeTypeField, node: FlowNode): boolean {
+  return Object.entries(f.show_when ?? {}).every(
+    ([k, v]) => String(node.config[k] ?? "") === String(v));
+}
 
 function metaFor(nodeTypes: NodeType[]): (type: string) => NodeMeta {
   return (type) => {
@@ -45,7 +53,7 @@ function metaFor(nodeTypes: NodeType[]): (type: string) => NodeMeta {
   };
 }
 
-export default function Flows() {
+export default function Flows({ onNavigate }: { onNavigate?: (page: string) => void }) {
   const [view, setView] = useState<View>({ kind: "list" });
   const [nodeTypes, setNodeTypes] = useState<NodeType[]>([]);
 
@@ -54,7 +62,7 @@ export default function Flows() {
   }, []);
 
   if (view.kind === "edit")
-    return <Designer flowId={view.flowId} nodeTypes={nodeTypes}
+    return <Designer flowId={view.flowId} nodeTypes={nodeTypes} onNavigate={onNavigate}
       onBack={() => setView({ kind: "list" })}
       onRun={(runId) => setView({ kind: "run", runId })} />;
   if (view.kind === "run")
@@ -387,11 +395,13 @@ export function ContextChips({ sources }: { sources: ContextSource[] }) {
   );
 }
 
-/* The Context section at the bottom of the designer: reusable context for the
-   whole workflow — paste or drop a GitHub repo / Confluence page / docs URL /
-   knowledge id, pick indexed repos and knowledge scopes, or write a note.
-   Context-aware nodes (Gather context, Coding workflow) consume these
-   automatically. */
+/* The Context section at the bottom of the designer: THE place to attach
+   context for the whole workflow — paste or drop a GitHub repo / Confluence
+   page / docs URL / knowledge id, pick indexed repos and knowledge scopes,
+   or write a note. The engine delivers these only to shapes that consume
+   external context (e.g. Coding workflow); other shapes never receive them,
+   so nothing is configured per-shape and no tokens are spent where context
+   is useless. */
 function ContextPanel({ sources, repos, onChange, collapsed, onToggle }: {
   sources: ContextSource[]; repos: Repo[];
   onChange: (next: ContextSource[]) => void;
@@ -472,8 +482,8 @@ function ContextPanel({ sources, repos, onChange, collapsed, onToggle }: {
           <span className="badge">{sources.length}</span>
         </span>
         <span className="small muted">
-          reusable context for the whole workflow — repos, docs, pages, and
-          notes every context-aware node includes automatically
+          repos, docs, pages, and notes for the whole workflow — delivered
+          automatically to the shapes that use context, and only to them
         </span>
       </div>
 
@@ -583,61 +593,12 @@ function NoteModal({ onClose, onSave }: {
   );
 }
 
-/* ================= context-source builder (inline JSON helper) ============ */
-
-function SourceBuilder({ value, onChange }: {
-  value: string; onChange: (next: string) => void;
-}) {
-  const [kind, setKind] = useState("kb_scope");
-  const [ref, setRef] = useState("org");
-  const [priority, setPriority] = useState(3);
-
-  const add = () => {
-    if (!ref.trim()) return;
-    let list: unknown[];
-    try { list = JSON.parse(value || "[]"); } catch { list = []; }
-    if (!Array.isArray(list)) list = [];
-    list.push({ kind, ref: ref.trim(), priority });
-    onChange(JSON.stringify(list));
-  };
-
-  return (
-    <div className="row" style={{ marginTop: 4, flexWrap: "wrap", gap: 4 }}>
-      <select value={kind} style={{ width: 100 }}
-        onChange={(e) => {
-          setKind(e.target.value);
-          setRef(e.target.value === "kb_scope" ? "org" : "");
-        }}>
-        <option value="kb_scope">KB scope</option>
-        <option value="repo">repo</option>
-        <option value="doc">document</option>
-        <option value="note">note</option>
-      </select>
-      {kind === "kb_scope" ? (
-        <select value={ref} style={{ width: 100 }} onChange={(e) => setRef(e.target.value)}>
-          <option value="personal">personal</option>
-          <option value="team">team</option>
-          <option value="org">org</option>
-        </select>
-      ) : (
-        <input style={{ flex: 1, minWidth: 90 }} value={ref}
-          placeholder={kind === "repo" ? "repo id" : "knowledge entry id"}
-          onChange={(e) => setRef(e.target.value)} />
-      )}
-      <select value={priority} style={{ width: 60 }} title="priority (1-5)"
-        onChange={(e) => setPriority(Number(e.target.value))}>
-        {[1, 2, 3, 4, 5].map((p) => <option key={p} value={p}>p{p}</option>)}
-      </select>
-      <button onClick={add}><Icon name="plus" size={12} /> source</button>
-    </div>
-  );
-}
-
 /* ================= designer ================= */
 
 interface Snap { nodes: FlowNode[]; edges: FlowEdge[]; context: ContextSource[]; name: string }
 
 function fieldError(f: NodeTypeField, node: FlowNode): string {
+  if (!fieldVisible(f, node)) return "";
   const s = String(node.config[f.name] ?? "").trim();
   if (f.required && !s) return "required";
   if (!s || s.includes("{{")) return "";
@@ -649,9 +610,10 @@ function fieldError(f: NodeTypeField, node: FlowNode): string {
   return "";
 }
 
-function Designer({ flowId, nodeTypes, onBack, onRun }: {
+function Designer({ flowId, nodeTypes, onBack, onRun, onNavigate }: {
   flowId: string; nodeTypes: NodeType[];
   onBack: () => void; onRun: (runId: string) => void;
+  onNavigate?: (page: string) => void;
 }) {
   const [flow, setFlow] = useState<FlowDef | null>(null);
   const [nodes, setNodes] = useState<FlowNode[]>([]);
@@ -659,6 +621,9 @@ function Designer({ flowId, nodeTypes, onBack, onRun }: {
   const [context, setContext] = useState<ContextSource[]>([]);
   const [name, setName] = useState("");
   const [repos, setRepos] = useState<Repo[]>([]);
+  const [prompts, setPrompts] = useState<Prompt[]>([]);
+  const [connectors, setConnectors] = useState<Connector[]>([]);
+  const [agents, setAgents] = useState<AgentInfo[]>([]);
   const [selected, setSelected] = useState<string[]>([]);
   const [connecting, setConnecting] = useState("");
   const [dirty, setDirty] = useState(false);
@@ -685,6 +650,9 @@ function Designer({ flowId, nodeTypes, onBack, onRun }: {
       setContext(f.context ?? []);
     }).catch((e) => toast(e, "error"));
     api.get<Repo[]>("/api/repos").then(setRepos).catch(() => {});
+    api.get<Prompt[]>("/api/prompts").then(setPrompts).catch(() => {});
+    api.get<Connector[]>("/api/connectors").then(setConnectors).catch(() => {});
+    api.get<AgentInfo[]>("/api/agents").then(setAgents).catch(() => {});
   }, [flowId]);
 
   const nodeMeta = useMemo(() => metaFor(nodeTypes), [nodeTypes]);
@@ -948,6 +916,7 @@ function Designer({ flowId, nodeTypes, onBack, onRun }: {
     const q = paletteQuery.trim().toLowerCase();
     const groups: Record<string, NodeType[]> = {};
     nodeTypes
+      .filter((t) => !t.hidden)   // merged-away shapes stay editable, not offered
       .filter((t) => !q || t.title.toLowerCase().includes(q)
         || t.type.toLowerCase().includes(q) || t.description.toLowerCase().includes(q))
       .forEach((t) => { (groups[t.category] ??= []).push(t); });
@@ -987,7 +956,7 @@ function Designer({ flowId, nodeTypes, onBack, onRun }: {
     { id: "ctx", title: "Toggle context panel", section: "Actions", icon: "database",
       run: () => setCtxCollapsed(ctxCollapsed === "1" ? "0" : "1") },
     { id: "back", title: "Back to workflows", section: "Actions", icon: "arrow-left", run: onBack },
-    ...nodeTypes.map((t) => ({
+    ...nodeTypes.filter((t) => !t.hidden).map((t) => ({
       id: `add-${t.type}`, title: `Add node: ${t.title}`, section: "Add node",
       icon: TYPE_ICONS[t.type] ?? CATEGORY_ICONS[t.category] ?? "box",
       run: () => addNode(t),
@@ -1181,19 +1150,38 @@ function Designer({ flowId, nodeTypes, onBack, onRun }: {
             <div className="small muted" style={{ margin: "4px 0 2px" }}>{spec.description}</div>
             <div className="small muted mono">id: {node.id}</div>
 
+            {spec.hidden && (
+              <div className="callout warn small" style={{ margin: "6px 0" }}>
+                This shape has been retired from the palette — it still runs,
+                but new workflows should use its successor (see the palette).
+              </div>
+            )}
+            {spec.consumes_context && (
+              <div className="row small muted" style={{ gap: 6, margin: "6px 0" }}>
+                <Icon name="database" size={12} />
+                receives the workflow's Context section automatically
+              </div>
+            )}
+
+            {spec.agent && <AgentCapabilityCard spec={spec} agents={agents}
+              prompts={prompts} onPromptsChanged={() =>
+                api.get<Prompt[]>("/api/prompts").then(setPrompts).catch(() => {})} />}
+
             <label>Label</label>
             <input value={node.label}
               onChange={(e) => patchNode({ label: e.target.value })} />
 
-            {spec.fields.filter((f) => f.required).map((f) =>
+            {spec.fields.filter((f) => !f.advanced && fieldVisible(f, node)).map((f) =>
               <ConfigField key={f.name} f={f} node={node} repos={repos}
+                prompts={prompts} connectors={connectors} onNavigate={onNavigate}
                 patchConfig={patchConfig} smartResolve={smartResolve} />)}
 
-            {spec.fields.some((f) => !f.required) && (
-              <details className="advanced" open={spec.fields.every((f) => !f.required)}>
+            {spec.fields.some((f) => f.advanced && fieldVisible(f, node)) && (
+              <details className="advanced">
                 <summary><Icon name="sliders" size={13} /> Advanced</summary>
-                {spec.fields.filter((f) => !f.required).map((f) =>
+                {spec.fields.filter((f) => f.advanced && fieldVisible(f, node)).map((f) =>
                   <ConfigField key={f.name} f={f} node={node} repos={repos}
+                    prompts={prompts} connectors={connectors} onNavigate={onNavigate}
                     patchConfig={patchConfig} smartResolve={smartResolve} />)}
               </details>
             )}
@@ -1217,31 +1205,208 @@ function Designer({ flowId, nodeTypes, onBack, onRun }: {
   );
 }
 
-/* One config field with live validation + smart behaviors (repo dropdown,
-   URL paste resolution, JSON source builder). */
-function ConfigField({ f, node, repos, patchConfig, smartResolve }: {
+/* The Agent shape as a capability card, not a config form: what the agent is
+   for, which tools and integrations it may use, what it is allowed to do,
+   what it remembers, and how it runs — visible before any field is touched.
+   The system prompt is collapsible and editable; edits persist to the prompt
+   library as "specialist/<role>", the per-deployment override every run of
+   this role picks up. */
+function AgentCapabilityCard({ spec, agents, prompts, onPromptsChanged }: {
+  spec: NodeType; agents: AgentInfo[]; prompts: Prompt[];
+  onPromptsChanged: () => void;
+}) {
+  const card = spec.agent!;
+  const info = agents.find((a) => a.role === card.role);
+  const override = card.prompt_override_name
+    ? prompts.find((p) => p.name === card.prompt_override_name) : undefined;
+  const effective = override?.template ?? card.system_prompt;
+  const [draft, setDraft] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const savePrompt = async () => {
+    if (draft === null || !card.prompt_override_name) return;
+    setBusy(true);
+    try {
+      if (override) {
+        await api.put(`/api/prompts/${override.id}`,
+          { template: draft, change_note: "edited from Workflow Studio" });
+      } else {
+        await api.post("/api/prompts", {
+          name: card.prompt_override_name, template: draft,
+          category: "specialist",
+          description: `System prompt override for the ${spec.title} agent`,
+          tags: ["specialist"],
+        });
+      }
+      toast("System prompt saved — every run of this agent now uses it.", "success");
+      setDraft(null);
+      onPromptsChanged();
+    } catch (e) { toast(e, "error"); } finally { setBusy(false); }
+  };
+
+  const resetPrompt = async () => {
+    if (!override) return;
+    if (!confirm("Remove the custom prompt and return to the built-in one?")) return;
+    setBusy(true);
+    try {
+      await api.del(`/api/prompts/${override.id}`);
+      toast("Back to the built-in system prompt.", "success");
+      setDraft(null);
+      onPromptsChanged();
+    } catch (e) { toast(e, "error"); } finally { setBusy(false); }
+  };
+
+  return (
+    <div className="card agent-card" style={{ margin: "8px 0", padding: 10 }}>
+      <div className="small" style={{ marginBottom: 6 }}>
+        <strong>Purpose</strong>
+        <div className="muted">{card.purpose}</div>
+      </div>
+
+      <div className="small" style={{ marginBottom: 6 }}>
+        <strong>Tools & integrations</strong>
+        <div className="ctx-chips" style={{ marginTop: 4 }}>
+          {card.tools.map((t) => (
+            <span key={t.id} className="ctx-chip" title={t.id}>
+              <Icon name="zap" size={12} /><span className="ctx-label">{t.label}</span>
+            </span>
+          ))}
+          {card.tools.length === 0 && <span className="muted">none — LLM only</span>}
+        </div>
+      </div>
+
+      <div className="small" style={{ marginBottom: 6 }}>
+        <strong>Permissions</strong>
+        <ul style={{ margin: "4px 0 0 16px", padding: 0 }}>
+          {card.permissions.map((p) => <li key={p} className="muted">{p}</li>)}
+        </ul>
+      </div>
+
+      <div className="small" style={{ marginBottom: 6 }}>
+        <strong>Memory</strong>
+        <div className="muted">{card.memory}</div>
+      </div>
+
+      <div className="small" style={{ marginBottom: 6 }}>
+        <strong>Runtime</strong>
+        <div className="muted">
+          model: {info?.profile.model || "platform default"}
+          {info?.profile.provider ? ` · provider: ${info.profile.provider}` : ""}
+          {" · retries & timeouts under Advanced"}
+        </div>
+        {info && !info.profile.enabled && (
+          <div className="callout err small" style={{ marginTop: 4 }}>
+            This agent is disabled (Settings → Agents) — runs will fail.
+          </div>
+        )}
+      </div>
+
+      {card.system_prompt && (
+        <details>
+          <summary className="small" style={{ cursor: "pointer" }}>
+            <strong>System prompt</strong>{" "}
+            <span className="muted">{override ? "customized" : "built-in"}</span>
+          </summary>
+          <textarea rows={8} className="mono small" style={{ width: "100%", marginTop: 6 }}
+            value={draft ?? effective}
+            onChange={(e) => setDraft(e.target.value)} />
+          <div className="row" style={{ marginTop: 6, justifyContent: "flex-end" }}>
+            {override && (
+              <button className="ghost small" disabled={busy} onClick={resetPrompt}>
+                Reset to built-in</button>
+            )}
+            <button className="primary small" disabled={busy || draft === null || draft === effective}
+              onClick={savePrompt}><Icon name="save" /> Save prompt</button>
+          </div>
+        </details>
+      )}
+    </div>
+  );
+}
+
+const CHANNEL_TITLES: Record<string, string> = {
+  slack: "Slack", teams: "Microsoft Teams", google_chat: "Google Chat",
+  email: "Email",
+};
+
+/* One config field with live validation + smart UI: real dropdowns for
+   select fields, a prompt-library picker, a communication-provider picker
+   with configured/not-configured status, repo autofill, and URL paste
+   resolution. */
+function ConfigField({ f, node, repos, prompts, connectors, onNavigate,
+  patchConfig, smartResolve }: {
   f: NodeTypeField; node: FlowNode; repos: Repo[];
+  prompts: Prompt[]; connectors: Connector[];
+  onNavigate?: (page: string) => void;
   patchConfig: (key: string, value: unknown) => void;
   smartResolve: (nodeId: string, field: string, value: string) => void;
 }) {
   const err = fieldError(f, node);
   const value = String(node.config[f.name] ?? "");
+
+  /* Notify's "Send via": configured providers are selectable; unconfigured
+     ones read "not configured" and picking one offers a Configure action. */
+  if (f.source === "notify_channels") {
+    const notifiers = connectors.filter((c) => c.kind === "notify");
+    const byId = new Map(notifiers.map((c) => [c.id, c]));
+    const chosen = value || String(f.default ?? "all");
+    const unconfigured = chosen !== "all" && byId.get(chosen)?.configured === false;
+    return (
+      <div className={err ? "field invalid" : "field"}>
+        <label>{f.label}{f.required ? " *" : ""}
+          {err && <span className="field-err">{err}</span>}</label>
+        <select value={chosen} onChange={(e) => patchConfig(f.name, e.target.value)}>
+          <option value="all">All configured providers</option>
+          {(f.options.length ? f.options : [...byId.keys()])
+            .filter((o) => o !== "all")
+            .map((o) => {
+              const c = byId.get(o);
+              const title = c?.title ?? CHANNEL_TITLES[o] ?? o;
+              return <option key={o} value={o}>
+                {title}{c?.configured === false ? " — not configured" : ""}
+              </option>;
+            })}
+        </select>
+        {unconfigured && (
+          <div className="callout warn small row spread" style={{ marginTop: 6 }}>
+            <span>{byId.get(chosen)?.title ?? chosen} is not configured.</span>
+            {onNavigate && (
+              <button className="small" onClick={() => onNavigate("connectors")}>
+                Configure</button>
+            )}
+          </div>
+        )}
+        {f.help && <div className="small muted">{f.help}</div>}
+      </div>
+    );
+  }
+
   return (
     <div className={err ? "field invalid" : "field"}>
       <label>{f.label}{f.required ? " *" : ""}
         {err && <span className="field-err">{err}</span>}</label>
-      {f.kind === "textarea" ? <>
+      {f.kind === "textarea" ? (
         <textarea rows={3} className={JSON_FIELDS.has(f.name) ? "mono" : ""}
           value={value} onChange={(e) => patchConfig(f.name, e.target.value)} />
-        {f.name === "sources" && (
-          <SourceBuilder value={value || "[]"}
-            onChange={(next) => patchConfig(f.name, next)} />
-        )}
-      </> : f.kind === "bool" ? (
+      ) : f.kind === "bool" ? (
         <select value={String(node.config[f.name] ?? f.default)}
           onChange={(e) => patchConfig(f.name, e.target.value === "true")}>
           <option value="true">yes</option>
           <option value="false">no</option>
+        </select>
+      ) : f.source === "prompts" && prompts.length > 0 ? (
+        <select value={value} onChange={(e) => patchConfig(f.name, e.target.value)}>
+          <option value="">choose a prompt…</option>
+          {prompts.map((p) => <option key={p.id} value={p.name}>{p.name}</option>)}
+          {value && !prompts.some((p) => p.name === value || p.id === value) && (
+            <option value={value}>{value}</option>
+          )}
+        </select>
+      ) : f.kind === "select" && f.options.length > 0 ? (
+        <select value={value || String(f.default ?? "")}
+          onChange={(e) => patchConfig(f.name, e.target.value)}>
+          {f.options.map((o) => <option key={o} value={o}>{o.replace(/_/g, " ")}</option>)}
+          {value && !f.options.includes(value) && <option value={value}>{value}</option>}
         </select>
       ) : <>
         {/* text even for number fields so URLs and {{templates}} paste cleanly */}

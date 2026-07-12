@@ -347,13 +347,14 @@ class FlowRunner:
             run_token = _current_run_id.set(run_id)
             sink_token = _child_sink.set(self._record_child_workflow)
             attempt = 0
+            exec_ctx = self._node_context(run, spec)
             try:
                 while True:
                     attempt += 1
                     try:
                         config = render_value(dict(node_def.get("config", {})),
-                                              run["context"])
-                        output = EXECUTORS[node_def["type"]](config, run["context"],
+                                              exec_ctx)
+                        output = EXECUTORS[node_def["type"]](config, exec_ctx,
                                                              self.services, node_def)
                         break
                     except Exception as exc:  # noqa: BLE001 — retry, then fail the run
@@ -419,6 +420,22 @@ class FlowRunner:
             self.store.put(RUNS, run_id, run)
             self.bus.publish("flow.node.finished", run_id=run_id, node_id=node_id,
                              status="done")
+
+    def _node_context(self, run: dict, spec) -> dict:
+        """The context view a node executes against. The flow's Context
+        section is delivered only to shapes declared `consumes_context`;
+        every other shape sees just its repo entries (kept for repository
+        fallback), so knowledge/docs/notes never reach — or spend tokens
+        on — shapes that have no use for them."""
+        if spec.consumes_context:
+            return run["context"]
+        sources = run["context"].get("flow", {}).get("context_sources", [])
+        repos_only = [s for s in sources if s.get("kind") == "repo"]
+        if len(repos_only) == len(sources):
+            return run["context"]
+        ctx = dict(run["context"])
+        ctx["flow"] = dict(ctx.get("flow", {}), context_sources=repos_only)
+        return ctx
 
     def _is_reachable(self, run: dict, node_id: str) -> bool:
         incoming = [e for e in run["edges"] if e["target"] == node_id]

@@ -10,13 +10,22 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from codeforge.agents.specialists import ROLES
+from codeforge.agents.specialists import ROLE_TOOLS, ROLES, SPECIALIST_SYSTEM
 
 
 def field(name: str, label: str, kind: str = "text", default: Any = "",
-          required: bool = False, help: str = "") -> dict:
+          required: bool = False, help: str = "",
+          options: list | None = None, advanced: bool = False,
+          show_when: dict | None = None, source: str = "") -> dict:
+    """One designer config field. `options` makes a select a real dropdown;
+    `advanced` tucks the field under Advanced settings regardless of
+    `required`; `show_when` ({other_field: value}) hides the field until the
+    sibling field holds that value; `source` names a platform collection
+    ("repos", "prompts", "notify_channels") the UI offers as choices."""
     return {"name": name, "label": label, "kind": kind, "default": default,
-            "required": required, "help": help}
+            "required": required, "help": help, "options": options or [],
+            "advanced": advanced, "show_when": show_when or {},
+            "source": source}
 
 
 @dataclass(frozen=True)
@@ -27,6 +36,9 @@ class NodeSpec:
     description: str
     fields: tuple[dict, ...] = ()
     gate: bool = False            # pauses the run for human approval
+    hidden: bool = False          # executable (old flows/API) but off the palette
+    consumes_context: bool = False  # receives the flow's Context section sources
+    agent: dict | None = None     # capability-card metadata for agent shapes
 
 
 NODE_SPECS: dict[str, NodeSpec] = {}
@@ -48,22 +60,26 @@ def node(spec: NodeSpec):
 # delay, gates) have nothing worth retrying.
 _RETRYABLE_CATEGORIES = {"connector", "agent", "knowledge", "code"}
 _RELIABILITY_FIELDS = (
-    field("retries", "Retries",
+    field("retries", "Retries", advanced=True,
           help="re-run this step up to N extra times if it fails "
                "(0 = fail the run on first error)"),
-    field("retry_delay_s", "Retry delay (s)",
+    field("retry_delay_s", "Retry delay (s)", advanced=True,
           help="seconds to wait between attempts (default 5)"),
 )
 
 
 def describe_node_types() -> list[dict]:
-    """Palette metadata for the designer UI."""
+    """Palette metadata for the designer UI. Hidden specs (shapes merged into
+    a successor) are included so flows saved against them stay editable, but
+    the designer keeps them off the palette."""
     return [{"type": s.type, "title": s.title, "category": s.category,
              "description": s.description,
              "fields": list(s.fields) + (list(_RELIABILITY_FIELDS)
                                          if s.category in _RETRYABLE_CATEGORIES
                                          and not s.gate else []),
-             "gate": s.gate}
+             "gate": s.gate, "hidden": s.hidden,
+             "consumes_context": s.consumes_context,
+             **({"agent": s.agent} if s.agent else {})}
             for s in NODE_SPECS.values()]
 
 
@@ -95,7 +111,8 @@ def _approval(config, ctx, svc, node_def):
                "Compares two values; edges labeled true/false pick the branch.",
                (field("left", "Left value", required=True),
                 field("op", "Operator", "select", default="equals",
-                      help="equals | not_equals | contains | not_empty | gte | lte"),
+                      options=["equals", "not_equals", "contains",
+                               "not_empty", "gte", "lte"]),
                 field("right", "Right value"))))
 def _condition(config, ctx, svc, node_def):
     left, right = str(config.get("left", "")), str(config.get("right", ""))
@@ -144,65 +161,89 @@ def _ticket_key(value) -> str:
     return (extract_ticket_key(raw) or raw) if "://" in raw else raw
 
 
+def _tracker(svc):
+    tracker = svc.get_tracker()
+    if tracker is None:
+        raise RuntimeError("no issue tracker configured (Settings → Connectors)")
+    return tracker
+
+
+# Superseded by fetch_resource (auto-detects tickets vs GitHub issues/PRs);
+# hidden but executable so flows saved against it keep running.
 @node(NodeSpec("ticket_fetch", "Fetch ticket", "connector",
                "Reads an issue from the configured tracker (Jira/Linear).",
                (field("key", "Ticket key or URL", required=True,
                       help="e.g. ABC-123, a pasted issue URL, or "
-                           "{{start.ticket_key}}"),)))
+                           "{{start.ticket_key}}"),), hidden=True))
 def _ticket_fetch(config, ctx, svc, node_def):
-    tracker = svc.get_tracker()
-    if tracker is None:
-        raise RuntimeError("no issue tracker configured (Settings → Connectors)")
-    return tracker.get_issue(_ticket_key(config["key"]))
-
-
-@node(NodeSpec("ticket_comment", "Comment on ticket", "connector",
-               "Writes a comment back to the issue tracker.",
-               (field("key", "Ticket key or URL", required=True),
-                field("comment", "Comment", "textarea", required=True))))
-def _ticket_comment(config, ctx, svc, node_def):
-    tracker = svc.get_tracker()
-    if tracker is None:
-        raise RuntimeError("no issue tracker configured (Settings → Connectors)")
-    key = _ticket_key(config["key"])
-    tracker.add_comment(key, str(config["comment"]))
-    return {"ok": True, "key": key}
+    return _tracker(svc).get_issue(_ticket_key(config["key"]))
 
 
 @node(NodeSpec("ticket_update", "Update ticket", "connector",
-               "Updates issue fields (title/description/…) in the tracker.",
+               "Comments on a tracker issue, edits its fields, or moves its "
+               "status — pick the action.",
                (field("key", "Ticket key or URL", required=True),
+                field("action", "Action", "select", default="comment",
+                      options=["comment", "edit_fields", "change_status"]),
+                field("comment", "Comment", "textarea", required=True,
+                      show_when={"action": "comment"}),
                 field("fields", "Fields (JSON)", "textarea", required=True,
+                      show_when={"action": "edit_fields"},
                       help='e.g. {"title": "New summary", '
-                           '"description": "{{code.summary}}"}'))))
+                           '"description": "{{code.summary}}"}'),
+                field("transition", "New status", required=True,
+                      show_when={"action": "change_status"},
+                      help="name or id — e.g. Done, In Progress, Resolved"),
+                field("status_note", "Note", "textarea",
+                      show_when={"action": "change_status"},
+                      help="optional comment added with the status change"))))
 def _ticket_update(config, ctx, svc, node_def):
     import json as _json
-    tracker = svc.get_tracker()
-    if tracker is None:
-        raise RuntimeError("no issue tracker configured (Settings → Connectors)")
-    fields = config.get("fields", "{}")
-    if isinstance(fields, str):
-        fields = _json.loads(fields or "{}")
-    if not isinstance(fields, dict) or not fields:
-        raise ValueError("fields must be a non-empty JSON object")
+    tracker = _tracker(svc)
     key = _ticket_key(config["key"])
-    return tracker.update_issue(key, fields)
+    # flows saved before the action selector existed carry only the payload
+    # field — infer what they meant rather than defaulting blindly
+    action = str(config.get("action") or "")
+    if not action:
+        action = ("edit_fields" if config.get("fields")
+                  else "change_status" if config.get("transition") else "comment")
+    if action == "comment":
+        tracker.add_comment(key, str(config["comment"]))
+        return {"ok": True, "key": key, "action": action}
+    if action == "edit_fields":
+        fields = config.get("fields", "{}")
+        if isinstance(fields, str):
+            fields = _json.loads(fields or "{}")
+        if not isinstance(fields, dict) or not fields:
+            raise ValueError("fields must be a non-empty JSON object")
+        return tracker.update_issue(key, fields)
+    if action == "change_status":
+        return tracker.transition_issue(key, str(config["transition"]),
+                                        comment=str(config.get("status_note", "")))
+    raise ValueError(f"unknown ticket action {action!r}")
+
+
+# Folded into ticket_update's action selector; hidden for saved flows.
+@node(NodeSpec("ticket_comment", "Comment on ticket", "connector",
+               "Writes a comment back to the issue tracker.",
+               (field("key", "Ticket key or URL", required=True),
+                field("comment", "Comment", "textarea", required=True)),
+               hidden=True))
+def _ticket_comment(config, ctx, svc, node_def):
+    key = _ticket_key(config["key"])
+    _tracker(svc).add_comment(key, str(config["comment"]))
+    return {"ok": True, "key": key}
 
 
 @node(NodeSpec("ticket_transition", "Transition ticket", "connector",
                "Moves the issue to a new status (e.g. In Progress → Done).",
                (field("key", "Ticket key or URL", required=True),
-                field("transition", "Target status / transition", required=True,
-                      help="name or id — e.g. Done, In Progress, Resolved"),
-                field("comment", "Comment", "textarea",
-                      help="optional note added with the transition"))))
+                field("transition", "Target status / transition", required=True),
+                field("comment", "Comment", "textarea")), hidden=True))
 def _ticket_transition(config, ctx, svc, node_def):
-    tracker = svc.get_tracker()
-    if tracker is None:
-        raise RuntimeError("no issue tracker configured (Settings → Connectors)")
     key = _ticket_key(config["key"])
-    return tracker.transition_issue(key, str(config["transition"]),
-                                    comment=str(config.get("comment", "")))
+    return _tracker(svc).transition_issue(key, str(config["transition"]),
+                                          comment=str(config.get("comment", "")))
 
 
 def _cicd(svc):
@@ -230,54 +271,72 @@ def _repo_url(svc, repo_ref: str) -> str:
     return repo_ref
 
 
-@node(NodeSpec("ci_trigger", "Trigger CI pipeline", "connector",
-               "Starts a CI/CD run (GitHub Actions workflow or Jenkins job).",
+def _poll_ci(provider, run_id: str, repo_url: str, timeout_s: float,
+             interval_s: float) -> dict:
+    interval = min(max(interval_s, 1), 120)
+    deadline = time.time() + timeout_s
+    while True:
+        status = provider.run_status(run_id, repo_url=repo_url)
+        if status.get("status") == "completed" or status.get("result"):
+            status["result"] = status.get("result") or "unknown"
+            return status
+        if time.time() >= deadline:
+            raise RuntimeError(f"CI run {run_id} timed out "
+                               f"(last status: {status.get('status', '?')})")
+        time.sleep(interval)
+
+
+@node(NodeSpec("ci_trigger", "Run CI pipeline", "connector",
+               "Starts a CI/CD run (GitHub Actions workflow or Jenkins job) "
+               "and, by default, waits for it — `result` (success/failure) "
+               "drives labeled edges, the build gate.",
                (field("pipeline", "Pipeline", required=True,
                       help="workflow file (ci.yml) for GitHub Actions, "
                            "job name for Jenkins"),
-                field("repo_id", "Repository",
-                      help="required for GitHub Actions — optional otherwise; "
-                           "blank uses start.repo_id or the repo in the "
-                           "flow's Context section"),
-                field("ref", "Git ref", default="main",
+                field("wait", "Wait for completion", "bool", default=True,
+                      help="off: the node returns immediately with the run id"),
+                field("repo_id", "Repository", advanced=True,
+                      help="required for GitHub Actions — blank uses "
+                           "start.repo_id or the repo in the flow's Context "
+                           "section"),
+                field("ref", "Git ref", default="main", advanced=True,
                       help="branch/tag to run against, e.g. {{code.branch}}"),
-                field("inputs", "Inputs (JSON)", "textarea", default="{}"))))
+                field("inputs", "Inputs (JSON)", "textarea", default="{}",
+                      advanced=True),
+                field("timeout_s", "Timeout (s)", "number", default=1800,
+                      advanced=True))))
 def _ci_trigger(config, ctx, svc, node_def):
     import json as _json
     inputs = config.get("inputs", "{}")
     if isinstance(inputs, str):
         inputs = _json.loads(inputs or "{}")
-    return _cicd(svc).trigger(str(config["pipeline"]),
-                              ref=str(config.get("ref", "") or ""),
-                              inputs={k: str(v) for k, v in inputs.items()},
-                              repo_url=_repo_url(svc, _node_repo_ref_optional(config, ctx)))
+    provider = _cicd(svc)
+    repo_url = _repo_url(svc, _node_repo_ref_optional(config, ctx))
+    run = provider.trigger(str(config["pipeline"]),
+                           ref=str(config.get("ref", "") or ""),
+                           inputs={k: str(v) for k, v in inputs.items()},
+                           repo_url=repo_url)
+    if config.get("wait", True) not in (True, "true", "True", 1, "1"):
+        return run
+    return _poll_ci(provider, str(run["run_id"]), repo_url,
+                    float(config.get("timeout_s") or 1800), 10)
 
 
+# Folded into Run CI pipeline's "wait" toggle; hidden for saved flows and for
+# the advanced pattern of gating on a run triggered elsewhere.
 @node(NodeSpec("ci_wait", "Wait for CI run", "connector",
                "Polls a CI/CD run to completion; its `result` "
                "(success/failure) drives labeled edges — the build gate.",
-               (field("run_id", "Run id", required=True,
-                      help="usually {{ci.run_id}} from a Trigger CI node"),
-                field("repo_id", "Repository",
-                      help="required for GitHub Actions — optional otherwise; "
-                           "blank uses start.repo_id or the repo in the "
-                           "flow's Context section"),
+               (field("run_id", "Run id", required=True),
+                field("repo_id", "Repository"),
                 field("timeout_s", "Timeout (s)", "number", default=1800),
-                field("interval_s", "Poll interval (s)", "number", default=10))))
+                field("interval_s", "Poll interval (s)", "number", default=10)),
+               hidden=True))
 def _ci_wait(config, ctx, svc, node_def):
-    provider = _cicd(svc)
-    repo_url = _repo_url(svc, _node_repo_ref_optional(config, ctx))
-    interval = min(max(float(config.get("interval_s") or 10), 1), 120)
-    deadline = time.time() + float(config.get("timeout_s") or 1800)
-    while True:
-        status = provider.run_status(str(config["run_id"]), repo_url=repo_url)
-        if status.get("status") == "completed" or status.get("result"):
-            status["result"] = status.get("result") or "unknown"
-            return status
-        if time.time() >= deadline:
-            raise RuntimeError(f"CI run {config['run_id']} timed out "
-                               f"(last status: {status.get('status', '?')})")
-        time.sleep(interval)
+    return _poll_ci(_cicd(svc), str(config["run_id"]),
+                    _repo_url(svc, _node_repo_ref_optional(config, ctx)),
+                    float(config.get("timeout_s") or 1800),
+                    float(config.get("interval_s") or 10))
 
 
 def _repo_id(svc, value) -> str:
@@ -339,12 +398,14 @@ def _github(svc, repo_ref: str) -> tuple[dict, object]:
 
 @node(NodeSpec("github_issues", "List GitHub issues", "connector",
                "Lists issues from the repository's GitHub remote.",
-               (field("repo_id", "Repository",
-                      help="optional — blank uses start.repo_id or the repo "
-                           "in the flow's Context section"),
-                field("state", "State", default="open", help="open | closed | all"),
+               (field("state", "State", "select", default="open",
+                      options=["open", "closed", "all"]),
                 field("labels", "Labels", help="comma-separated label filter"),
-                field("limit", "Max issues", "number", default=20))))
+                field("repo_id", "Repository", advanced=True,
+                      help="blank uses start.repo_id or the repo in the "
+                           "flow's Context section"),
+                field("limit", "Max issues", "number", default=20,
+                      advanced=True))))
 def _github_issues(config, ctx, svc, node_def):
     repo, gh = _github(svc, _node_repo_ref(config, ctx))
     issues = gh.list_issues(repo["url"], state=str(config.get("state") or "open"),
@@ -353,16 +414,13 @@ def _github_issues(config, ctx, svc, node_def):
     return {"issues": issues, "count": len(issues)}
 
 
+# Superseded by fetch_resource; hidden but executable for saved flows.
 @node(NodeSpec("github_issue_fetch", "Fetch GitHub issue", "connector",
                "Reads one GitHub issue; feed its title/description into a "
                "coding workflow to fix it.",
-               (field("repo_id", "Repository",
-                      help="repo id, name, or pasted GitHub URL — usually "
-                           "{{start.repo_id}}; optional when the issue URL "
-                           "is pasted below"),
-                field("number", "Issue number or URL", required=True,
-                      help="e.g. {{start.issue_number}} or a pasted "
-                           "github.com/…/issues/42 link"))))
+               (field("repo_id", "Repository"),
+                field("number", "Issue number or URL", required=True)),
+               hidden=True))
 def _github_issue_fetch(config, ctx, svc, node_def):
     from codeforge.resolver import parse_github_issue
     repo_ref, raw = str(config.get("repo_id", "")), str(config["number"])
@@ -378,22 +436,96 @@ def _github_issue_fetch(config, ctx, svc, node_def):
     return issue
 
 
+@node(NodeSpec("fetch_resource", "Fetch issue / PR", "connector",
+               "One shape for anything work starts from: paste a GitHub "
+               "issue or PR URL, a tracker key (ABC-123), or a repository "
+               "link — the type is detected and every relevant detail "
+               "fetched automatically.",
+               (field("url", "URL or key", required=True,
+                      help="GitHub issue/PR link, Jira/Linear key or link, "
+                           "or a repository URL — e.g. {{start.resource}}"),
+                field("instructions", "Additional instructions", "textarea",
+                      help="optional guidance passed to downstream shapes "
+                           "alongside the fetched details"))))
+def _fetch_resource(config, ctx, svc, node_def):
+    """Auto-detecting fetch. Output always carries `resource` (issue | pr |
+    ticket | repo), `title`, `description`, and `url`, so downstream shapes
+    (coding workflow, agents) can consume it without caring which kind it was."""
+    from codeforge.resolver import extract_ticket_key, parse_github_issue, parse_repo_url
+    raw = str(config["url"]).strip()
+    instructions = str(config.get("instructions", "")).strip()
+    if not raw:
+        raise ValueError("paste an issue/PR/ticket URL or key, or a repo link")
+
+    out: dict
+    gh_ref = parse_github_issue(raw)
+    ticket_key = extract_ticket_key(raw)
+    if gh_ref:
+        repo_url, number = gh_ref
+        repo, gh = _github(svc, repo_url)
+        is_pr = "/pull/" in raw
+        if is_pr and hasattr(gh, "get_pull_request"):
+            out = gh.get_pull_request(repo["url"], number)
+        else:
+            out = gh.get_issue(repo["url"], number)
+        if not out.get("title"):
+            raise RuntimeError(f"#{number} not found or inaccessible")
+        out["resource"] = "pr" if is_pr else "issue"
+        out["repo_id"] = repo.get("id", "")
+    elif ticket_key:
+        out = _tracker(svc).get_issue(ticket_key)
+        out["resource"] = "ticket"
+    elif parse_repo_url(raw):
+        repo = svc.resolver.repo_reference(raw) if svc.resolver is not None else None
+        if repo is None:
+            raise RuntimeError(f"repository {raw} is not registered — paste it "
+                               "into the flow's Context section first")
+        out = {"resource": "repo", "repo_id": repo.get("id", ""),
+               "title": repo.get("name", raw), "description": "",
+               "url": repo.get("url", raw)}
+    else:
+        raise ValueError(
+            f"could not detect a resource in {raw!r} — expected a GitHub "
+            "issue/PR URL, a ticket key like ABC-123, or a repository link")
+    out["instructions"] = instructions
+    return out
+
+
 @node(NodeSpec("notify", "Notify", "connector",
-               "Sends a message via every configured notifier (Slack/Teams).",
-               (field("title", "Title", required=True),
-                field("message", "Message", "textarea"),
-                field("url", "Link URL"))))
+               "Sends a message through a configured communication provider "
+               "(Slack, Teams, Google Chat, email) — no webhook URLs to paste.",
+               (field("channel", "Send via", "select", default="all",
+                      source="notify_channels",
+                      options=["all", "slack", "teams", "google_chat", "email"],
+                      help="providers are configured once under Settings → "
+                           "Connectors"),
+                field("message", "Message", "textarea", required=True),
+                field("title", "Title", advanced=True,
+                      help="blank uses the first line of the message"),
+                field("url", "Link URL", advanced=True,
+                      help="optional link attached to the notification"))))
 def _notify(config, ctx, svc, node_def):
+    channel = str(config.get("channel") or "all")
+    message = str(config.get("message", ""))
+    title = str(config.get("title", "")).strip()
+    if not title:
+        lines = message.strip().splitlines()
+        title = lines[0][:120] if lines else "Workflow notification"
     notifiers = svc.get_notifiers()
+    if channel != "all":
+        notifiers = [n for n in notifiers if n.name == channel]
+        if not notifiers:
+            raise RuntimeError(f"notifier '{channel}' is not configured "
+                               "(Settings → Connectors)")
     sent = [n.name for n in notifiers
-            if n.notify(str(config.get("title", "")), str(config.get("message", "")),
-                        url=str(config.get("url", "")))]
+            if n.notify(title, message, url=str(config.get("url", "")))]
     return {"sent": len(sent), "notifiers": sent,
             **({} if notifiers else {"note": "no notifiers configured"})}
 
 
 @node(NodeSpec("webhook", "Webhook", "connector",
-               "POSTs a JSON payload to an external URL.",
+               "Calls an external system: POSTs a JSON payload to a URL. For "
+               "team notifications use Notify instead.",
                (field("url", "URL", required=True),
                 field("payload", "JSON payload", "textarea", default="{}"))))
 def _webhook(config, ctx, svc, node_def):
@@ -435,16 +567,17 @@ def _parse_context_sources(config, svc, ctx=None) -> list[dict]:
     return list(merged.values())
 
 
+# Removed from the palette: the flow's Context section (bottom panel) is THE
+# way to attach context, and context-consuming shapes receive it implicitly —
+# a standalone gather step duplicated that. Hidden but executable for flows
+# saved against it.
 @node(NodeSpec("context_gather", "Gather context", "knowledge",
                "Hybrid retrieval across the repo plus the flow's Context "
-               "section (bottom of the designer) — other repos, knowledge "
-               "scopes, documents, and pinned notes — with per-source "
-               "priority and a sources-consulted report.",
-               (field("repo_id", "Repository",
-                      help="optional — blank uses start.repo_id or the repo "
-                           "in the flow's Context section"),
+               "section — superseded by implicit context delivery.",
+               (field("repo_id", "Repository"),
                 field("query", "Query", required=True),
-                field("k", "Max results", "number", default=10))))
+                field("k", "Max results", "number", default=10)),
+               hidden=True, consumes_context=True))
 def _context_gather(config, ctx, svc, node_def):
     if svc.context_aggregator is None:
         raise RuntimeError("context aggregator unavailable")
@@ -460,7 +593,7 @@ def _context_gather(config, ctx, svc, node_def):
 @node(NodeSpec("kb_search", "Search knowledge", "knowledge",
                "Semantic search over the personal/team/org knowledge stores.",
                (field("query", "Query", required=True),
-                field("k", "Max results", "number", default=6))))
+                field("k", "Max results", "number", default=6, advanced=True))))
 def _kb_search(config, ctx, svc, node_def):
     query = str(config["query"])
     k = int(config.get("k") or 6)
@@ -470,9 +603,10 @@ def _kb_search(config, ctx, svc, node_def):
 
 @node(NodeSpec("kb_save", "Save to knowledge", "knowledge",
                "Writes an entry into a knowledge scope.",
-               (field("scope", "Scope", default="org", help="personal | team | org"),
-                field("title", "Title", required=True),
-                field("content", "Content", "textarea", required=True))))
+               (field("title", "Title", required=True),
+                field("content", "Content", "textarea", required=True),
+                field("scope", "Scope", "select", default="org",
+                      options=["personal", "team", "org"]))))
 def _kb_save(config, ctx, svc, node_def):
     entry = svc.knowledge.add(str(config.get("scope") or "org"), str(config["title"]),
                               str(config["content"]), tags=["flow"])
@@ -481,8 +615,8 @@ def _kb_save(config, ctx, svc, node_def):
 
 @node(NodeSpec("prompt", "Run prompt", "knowledge",
                "Renders a prompt-library template and runs it against the LLM.",
-               (field("name", "Prompt name", required=True,
-                      help="name or id of a prompt in the library"),
+               (field("name", "Prompt", required=True, source="prompts",
+                      help="pick from the prompt library"),
                 field("variables", "Variables (JSON)", "textarea", default="{}"))))
 def _prompt(config, ctx, svc, node_def):
     import json as _json
@@ -504,11 +638,11 @@ def _prompt(config, ctx, svc, node_def):
 
 @node(NodeSpec("code_search", "Search code", "code",
                "Hybrid graph+vector retrieval over an indexed repository.",
-               (field("repo_id", "Repository",
-                      help="optional — blank uses start.repo_id or the repo "
-                           "in the flow's Context section"),
-                field("query", "Query", required=True),
-                field("k", "Max results", "number", default=8))))
+               (field("query", "Query", required=True),
+                field("repo_id", "Repository", advanced=True,
+                      help="blank uses start.repo_id or the repo in the "
+                           "flow's Context section"),
+                field("k", "Max results", "number", default=8, advanced=True))))
 def _code_search(config, ctx, svc, node_def):
     rctx = svc.retriever.retrieve(_repo_id(svc, _node_repo_ref(config, ctx)), str(config["query"]),
                                   k=int(config.get("k") or 8))
@@ -516,18 +650,69 @@ def _code_search(config, ctx, svc, node_def):
             "snippets": rctx.snippets[:8]}
 
 
+def _derive_objective(config, ctx) -> tuple[str, str]:
+    """(goal, ticket_text) for the coding engine — there is no Goal field to
+    type. Precedence: explicit config values (API/legacy flows) → the nearest
+    upstream fetched issue/PR/ticket output → the run's goal input → this
+    shape's own Additional instructions."""
+    goal = str(config.get("goal", "")).strip()
+    ticket = str(config.get("ticket_text", "")).strip()
+    instructions = str(config.get("instructions", "")).strip()
+    if not goal or not ticket:
+        resource = None
+        for key, value in (ctx or {}).items():
+            if key in ("start", "flow"):
+                continue
+            # a fetched work item: fetch_resource / ticket_fetch /
+            # github_issue_fetch outputs all carry title+description; plain
+            # repo references carry no work description and are skipped
+            if isinstance(value, dict) and value.get("title") \
+                    and "description" in value and value.get("resource") != "repo":
+                resource = value      # later entries win — nearest upstream
+        if resource is not None:
+            label = str(resource.get("key") or "").strip()
+            if not goal:
+                goal = (f"Resolve {label}: {resource['title']}" if label
+                        else str(resource["title"]))
+            if not ticket:
+                parts = [str(resource.get("description", ""))]
+                if str(resource.get("instructions", "")).strip():
+                    parts.append("ADDITIONAL INSTRUCTIONS:\n"
+                                 f"{resource['instructions']}")
+                ticket = "\n\n".join(p for p in parts if p.strip())
+    goal = goal or str((ctx or {}).get("start", {}).get("goal", "")).strip()
+    if instructions:
+        if goal:
+            ticket = (f"{ticket}\n\n" if ticket else "") \
+                + f"ADDITIONAL INSTRUCTIONS:\n{instructions}"
+        else:
+            goal = instructions
+    if not goal:
+        raise ValueError(
+            "no objective: connect a Fetch issue / PR shape upstream, pass a "
+            "`goal` run input, or write Additional instructions on this shape")
+    return goal, ticket
+
+
 @node(NodeSpec("coding_workflow", "Coding workflow", "code",
-               "Runs the full plan→edit→validate→review→PR engine. Context "
-               "comes from the flow's Context section (bottom of the designer).",
-               (field("repo_id", "Repository",
-                      help="optional — blank uses start.repo_id or the repo "
-                           "in the flow's Context section"),
-                field("goal", "Goal", "textarea", required=True),
-                field("ticket_text", "Ticket text", "textarea"),
+               "Runs the full plan→edit→validate→review→PR engine. The "
+               "objective comes from the connected issue/PR/ticket (or the "
+               "run's goal input); context comes from the flow's Context "
+               "section — nothing to re-type.",
+               (field("instructions", "Additional instructions", "textarea",
+                      help="optional — add guidance on top of the fetched "
+                           "issue/PR, or the whole ask when nothing is "
+                           "connected upstream"),
+                field("repo_id", "Repository", advanced=True,
+                      help="blank uses start.repo_id or the repo in the "
+                           "flow's Context section"),
                 field("auto_approve", "Auto-approve gates", "bool", default=True,
+                      advanced=True,
                       help="off: the engine pauses at its approval gates — "
                            "approve them from the run monitor"),
-                field("timeout_s", "Timeout (s)", "number", default=600))))
+                field("timeout_s", "Timeout (s)", "number", default=600,
+                      advanced=True)),
+               consumes_context=True))
 def _coding_workflow(config, ctx, svc, node_def):
     # Deferred import: engine.py imports this module, so this must stay lazy
     # to avoid a circular import.
@@ -547,8 +732,9 @@ def _coding_workflow(config, ctx, svc, node_def):
         except KeyError:
             pass
     if wf is None:
-        wf = svc.workflows.create(_repo_id(svc, _node_repo_ref(config, ctx)), str(config["goal"]),
-                                  ticket_text=str(config.get("ticket_text", "")),
+        goal, ticket_text = _derive_objective(config, ctx)
+        wf = svc.workflows.create(_repo_id(svc, _node_repo_ref(config, ctx)), goal,
+                                  ticket_text=ticket_text,
                                   context_sources=_parse_context_sources(config, svc, ctx))
     # Register with the flow engine so cancelling the run also cancels this
     # child workflow, and so the run monitor / resume can find the child
@@ -593,15 +779,44 @@ def _coding_workflow(config, ctx, svc, node_def):
 # ---------------- specialist agents --------------------------------------------
 
 def _llm_override_fields() -> tuple[dict, ...]:
-    return (field("provider", "LLM provider",
+    return (field("provider", "LLM provider", advanced=True,
                   help="override for this node only, e.g. anthropic / bridge "
                        "— blank inherits the agent's profile"),
-            field("model", "LLM model",
+            field("model", "LLM model", advanced=True,
                   help="override for this node only, e.g. claude-fable-5"))
 
 
 def _overrides(config) -> dict:
     return {k: str(config.get(k, "") or "") for k in ("provider", "model")}
+
+
+_TOOL_LABELS = {
+    "search_code": "Code search",
+    "read_file": "Read repository files",
+    "neighbors": "Code graph traversal",
+    "kb_search": "Knowledge base search",
+}
+
+
+def _agent_card(role: str, title: str, focus: str, tools: tuple[str, ...],
+                system_prompt: str) -> dict:
+    """Capability-card metadata the designer renders for an agent shape: what
+    it is for, what it can touch, and what it is allowed to do — readable at
+    a glance instead of buried in a config form."""
+    permissions = ["LLM calls (metered per role)"]
+    if any(t in tools for t in ("search_code", "read_file", "neighbors")):
+        permissions.append("Read-only repository access")
+    if "kb_search" in tools:
+        permissions.append("Read knowledge base (personal/team/org)")
+    permissions.append("No file edits, shell, or network")
+    memory = ("Reads the personal/team/org knowledge stores; keeps no "
+              "memory between runs" if "kb_search" in tools
+              else "Stateless — keeps no memory between runs")
+    return {"role": role, "purpose": focus,
+            "tools": [{"id": t, "label": _TOOL_LABELS.get(t, t)} for t in tools],
+            "permissions": permissions, "memory": memory,
+            "system_prompt": system_prompt,
+            "prompt_override_name": f"specialist/{role}"}
 
 
 def _make_specialist(role: str, title: str, focus: str):
@@ -611,14 +826,16 @@ def _make_specialist(role: str, title: str, focus: str):
         f"verdict `out_of_domain` instead of an answer.",
         (field("subject", "Subject", "textarea", required=True,
                help="what to assess, e.g. {{start.goal}}"),
-         field("context", "Context", "textarea",
+         field("context", "Context", "textarea", advanced=True,
                help="supporting material, e.g. {{scan.context}}"),
-         field("instructions", "Extra instructions", "textarea"),
-         field("repo_id", "Repository",
+         field("instructions", "Extra instructions", "textarea", advanced=True),
+         field("repo_id", "Repository", advanced=True,
                help="lets the agent investigate the code with its tools "
                     "(search/read/graph) — blank uses start.repo_id or the "
                     "repo in the flow's Context section"),
-         *_llm_override_fields()))
+         *_llm_override_fields()),
+        agent=_agent_card(role, title, focus, ROLE_TOOLS.get(role, ()),
+                          SPECIALIST_SYSTEM.format(title=title, focus=focus)))
 
     @node(spec)
     def _specialist(config, ctx, svc, node_def, _role=role):
@@ -639,21 +856,33 @@ for _role, (_title, _focus) in ROLES.items():
                "Detects the repo's test setup and runs it; writes test cases "
                "with the LLM when none exist (or when asked). `result` is "
                "success / failure / no_tests for edge branching.",
-               (field("repo_id", "Repository",
-                      help="optional — blank uses start.repo_id or the repo "
-                           "in the flow's Context section"),
-                field("mode", "Mode", "select", default="auto",
+               (field("mode", "Mode", "select", default="auto",
+                      options=["auto", "run", "generate"],
                       help="auto: run detected tests, generate if none | "
                            "run: existing tests only | generate: write new "
                            "tests and run them"),
                 field("target", "What to test", "textarea",
                       help="feature/file/function to cover when generating, "
                            "e.g. {{start.goal}}"),
-                field("command", "Test command",
+                field("repo_id", "Repository", advanced=True,
+                      help="blank uses start.repo_id or the repo in the "
+                           "flow's Context section"),
+                field("command", "Test command", advanced=True,
                       help="override, e.g. pytest tests/unit — blank "
                            "auto-detects (pytest/npm/go/cargo/make)"),
-                field("timeout_s", "Timeout (s)", "number", default=600),
-                *_llm_override_fields())))
+                field("timeout_s", "Timeout (s)", "number", default=600,
+                      advanced=True),
+                *_llm_override_fields()),
+               agent={"role": "test",
+                      "purpose": "detects, writes, and runs test suites",
+                      "tools": [{"id": "detect_test_suite", "label": "Detect test setup"},
+                                {"id": "run_tests", "label": "Run tests in a sandbox"},
+                                {"id": "generate_tests", "label": "Write test cases (LLM)"}],
+                      "permissions": ["Read repository", "Run test commands",
+                                      "Write test files only",
+                                      "LLM calls (metered per role)"],
+                      "memory": "Stateless — keeps no memory between runs",
+                      "system_prompt": "", "prompt_override_name": ""}))
 def _agent_test(config, ctx, svc, node_def):
     if svc.test_agent is None:
         raise RuntimeError("test agent unavailable")

@@ -87,7 +87,7 @@ export default function App() {
         {page === "files" && <Files repo={repo} />}
         {page === "search" && <Search repo={repo} />}
         {page === "chat" && <Chat repo={repo} />}
-        {page === "flows" && <Flows />}
+        {page === "flows" && <Flows onNavigate={(p) => setPage(p as PageId)} />}
         {page === "agents" && <Agents />}
         {page === "connectors" && <Connectors />}
         {page === "knowledge" && <Knowledge />}

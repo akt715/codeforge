@@ -184,11 +184,23 @@ export interface ResolveResult {
 export interface NodeTypeField {
   name: string; label: string; kind: string; default: unknown;
   required: boolean; help: string;
+  options: string[]; advanced: boolean;
+  show_when: Record<string, unknown>; source: string;
+}
+
+/* Capability-card metadata for agent shapes: what the agent is for, what it
+   can touch, and what it is allowed to do. */
+export interface AgentCard {
+  role: string; purpose: string;
+  tools: { id: string; label: string }[];
+  permissions: string[]; memory: string;
+  system_prompt: string; prompt_override_name: string;
 }
 
 export interface NodeType {
   type: string; title: string; category: string; description: string;
   fields: NodeTypeField[]; gate: boolean;
+  hidden?: boolean; consumes_context?: boolean; agent?: AgentCard;
 }
 
 export interface FlowRun {
