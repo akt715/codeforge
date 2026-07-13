@@ -278,6 +278,44 @@ def test_specialist_investigates_with_tools_before_reporting(container, indexed_
     assert "TOOL RESULT" in llm.calls[1]["messages"][-1]["content"]
 
 
+def test_specialist_read_file_tool_returns_source(container, indexed_repo):
+    """read_file must return the actual file lines, not error. Regression for
+    the `_roots` values being plain strings — the tool called str.resolve()
+    and every read_file call errored, so specialists could never confirm a
+    finding by reading code (they only ever saw search_code snippets)."""
+    # exercise the tool directly: it should return numbered source, no error
+    out = container.specialists._run_tool(
+        indexed_repo, {"tool": "read_file",
+                       "args": {"path": "pkg/math_utils.py", "start": 1, "end": 20}})
+    assert "error" not in out.lower(), out
+    assert "def add" in out                    # real content came back
+    assert out.lstrip().startswith("1:")       # numbered from the requested start
+
+    # and it stays inside the repo — traversal is refused
+    escaped = container.specialists._run_tool(
+        indexed_repo, {"tool": "read_file", "args": {"path": "../../../etc/passwd"}})
+    assert "escapes the repository" in escaped
+
+
+def test_specialist_reads_file_through_the_tool_loop(container, indexed_repo):
+    """Full loop: the model asks to read a file, gets the source back, then
+    reports. Catches wiring regressions between run() and _run_tool()."""
+    llm = ScriptedLLM([
+        '{"tool": "read_file", "args": {"path": "pkg/math_utils.py", "start": 1, "end": 20}}',
+        '{"summary": "Read the source and it is fine.", "verdict": "approve",'
+        ' "findings": [], "risks": []}',
+    ])
+    container.specialists.llm = llm
+    report = container.specialists.run("reviewer", "review the math utils",
+                                       repo_id=indexed_repo)
+    assert report["verdict"] == "approve"
+    assert report["tools_used"] == ["read_file"]
+    # the source the tool returned was carried back to the model, not an error
+    tool_result = llm.calls[1]["messages"][-1]["content"]
+    assert "def add" in tool_result
+    assert "'str' object" not in tool_result
+
+
 def test_specialist_without_repo_gets_no_code_tools(container):
     llm = ScriptedLLM([
         '{"summary": "No repo attached.", "verdict": "concerns",'

@@ -320,10 +320,11 @@ class SpecialistAgent:
                 ctx = self.retriever.retrieve(repo_id, str(args.get("query", "")), k=6)
                 return ctx.as_prompt(max_chars=6000)
             if call["tool"] == "read_file":
+                from pathlib import Path
                 root = self.retriever._roots.get(repo_id)
                 if not root:
                     return "error: repo root unknown"
-                root = root.resolve()
+                root = Path(root).resolve()
                 path = (root / str(args.get("path", ""))).resolve()
                 if not path.is_relative_to(root):
                     return "error: path escapes the repository"
