@@ -1,28 +1,36 @@
 #!/usr/bin/env node
 /**
- * Claude CLI persistent service.
+ * Claude CLI bridge service — isolated one-shot runs.
  *
- * Uses the same wire protocol as the VS Code Claude Code extension:
- * one CLI process per requested Claude model is spawned lazily with
- * --input-format stream-json / --output-format stream-json and kept alive.
- * Each HTTP request writes one JSON user message to that CLI's stdin and
- * waits for the turn's {"type":"result"} on stdout. No per-request process
- * spawning — no startup overhead, prompt cache reused per model.
+ * Each HTTP request runs its own `claude -p` process: prompt on stdin,
+ * stream-json on stdout, killed on timeout/disconnect. No shared CLI
+ * session — requests can never contaminate each other (a previous design
+ * kept one persistent CLI per model; unrelated requests then shared one
+ * conversation, so a wrong conclusion in one request anchored later ones
+ * and one client's code leaked into another's context).
+ *
+ * The CLI runs as a pure completion engine:
+ *  - request `system` text goes in the REAL system slot (--system-prompt),
+ *    not inside the user message, so platform tool protocols are obeyed;
+ *  - every built-in tool is disabled (--disallowed-tools) and cwd is an
+ *    empty sandbox dir — the CLI cannot "helpfully" search ITS filesystem
+ *    and conclude the caller's files don't exist.
+ * Callers send self-contained prompts (BridgeProvider._flatten inlines the
+ * whole conversation), so no session memory is needed.
  *
  * Requests are routed on the model id (mirroring the VS Code bridge
  * extension): "codex[:sub]" runs the Codex CLI one-shot; "copilot..." is
- * rejected with a pointer to the extension; anything else goes to the
- * persistent Claude CLI for that model.
+ * rejected with a pointer to the extension; anything else is a Claude model.
  *
  * Single process, single port: this is the only thing CodeForge talks to.
  *
  * Usage:  node claude_service.js         (listens on http://localhost:3998)
- * Env:    BRIDGE_PORT, CLAUDE_MODEL
+ * Env:    BRIDGE_PORT, CLAUDE_MODEL, BRIDGE_MAX_CONCURRENT
  */
 
 const { createServer } = require('node:http');
 const { spawn } = require('node:child_process');
-const { readdirSync, existsSync, readFileSync, unlinkSync } = require('node:fs');
+const { readdirSync, existsSync, readFileSync, unlinkSync, mkdtempSync } = require('node:fs');
 const { join } = require('node:path');
 const { homedir, tmpdir } = require('node:os');
 
@@ -31,6 +39,14 @@ const DEFAULT_MODEL = process.env.CLAUDE_MODEL || 'claude-sonnet-5';
 // Shorter than BridgeProvider's 300s client timeout so the caller gets a clean
 // error (and retries) instead of both sides giving up simultaneously.
 const TURN_TIMEOUT_MS = 240000;
+// Concurrent CLI runs; beyond this, requests queue FIFO. One-shot spawns are
+// independent, so parallel turns are safe — this only bounds fork pressure.
+const MAX_CONCURRENT = Number(process.env.BRIDGE_MAX_CONCURRENT) || 4;
+
+// Every built-in tool: the bridge serves completions, never agentic actions.
+const DISALLOWED_TOOLS =
+  'Task,Bash,Glob,Grep,Read,Edit,MultiEdit,Write,NotebookEdit,' +
+  'WebFetch,WebSearch,TodoWrite';
 
 const ts = () => new Date().toISOString().slice(11, 19);
 const log = (...a) => console.log(`[${ts()}]`, ...a);
@@ -95,15 +111,19 @@ if (!CLAUDE_BIN) {
   console.error('ERROR: Cannot find claude binary. Install the Claude Code VS Code extension.');
   process.exit(1);
 }
+// Empty directory the CLI runs in: nothing to read even if a tool slipped by.
+const SANDBOX_DIR = mkdtempSync(join(tmpdir(), 'claude-service-sandbox-'));
 console.log(`Claude binary : ${CLAUDE_BIN}`);
 console.log(`Codex binary  : ${CODEX_BIN || '(not found — codex models will error)'}`);
 console.log(`Model         : ${DEFAULT_MODEL} (default; requests may pick another)`);
+console.log(`Sandbox cwd   : ${SANDBOX_DIR}`);
+console.log(`Mode          : isolated one-shot (max ${MAX_CONCURRENT} concurrent)`);
 
 // Which backend fulfils a request? Routed on the model id, mirroring the
 // VS Code bridge extension:
 //   "codex" / "codex:<sub>"   → Codex CLI (one-shot `codex exec`)
 //   "copilot..."              → unsupported here (needs the VS Code extension)
-//   anything else             → persistent Claude CLI for that model
+//   anything else             → one-shot Claude CLI run with that model
 function resolveBackend(model) {
   const m = String(model).toLowerCase();
   if (m === 'codex' || m.startsWith('codex:') || m.startsWith('codex/')) return 'codex';
@@ -111,168 +131,126 @@ function resolveBackend(model) {
   return 'claude';
 }
 
-/**
- * One persistent CLI process handling turns sequentially.
- * The stream-json input protocol (what the VS Code extension uses):
- *   in : {"type":"user","message":{"role":"user","content":[{"type":"text","text":"..."}]}}
- *   out: {"type":"stream_event", ...} deltas, then {"type":"result","result":"..."} per turn.
- */
-class PersistentClaude {
-  constructor(model) {
-    this.model = model;
-    this.child = null;
-    this.buf = '';
-    this.queue = [];        // waiting requests
-    this.current = null;    // in-flight request {resolve, reject, onDelta, timeout}
-    this.turns = 0;
-    this.start();
-  }
+// ---------------------------------------------------------------------------
+// Concurrency gate: bounds simultaneous CLI processes, FIFO beyond that.
+const gate = { active: 0, queue: [], served: 0, failed: 0 };
+function acquire() {
+  return new Promise(resolve => {
+    if (gate.active < MAX_CONCURRENT) { gate.active++; resolve(); }
+    else gate.queue.push(resolve);
+  });
+}
+function release() {
+  const next = gate.queue.shift();
+  if (next) next();          // hand the slot straight to the next waiter
+  else gate.active--;
+}
 
-  start() {
+/**
+ * One isolated CLI run. Prompt via stdin (argv has size limits; transcripts
+ * don't), stream-json parsed off stdout:
+ *   {"type":"stream_event", ...} deltas, then {"type":"result","result":"..."}.
+ */
+function runClaude(prompt, system, model, onDelta, signal) {
+  return new Promise((resolve, reject) => {
     const args = [
       '-p',
-      '--input-format', 'stream-json',
       '--output-format', 'stream-json',
       '--include-partial-messages',
       '--verbose',
-      '--model', this.model,
-      // read-only by default: the workflow engine applies edits itself from
-      // the returned text; the CLI must not touch files on its own.
-      '--allowed-tools', 'Read',
+      '--model', model,
+      '--disallowed-tools', DISALLOWED_TOOLS,
     ];
-    log(`[service] starting persistent CLI process (model ${this.model})...`);
-    this.child = spawn(CLAUDE_BIN, args, { env: { ...process.env, NO_COLOR: '1' } });
+    // The request's system text is a real system prompt — replacing the CLI's
+    // default agentic identity, which used to compete with platform tool
+    // protocols delivered as user text.
+    if (system) args.push('--system-prompt', system);
 
-    this.child.stdout.on('data', d => this.onData(d));
-    this.child.stderr.on('data', d => {
+    const startedAt = Date.now();
+    const child = spawn(CLAUDE_BIN, args,
+                        { cwd: SANDBOX_DIR, env: { ...process.env, NO_COLOR: '1' } });
+    let buf = '', settled = false, timedOut = false;
+
+    const finish = (err, text) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      const secs = ((Date.now() - startedAt) / 1000).toFixed(1);
+      if (err) {
+        gate.failed++;
+        logErr(`[service] turn FAILED after ${secs}s: ${err.message}`);
+        reject(err);
+      } else {
+        gate.served++;
+        log(`[service] turn done in ${secs}s (${text.length} chars, ${gate.served} served)`);
+        resolve(text);
+      }
+    };
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      logErr(`[service] turn timed out after ${TURN_TIMEOUT_MS / 1000}s; killing CLI`);
+      child.kill('SIGKILL');
+    }, TURN_TIMEOUT_MS);
+
+    // Client gone → kill the run; one-shot processes make cancellation safe.
+    if (signal) {
+      signal.addEventListener('abort', () => {
+        if (!settled) {
+          log('[service] client disconnected; killing CLI run');
+          child.kill('SIGKILL');
+          finish(new Error('client disconnected'));
+        }
+      }, { once: true });
+    }
+
+    child.stdout.on('data', d => {
+      buf += d.toString();
+      const lines = buf.split('\n');
+      buf = lines.pop() || '';
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        let msg;
+        try { msg = JSON.parse(line); } catch { continue; }
+        if (msg.type === 'stream_event' && onDelta) {
+          const se = msg.event || {};
+          if (se.type === 'content_block_delta' && se.delta?.type === 'text_delta' && se.delta.text) {
+            onDelta(se.delta.text);
+          }
+        } else if (msg.type === 'result') {
+          if (msg.is_error) {
+            finish(new Error(`CLI turn failed: ${msg.result || msg.subtype || 'unknown error'}`));
+          } else {
+            finish(null, msg.result || '');
+          }
+        }
+      }
+    });
+    child.stderr.on('data', d => {
       const line = d.toString().trim();
       if (line) logErr(`[cli] ${line.slice(0, 300)}`);
     });
-    this.child.on('error', err => {
-      logErr(`[service] spawn error: ${err.message}`);
-      this.failCurrent(new Error(`CLI spawn error: ${err.message}`));
-    });
-    this.child.on('close', code => {
-      logErr(`[service] CLI exited (code ${code}) after ${this.turns} turn(s); restarting in 1s`);
-      this.failCurrent(new Error(`CLI exited with code ${code}`));
-      this.child = null;
-      setTimeout(() => this.start(), 1000);
+    child.on('error', err => finish(new Error(`CLI spawn error: ${err.message}`)));
+    child.on('close', code => {
+      // Normal completion resolves on the result line; getting here first
+      // means the CLI died without answering.
+      finish(new Error(timedOut ? `CLI turn timed out after ${TURN_TIMEOUT_MS / 1000}s`
+                                : `CLI exited with code ${code} before producing a result`));
     });
 
-    // Drain anything that queued while the CLI was down.
-    this.next();
-  }
-
-  onData(d) {
-    this.buf += d.toString();
-    const lines = this.buf.split('\n');
-    this.buf = lines.pop() || '';
-    for (const line of lines) {
-      if (!line.trim()) continue;
-      let msg;
-      try { msg = JSON.parse(line); } catch { continue; }
-      this.onMessage(msg);
-    }
-  }
-
-  onMessage(msg) {
-    const cur = this.current;
-    if (!cur) return; // system/init messages between turns
-
-    if (msg.type === 'stream_event' && cur.onDelta) {
-      const se = msg.event || {};
-      if (se.type === 'content_block_delta' && se.delta?.type === 'text_delta' && se.delta.text) {
-        cur.onDelta(se.delta.text);
-      }
-      return;
-    }
-
-    if (msg.type === 'result') {
-      clearTimeout(cur.timeout);
-      this.current = null;
-      this.turns++;
-      const secs = ((Date.now() - cur.startedAt) / 1000).toFixed(1);
-      if (msg.is_error) {
-        logErr(`[service] turn #${this.turns} FAILED after ${secs}s: ${msg.result || msg.subtype}`);
-        cur.reject(new Error(`CLI turn failed: ${msg.result || msg.subtype || 'unknown error'}`));
-      } else {
-        log(`[service] turn #${this.turns} done in ${secs}s (${(msg.result || '').length} chars)`);
-        cur.resolve(msg.result || '');
-      }
-      this.next();
-    }
-  }
-
-  failCurrent(err) {
-    if (this.current) {
-      clearTimeout(this.current.timeout);
-      this.current.reject(err);
-      this.current = null;
-    }
-    // Also fail queued requests — they'd otherwise wait on a dead process;
-    // callers retry (with_retries in the platform) and hit the restarted CLI.
-    for (const q of this.queue.splice(0)) q.reject(err);
-  }
-
-  ask(prompt, system, onDelta, signal) {
-    return new Promise((resolve, reject) => {
-      const req = { prompt, system, onDelta, resolve, reject };
-      // If the HTTP client gives up while we're still queued, drop the
-      // request instead of burning a CLI turn on an answer nobody reads.
-      // (An in-flight turn is left to finish — the CLI can't be interrupted
-      // per-turn without killing the whole process.)
-      if (signal) {
-        signal.addEventListener('abort', () => {
-          const i = this.queue.indexOf(req);
-          if (i !== -1) {
-            this.queue.splice(i, 1);
-            log('[service] client disconnected; dropped queued request');
-            reject(new Error('client disconnected'));
-          }
-        }, { once: true });
-      }
-      this.queue.push(req);
-      this.next();
-    });
-  }
-
-  next() {
-    if (this.current || this.queue.length === 0) return;
-    if (!this.child) return; // restarting; queue drains once up
-
-    const req = this.queue.shift();
-    // The system prompt is fixed at spawn time in stream-json mode, so each
-    // request's system text rides inside the user message instead.
-    const text = req.system
-      ? `System instructions for this request:\n${req.system}\n\n---\n\n${req.prompt}`
-      : req.prompt;
-
-    log(`[service] turn starting: "${text.slice(0, 120).replace(/\n/g, ' ')}${text.length > 120 ? '…' : ''}"`);
-    this.current = {
-      resolve: req.resolve,
-      reject: req.reject,
-      onDelta: req.onDelta,
-      startedAt: Date.now(),
-      timeout: setTimeout(() => {
-        logErr(`[service] turn timed out after ${TURN_TIMEOUT_MS / 1000}s; killing CLI to recover`);
-        this.child?.kill(); // close handler fails current + restarts
-      }, TURN_TIMEOUT_MS),
-    };
-
-    this.child.stdin.write(JSON.stringify({
-      type: 'user',
-      message: { role: 'user', content: [{ type: 'text', text }] },
-    }) + '\n');
-  }
+    log(`[service] turn starting (model ${model}): "${prompt.slice(0, 100).replace(/\n/g, ' ')}${prompt.length > 100 ? '…' : ''}"`);
+    child.stdin.write(prompt);
+    child.stdin.end();
+  });
 }
 
-// One persistent CLI per requested Claude model, created lazily. In practice
-// this holds one or two entries (llm_model + an optional faster chat_model).
-const claudePool = new Map();
-function claudeFor(model) {
-  const key = model || DEFAULT_MODEL;
-  if (!claudePool.has(key)) claudePool.set(key, new PersistentClaude(key));
-  return claudePool.get(key);
+async function askClaude(prompt, system, model, onDelta, signal) {
+  await acquire();
+  try {
+    return await runClaude(prompt, system, model, onDelta, signal);
+  } finally {
+    release();
+  }
 }
 
 // One-shot `codex exec` — the same proven invocation the VS Code bridge
@@ -347,15 +325,13 @@ const server = createServer((req, res) => {
   cors(res);
   if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return; }
   if (req.method === 'GET') {
-    const models = {};
-    for (const [model, c] of claudePool) {
-      models[model] = { cli_alive: !!c.child, busy: !!c.current,
-                        queued: c.queue.length, turns_served: c.turns };
-    }
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({
       status: 'claude-service running', port: SERVICE_PORT,
-      codex_available: !!CODEX_BIN, models,
+      mode: 'isolated one-shot',
+      codex_available: !!CODEX_BIN,
+      active: gate.active, queued: gate.queue.length,
+      served: gate.served, failed: gate.failed,
     }));
     return;
   }
@@ -405,7 +381,7 @@ const server = createServer((req, res) => {
           const text = await runCodex(prompt, system, model);
           for (let i = 0; i < text.length; i += 256) delta(text.slice(i, i + 256));
         } else {
-          await claudeFor(model).ask(prompt, system, delta, aborter.signal);
+          await askClaude(prompt, system, model, delta, aborter.signal);
         }
         ev({ type: 'content_block_stop', index: 0 });
         ev({ type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 0 } });
@@ -418,7 +394,7 @@ const server = createServer((req, res) => {
       try {
         const text = backend === 'codex'
           ? await runCodex(prompt, system, model)
-          : await claudeFor(model).ask(prompt, system, null, aborter.signal);
+          : await askClaude(prompt, system, model, null, aborter.signal);
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({
           id: msgId, type: 'message', role: 'assistant',
@@ -434,15 +410,8 @@ const server = createServer((req, res) => {
   });
 });
 
-// Warm the default model's CLI at startup so the first request doesn't pay
-// the spawn cost (and a broken install surfaces in the logs immediately).
-claudeFor(DEFAULT_MODEL);
-
 server.listen(SERVICE_PORT, '127.0.0.1', () => {
   console.log(`claude-service  →  http://localhost:${SERVICE_PORT}\n`);
 });
 
-process.on('SIGINT', () => {
-  for (const c of claudePool.values()) c.child?.kill();
-  process.exit(0);
-});
+process.on('SIGINT', () => process.exit(0));
