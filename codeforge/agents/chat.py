@@ -22,6 +22,11 @@ entries are provided, use them and cite them as [KB:scope:title].
 
 You may request ONE tool call per turn by replying with ONLY:
 {"tool": "<name>", "args": {...}}
+A tool-call turn is the raw object and NOTHING else — no lead-in sentence
+("Let me check…"), no markdown fence, no explanation before or after. If you
+write any other character before the "{", the call will NOT run and the user
+sees your text instead — so a turn is either 100% a tool call or 100% a reply
+to the user, never a mix.
 - search_code: {"query": "..."}          → semantic + keyword search
 - read_file:   {"path": "...", "start": 1, "end": 120}
 - neighbors:   {"node_id": "..."}         → graph adjacency of a symbol
@@ -376,7 +381,7 @@ class ConversationManager:
                         messages: list[dict], reply: str, system: str,
                         max_steps: int = 8) -> str:
         for step in range(max_steps):
-            call = self._parse_tool_call(reply)
+            call = self._parse_tool_call(reply) or self._find_embedded_tool_call(reply)
             if call is None:
                 return reply
             args = call.get("args", {})
@@ -409,6 +414,30 @@ class ConversationManager:
             return call if isinstance(call, dict) and "tool" in call else None
         except ValueError:
             return None
+
+    @staticmethod
+    def _find_embedded_tool_call(reply: str) -> dict | None:
+        """Last-resort recovery for a reply that violates the ONLY-JSON
+        contract — some models (observed on the Codex CLI backend) narrate
+        their plan in prose and/or wrap the call in a ```json fence instead
+        of replying with nothing but the object, so the strict starts-with-'{'
+        check in _parse_tool_call never fires and the call streams to the
+        user as visible text. Scan for a {"tool": ...} object anywhere in the
+        reply so it still executes instead of stranding the user mid-explanation
+        with raw protocol JSON. Not used for detection during streaming —
+        only after a completed, already-imperfect reply."""
+        if '"tool"' not in reply:
+            return None
+        for start in (m.start() for m in re.finditer(r"\{", reply)):
+            if '"tool"' not in reply[start:start + 200]:
+                continue
+            try:
+                call = extract_json(reply[start:])
+            except ValueError:
+                continue
+            if isinstance(call, dict) and "tool" in call:
+                return call
+        return None
 
     def _resolve_repo(self, args: dict, repo_id: str | None) -> tuple[dict, str]:
         """Repo dict + remote URL for a connector tool call: an explicit
