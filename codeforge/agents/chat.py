@@ -26,6 +26,10 @@ You may request ONE tool call per turn by replying with ONLY:
 - read_file:   {"path": "...", "start": 1, "end": 120}
 - neighbors:   {"node_id": "..."}         → graph adjacency of a symbol
 {connected_tools}
+Questions about CURRENT state — open issues, PRs, tickets, pages, code as it
+is today — MUST go through a tool. Whatever you remember about a repository
+(even a famous public one) is stale; never present remembered issue numbers,
+titles, or counts as live data. No connector tool for it → say so.
 WORKFLOWS — you can build and run automation workflows for the user:
 - list_node_types: {}                     → the step catalog (call before building)
 - list_flows: {}                          → the user's saved workflows

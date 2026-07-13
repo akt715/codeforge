@@ -126,7 +126,11 @@ class GitHubProvider(GitProvider):
     def list_issues(self, repo_url: str, state: str = "open", labels: str = "",
                     limit: int = 30) -> list[dict]:
         slug = self.repo_slug(repo_url)
-        params = {"state": state, "per_page": min(limit, 100)}
+        # PRs are filtered out AFTER fetching (GitHub mixes them into
+        # /issues), so fetch a full page — on PR-heavy repos the most recent
+        # `limit` items can be almost entirely PRs, which used to return a
+        # near-empty issue list.
+        params = {"state": state, "per_page": 100}
         if labels:
             params["labels"] = labels
         data = self._get_list(slug, "issues", params)
