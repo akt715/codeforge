@@ -276,6 +276,13 @@ function runCodex(prompt, system, model) {
       '--color', 'never',
       '--sandbox', 'read-only',
       '--skip-git-repo-check',
+      // Same reasoning as the Claude path: cwd = an empty sandbox dir, not
+      // wherever this service happens to run from. --sandbox read-only only
+      // blocks WRITES — codex can still read/search its cwd on its own
+      // initiative and answer as an independent agent investigating a real
+      // filesystem, instead of treating the prompt (and our injected tool
+      // JSON) as the whole task. An empty cwd leaves it nothing to find.
+      '--cd', SANDBOX_DIR,
       '--output-last-message', outputPath,
     ];
     if (requestedModel) args.push('--model', requestedModel);
@@ -287,7 +294,7 @@ function runCodex(prompt, system, model) {
     // stdin must be closed, not piped — `codex exec` blocks waiting on an
     // open stdin and the turn never completes.
     const child = spawn(CODEX_BIN, args,
-                        { env: { ...process.env, NO_COLOR: '1' },
+                        { cwd: SANDBOX_DIR, env: { ...process.env, NO_COLOR: '1' },
                           stdio: ['ignore', 'pipe', 'pipe'] });
     child.stdout.on('data', c => { stdout += c.toString(); });
     child.stderr.on('data', c => { stderr += c.toString(); });
