@@ -27,6 +27,7 @@ PURPOSE_KINDS: dict[str, str] = {
     "knowledge": "document",   # org/personal/team knowledge
     "context_configs": "document",  # reusable, shareable workflow context presets
     "flows": "document",       # flow definitions + runs
+    "pending_actions": "document",  # propose-then-approve records (chat drafts, connector writes)
     "agents": "document",      # per-agent profiles (LLM routing, availability)
     "auth": "document",        # API keys (hashed) + org policies
     "audit": "document",       # audit trail

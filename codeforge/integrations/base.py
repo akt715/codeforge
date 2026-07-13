@@ -23,6 +23,15 @@ class GitProvider(ABC):
     def repo_slug(self, repo_url: str) -> str:
         """'https://github.com/org/repo.git' → 'org/repo'."""
 
+    def comment_on_issue(self, repo_url: str, number: int, body: str) -> dict:
+        """Write-back: post a comment on an issue or PR. Optional capability."""
+        raise NotImplementedError(f"{self.name} does not support comments yet")
+
+    def create_issue(self, repo_url: str, title: str, body: str,
+                     labels: list[str] | None = None) -> dict:
+        """Write-back: file a new issue. Optional capability."""
+        raise NotImplementedError(f"{self.name} does not support creating issues yet")
+
 
 class IssueTracker(ABC):
     name: str = "base"
@@ -95,6 +104,12 @@ class DocConnector(ABC):
 
     @abstractmethod
     def fetch(self, **options) -> list[dict]: ...
+
+    def publish_page(self, title: str, body: str, space: str = "",
+                     page_id: str = "") -> dict:
+        """Write-back: create a page (space given, no page_id) or update one
+        (page_id given). Optional capability — returns {id, url, title}."""
+        raise NotImplementedError(f"{self.name} does not support publishing yet")
 
 
 _GIT: dict[str, Callable] = {}

@@ -25,7 +25,8 @@ def _slug(repo_url: str) -> str:
     id="github", kind="git", title="GitHub",
     capabilities=("create_pull_request", "get_issue", "get_pull_request",
                   "repo_slug", "list_issues", "list_pull_requests",
-                  "list_labels", "list_milestones", "list_releases", "fork"),
+                  "list_labels", "list_milestones", "list_releases", "fork",
+                  "comment_on_issue", "create_issue"),
     config=(ConfigField("github_token", secret=True),)))
 class GitHubProvider(GitProvider):
     name = "github"
@@ -176,6 +177,29 @@ class GitHubProvider(GitProvider):
                  "prerelease": r.get("prerelease", False),
                  "published_at": r.get("published_at") or "",
                  "notes": (r.get("body") or "")[:2000]} for r in data][:limit]
+
+    def comment_on_issue(self, repo_url: str, number: int, body: str) -> dict:
+        """Comments work identically on issues and PRs (both are 'issues' in
+        GitHub's comment API)."""
+        slug = self.repo_slug(repo_url)
+        resp = httpx.post(f"{self.api}/repos/{slug}/issues/{number}/comments",
+                          headers=self._headers(), json={"body": body}, timeout=30)
+        resp.raise_for_status()
+        data = resp.json()
+        return {"id": data.get("id"), "url": data.get("html_url", ""), "number": number}
+
+    def create_issue(self, repo_url: str, title: str, body: str,
+                     labels: list[str] | None = None) -> dict:
+        slug = self.repo_slug(repo_url)
+        payload: dict = {"title": title, "body": body}
+        if labels:
+            payload["labels"] = labels
+        resp = httpx.post(f"{self.api}/repos/{slug}/issues", headers=self._headers(),
+                          json=payload, timeout=30)
+        resp.raise_for_status()
+        data = resp.json()
+        return {"number": data["number"], "url": data.get("html_url", ""),
+                "title": data.get("title", "")}
 
 
 @register_git_provider("gitlab")

@@ -130,8 +130,18 @@ export interface BusEvent {
   message?: string; detail?: string; flow_name?: string;
   workflow_id?: string; gate?: string; from_state?: string; to_state?: string;
   attempt?: number; max_attempts?: number;
-  // chat.flow_action — a workflow the agent created/updated/ran from chat
+  // chat.flow_action — a workflow the agent created/updated/ran from chat, or
+  // (action="proposed") a draft the user must approve, or (action="draft_discarded")
+  // a superseded/discarded draft. Proposed carries the full graph + draft_id.
   conversation_id?: string; action?: string; flow_id?: string;
+  draft_id?: string; nodes?: FlowNode[]; edges?: FlowEdge[];
+  required_inputs?: string[]; description?: string;
+  // same topic, connector-write / rag-fix approval cards (Part 2/3):
+  // action="write_proposed"|"write_executed"|"write_discarded" or
+  // "rag_fixes_proposed"|"rag_fix_executed"|"rag_fix_discarded".
+  pending_id?: string; preview?: string; tool?: string; connector?: string;
+  outcome?: Record<string, unknown>;
+  fixes?: { pending_id: string; preview: string }[];
 }
 
 /* GET /api/attention — approval gates, failures, and live work in one call;

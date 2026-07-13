@@ -624,6 +624,83 @@ def create_app(container: Container | None = None) -> FastAPI:
                 yield json.dumps({"type": "error", "error": str(exc)}) + "\n"
         return StreamingResponse(gen(), media_type="application/x-ndjson")
 
+    # ---------------- chat-authored workflow drafts --------------------------
+    # Propose-then-save: the chat agent stages a workflow as a pending draft
+    # (it never persists silently); the user approves it here. These are more
+    # specific than /messages so ordering is safe, but kept adjacent for clarity.
+    @app.get("/api/conversations/{conversation_id}/drafts", dependencies=dep)
+    def list_drafts(conversation_id: str) -> list[dict]:
+        return c.chat.list_drafts(conversation_id)
+
+    @app.post("/api/conversations/{conversation_id}/drafts/{draft_id}/save",
+              dependencies=dep, status_code=201)
+    def save_draft(conversation_id: str, draft_id: str) -> dict:
+        try:
+            return c.chat.save_draft(conversation_id, draft_id)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except ValueError as exc:
+            # already saved/discarded, or authoring unavailable
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.post("/api/conversations/{conversation_id}/drafts/{draft_id}/discard",
+              dependencies=dep)
+    def discard_draft(conversation_id: str, draft_id: str) -> dict:
+        try:
+            return c.chat.discard_draft(conversation_id, draft_id)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    # ---------------- chat-proposed connector writes + RAG fixes -------------
+    # Same propose-then-approve shape as drafts above, generalized: Part 2
+    # (connector_write) and Part 3 (rag_fix) both stage a PendingActions
+    # record and resolve through this ONE family instead of duplicating
+    # save/discard per kind. /writes/... below are thin aliases kept for the
+    # Part-2 naming — both URLs resolve the same pending action.
+    @app.get("/api/conversations/{conversation_id}/pending", dependencies=dep)
+    def list_pending(conversation_id: str) -> list[dict]:
+        return c.chat.list_pending(conversation_id)
+
+    @app.post("/api/conversations/{conversation_id}/pending/{pending_id}/approve",
+              dependencies=dep)
+    def approve_pending(conversation_id: str, pending_id: str) -> dict:
+        try:
+            return c.chat.approve_pending(conversation_id, pending_id)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except RuntimeError as exc:
+            # execution failed — the action stays pending so the user can
+            # retry or discard it instead of losing the proposal
+            raise HTTPException(502, str(exc)) from exc
+
+    @app.post("/api/conversations/{conversation_id}/pending/{pending_id}/discard",
+              dependencies=dep)
+    def discard_pending(conversation_id: str, pending_id: str) -> dict:
+        try:
+            return c.chat.discard_pending(conversation_id, pending_id)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.get("/api/conversations/{conversation_id}/writes", dependencies=dep)
+    def list_writes(conversation_id: str) -> list[dict]:
+        return list_pending(conversation_id)
+
+    @app.post("/api/conversations/{conversation_id}/writes/{pending_id}/approve",
+              dependencies=dep)
+    def approve_write(conversation_id: str, pending_id: str) -> dict:
+        return approve_pending(conversation_id, pending_id)
+
+    @app.post("/api/conversations/{conversation_id}/writes/{pending_id}/discard",
+              dependencies=dep)
+    def discard_write(conversation_id: str, pending_id: str) -> dict:
+        return discard_pending(conversation_id, pending_id)
+
     # ---------------- knowledge ----------------------------------------------
     @app.post("/api/knowledge/search", dependencies=dep)
     def knowledge_search(body: KnowledgeSearchBody) -> list[dict]:

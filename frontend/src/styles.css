@@ -627,6 +627,30 @@ details.advanced summary:hover { color: var(--fg); }
   background: var(--primary-light); border: 1px solid var(--border);
   border-radius: 8px; color: var(--fg); }
 .flow-card svg { color: var(--primary); flex: none; }
+/* Proposed-workflow preview card (propose-then-save from chat). */
+.flow-draft { display: block; margin: -6px 0 12px; padding: 12px 14px;
+  max-width: 85%; font-size: 13px; background: var(--bg2);
+  border: 1px solid var(--border); border-radius: 10px; color: var(--fg); }
+.flow-draft.discarded { opacity: 0.55; }
+.flow-draft .fd-head { display: flex; align-items: center; gap: 8px; }
+.flow-draft .fd-head svg { color: var(--primary); flex: none; }
+.flow-draft .fd-title { font-weight: 600; }
+.flow-draft .fd-pill { margin-left: auto; font-size: 10.5px; font-weight: 600;
+  text-transform: uppercase; letter-spacing: .04em; color: var(--fg2);
+  background: var(--bg3); border-radius: 9px; padding: 1px 8px; }
+.flow-draft .fd-desc { color: var(--fg2); margin: 6px 0 0; }
+.flow-draft .fd-mini { margin: 10px 0; width: 100%; border-radius: 8px;
+  background: var(--bg3); border: 1px solid var(--border); }
+.flow-draft .fd-inputs { color: var(--fg2); margin: 4px 0 0; }
+.flow-draft .fd-inputs code { background: var(--bg3); border-radius: 4px;
+  padding: 0 5px; font-size: 12px; }
+.flow-draft .fd-actions { display: flex; gap: 8px; margin-top: 12px; }
+/* Connector-write / RAG-fix approval cards (Part 2/3) — same .flow-draft
+   shell, just a pre-wrapped preview since the backend renders exact bodies
+   (comment text, issue body, transition target) that may contain newlines. */
+.flow-draft.pending-action .pending-action-preview { white-space: pre-wrap;
+  font-family: var(--mono, monospace); font-size: 12px; background: var(--bg3);
+  border-radius: 6px; padding: 8px 10px; margin-top: 8px; }
 .nav-badge { margin-left: auto; background: var(--primary); color: #fff;
   border-radius: 9px; padding: 0 6px; font-size: 10.5px; line-height: 16px;
   font-weight: 600; }

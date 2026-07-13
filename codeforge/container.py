@@ -37,6 +37,7 @@ from codeforge.llm.base import available_llm_providers, create_llm, known_models
 from codeforge.knowledge import KnowledgeService
 from codeforge.observability import setup_logging
 from codeforge.orchestrator.workflow import WorkflowEngine
+from codeforge.pending import PendingActions
 from codeforge.prompts import PromptLibrary
 from codeforge.resolver import ReferenceResolver
 from codeforge.security import ApiKeyService, AuditLog, PolicyService
@@ -108,9 +109,13 @@ class Container:
             max_retries=self.settings.max_generation_retries,
         )
         self.prompts = PromptLibrary(self.storage.store("prompts"), llm=self.llm)
+        # Propose-then-approve records for chat-authored actions (workflow
+        # drafts today; connector-write approvals later). Generic store, its
+        # own storage purpose.
+        self.pending_actions = PendingActions(self.storage.store("pending_actions"))
         self.chat = ConversationManager(
             self.db, self._chat_llm(), self.retriever, self.graph,
-            bus=self.bus, knowledge=self.knowledge,
+            bus=self.bus, knowledge=self.knowledge, pending=self.pending_actions,
             # getters (not direct refs) + the same policy gate the flow
             # engine uses: a reconfigure/policy change takes effect on the
             # next chat turn without restarting the process.
@@ -121,7 +126,10 @@ class Container:
             resolver=self.resolver, get_repo=self.pipeline.get_repo,
             # flow authoring from chat — getters because flows/flow_runs are
             # constructed further down this __init__
-            get_flows=lambda: self.flows, get_flow_runs=lambda: self.flow_runs)
+            get_flows=lambda: self.flows, get_flow_runs=lambda: self.flow_runs,
+            # rag_review (Part 3) — getter because SpecialistAgent is also
+            # constructed further down this __init__
+            get_specialists=lambda: self.specialists)
         self.agent_profiles = AgentProfiles(self.storage.store("agents"))
         self.specialists = SpecialistAgent(self.llm, prompts=self.prompts,
                                            retriever=self.retriever, graph=self.graph,

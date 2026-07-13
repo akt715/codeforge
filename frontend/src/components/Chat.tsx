@@ -1,22 +1,48 @@
 import { useEffect, useRef, useState } from "react";
-import { api, BusEvent, Repo } from "../api";
+import { api, BusEvent, FlowNode, FlowEdge, Repo } from "../api";
 import Markdown from "./Markdown";
-import { Icon } from "./ui";
+import { Icon, toast } from "./ui";
 import { StudioView } from "./Flows";
 
 interface Msg { role: string; content: string }
 interface ProgressEvent { id: string; topic: string; conversation_id?: string; detail?: string }
 
 /* A workflow the agent created/updated/ran during this conversation —
-   rendered as a card under the turn it happened in (chat.flow_action bus). */
+   rendered as a card under the turn it happened in (chat.flow_action bus).
+   Proposed drafts (state "pending") show a preview + Save/Discard; once the
+   user saves or the draft is discarded/superseded the card flips state (which
+   we also reconstruct from later created/draft_discarded events on reload). */
 interface FlowCard {
   id: string; action: string; flowId: string; flowName: string;
   runId: string; anchor: number;
+  draftId?: string; nodes?: FlowNode[]; edges?: FlowEdge[];
+  requiredInputs?: string[]; description?: string;
+  state?: "pending" | "saved" | "discarded";
 }
 
 const CARD_LABEL: Record<string, string> = {
   created: "Created workflow", updated: "Updated workflow",
   run_started: "Started a run of",
+};
+
+/* A connector write (Part 2) or RAG fix (Part 3) the agent proposed —
+   rendered as an approval card under the turn it happened in, same
+   chat.flow_action bus as workflow cards. Always starts "pending"; flips to
+   "executed"/"discarded" in place when the matching *_executed/*_discarded
+   event lands (also reconstructed on reload from those later events). */
+interface PendingCard {
+  id: string; pendingId: string; kind: "write" | "rag_fix"; anchor: number;
+  tool?: string; connector?: string; preview: string;
+  outcome?: Record<string, unknown>;
+  state: "pending" | "executed" | "discarded";
+}
+
+const CONNECTOR_ICON: Record<string, string> = {
+  github: "github", tracker: "tag", confluence: "book",
+};
+
+const CONNECTOR_LABEL: Record<string, string> = {
+  github: "GitHub", tracker: "Tracker", confluence: "Confluence",
 };
 
 export default function Chat({ repo, onOpenStudio }: {
@@ -30,6 +56,7 @@ export default function Chat({ repo, onOpenStudio }: {
   const [stage, setStage] = useState("");
   const [saved, setSaved] = useState<Set<number>>(new Set());
   const [flowCards, setFlowCards] = useState<FlowCard[]>([]);
+  const [pendingCards, setPendingCards] = useState<PendingCard[]>([]);
   const bottom = useRef<HTMLDivElement>(null);
   const msgCount = useRef(0);
   msgCount.current = messages.length;
@@ -38,15 +65,129 @@ export default function Chat({ repo, onOpenStudio }: {
     api.get<BusEvent[]>("/api/events?topic=chat.flow_action&limit=50").then((evs) => {
       const mine = evs.filter((e) => e.conversation_id === cid);
       setFlowCards((cards) => {
+        let next = cards;
         const seen = new Set(cards.map((c) => c.id));
-        const fresh = mine.filter((e) => !seen.has(e.id)).map((e) => ({
-          id: e.id, action: e.action ?? "", flowId: e.flow_id ?? "",
-          flowName: e.flow_name ?? "", runId: e.run_id ?? "",
-          anchor: msgCount.current,
-        }));
-        return fresh.length ? [...cards, ...fresh] : cards;
+        const byDraft = (list: FlowCard[], draftId?: string) =>
+          draftId ? list.findIndex((c) => c.draftId === draftId) : -1;
+
+        for (const e of mine) {
+          const draftId = e.draft_id;
+          // A save/discard/supersede resolves an earlier proposed card — flip
+          // its state in place instead of stacking a new card, so a reload
+          // shows the final state, not a stale pending preview.
+          if ((e.action === "created" || e.action === "draft_discarded") && draftId) {
+            const idx = byDraft(next, draftId);
+            if (idx >= 0) {
+              const patched = [...next];
+              patched[idx] = e.action === "created"
+                ? { ...patched[idx], state: "saved", flowId: e.flow_id ?? patched[idx].flowId }
+                : { ...patched[idx], state: "discarded" };
+              next = patched;
+              seen.add(e.id);
+              continue;
+            }
+          }
+          if (seen.has(e.id)) continue;
+          seen.add(e.id);
+          next = [...next, {
+            id: e.id, action: e.action ?? "", flowId: e.flow_id ?? "",
+            flowName: e.flow_name ?? "", runId: e.run_id ?? "",
+            anchor: msgCount.current, draftId,
+            nodes: e.nodes, edges: e.edges,
+            requiredInputs: e.required_inputs, description: e.description,
+            state: e.action === "proposed" ? "pending" : undefined,
+          }];
+        }
+        return next === cards ? cards : next;
       });
     }).catch(() => {});
+
+  const syncPendingCards = (cid: string) =>
+    api.get<BusEvent[]>("/api/events?topic=chat.flow_action&limit=50").then((evs) => {
+      const mine = evs.filter((e) => e.conversation_id === cid);
+      setPendingCards((cards) => {
+        let next = cards;
+        const seen = new Set(cards.map((c) => c.id));
+        const byPending = (list: PendingCard[], pendingId?: string) =>
+          pendingId ? list.findIndex((c) => c.pendingId === pendingId) : -1;
+
+        for (const e of mine) {
+          const pendingId = e.pending_id;
+          // A write_executed/write_discarded (or the rag_fix equivalents)
+          // resolves an earlier proposed card in place — same pattern as
+          // flow drafts above, so a reload shows the final state.
+          const resolves = e.action === "write_executed" || e.action === "write_discarded"
+            || e.action === "rag_fix_executed" || e.action === "rag_fix_discarded";
+          if (resolves && pendingId) {
+            const idx = byPending(next, pendingId);
+            if (idx >= 0) {
+              const patched = [...next];
+              patched[idx] = {
+                ...patched[idx],
+                state: e.action?.endsWith("executed") ? "executed" : "discarded",
+                outcome: e.outcome ?? patched[idx].outcome,
+              };
+              next = patched;
+              seen.add(e.id);
+              continue;
+            }
+          }
+          if (seen.has(e.id)) continue;
+          seen.add(e.id);
+          if (e.action === "write_proposed" && pendingId) {
+            next = [...next, {
+              id: e.id, pendingId, kind: "write", anchor: msgCount.current,
+              tool: e.tool, connector: e.connector, preview: e.preview ?? "",
+              state: "pending",
+            }];
+          } else if (e.action === "rag_fixes_proposed" && e.fixes) {
+            for (const fix of e.fixes) {
+              if (next.some((c) => c.pendingId === fix.pending_id)) continue;
+              next = [...next, {
+                id: `${e.id}:${fix.pending_id}`, pendingId: fix.pending_id,
+                kind: "rag_fix", anchor: msgCount.current,
+                preview: fix.preview, state: "pending",
+              }];
+            }
+          }
+        }
+        return next === cards ? cards : next;
+      });
+    }).catch(() => {});
+
+  const approvePending = async (card: PendingCard) => {
+    try {
+      const r = await api.post<{ outcome: Record<string, unknown> }>(
+        `/api/conversations/${convoId}/pending/${card.pendingId}/approve`, {});
+      setPendingCards((cards) => cards.map((c) =>
+        c.id === card.id ? { ...c, state: "executed", outcome: r.outcome } : c));
+    } catch (e) { toast(e, "error"); }
+  };
+
+  const discardPending = async (card: PendingCard) => {
+    try {
+      await api.post(`/api/conversations/${convoId}/pending/${card.pendingId}/discard`, {});
+      setPendingCards((cards) => cards.map((c) =>
+        c.id === card.id ? { ...c, state: "discarded" } : c));
+    } catch (e) { toast(e, "error"); }
+  };
+
+  const saveDraft = async (card: FlowCard) => {
+    try {
+      const flow = await api.post<{ id: string }>(
+        `/api/conversations/${convoId}/drafts/${card.draftId}/save`, {});
+      setFlowCards((cards) => cards.map((c) =>
+        c.id === card.id ? { ...c, state: "saved", flowId: flow.id } : c));
+    } catch (e) { toast(e, "error"); }
+  };
+
+  const discardDraft = async (card: FlowCard) => {
+    try {
+      await api.post(`/api/conversations/${convoId}/drafts/${card.draftId}/discard`, {});
+      setFlowCards((cards) => cards.map((c) =>
+        c.id === card.id ? { ...c, state: "discarded" } : c));
+    } catch (e) { toast(e, "error"); }
+  };
 
   const saveToMemory = async (i: number, content: string) => {
     try {
@@ -58,12 +199,14 @@ export default function Chat({ repo, onOpenStudio }: {
 
   useEffect(() => { bottom.current?.scrollIntoView({ behavior: "smooth" }); }, [messages, stage]);
   useEffect(() => {
-    setConvoId(""); setMessages([]); setSaved(new Set()); setFlowCards([]);
+    setConvoId(""); setMessages([]); setSaved(new Set());
+    setFlowCards([]); setPendingCards([]);
   }, [repo?.id]);
 
   // While the agent works, stream its real progress (retrieval, tool calls,
   // model turns) from the event bus into the thinking indicator — and pick up
-  // any workflows it creates/runs so their cards appear mid-turn.
+  // any workflows it creates/runs, or writes/rag-fixes it proposes, so their
+  // cards appear mid-turn.
   useEffect(() => {
     if (!busy || !convoId) return;
     const t = setInterval(() => {
@@ -72,6 +215,7 @@ export default function Chat({ repo, onOpenStudio }: {
         if (mine.length) setStage(mine[mine.length - 1].detail || "");
       }).catch(() => {});
       syncFlowCards(convoId);
+      syncPendingCards(convoId);
     }, 500);
     return () => clearInterval(t);
   }, [busy, convoId]);
@@ -120,8 +264,8 @@ export default function Chat({ repo, onOpenStudio }: {
       setMessages((m) => [...m, { role: "assistant", content: `Error: ${e}` }]);
     } finally {
       setBusy(false); setStreaming(false); setStage("");
-      // catch a flow action that landed after the poll's last tick
-      if (cid) syncFlowCards(cid);
+      // catch a flow action / write proposal that landed after the poll's last tick
+      if (cid) { syncFlowCards(cid); syncPendingCards(cid); }
     }
   };
 
@@ -156,21 +300,33 @@ export default function Chat({ repo, onOpenStudio }: {
                   )
                   : m.content}
               </div>
-              {flowCards.filter((c) => c.anchor === i + 1).map((c) => (
-                <div key={c.id} className="flow-card">
-                  <Icon name="zap" />
-                  <span>{CARD_LABEL[c.action] ?? c.action}{" "}
-                    <b>{c.flowName || c.flowId}</b></span>
-                  <span style={{ flex: 1 }} />
-                  {c.runId
-                    ? <button className="small" onClick={() =>
-                        onOpenStudio?.({ kind: "run", runId: c.runId })}>
-                        View run</button>
-                    : <button className="small" onClick={() =>
-                        onOpenStudio?.({ kind: "edit", flowId: c.flowId })}>
-                        Open in Studio</button>}
-                </div>
-              ))}
+              {flowCards
+                .filter((c) => c.anchor === i + 1 && c.action !== "draft_discarded")
+                .map((c) => (c.action === "proposed"
+                  ? <DraftCard key={c.id} card={c} onOpenStudio={onOpenStudio}
+                      onSave={() => saveDraft(c)} onDiscard={() => discardDraft(c)} />
+                  : (
+                    <div key={c.id} className="flow-card">
+                      <Icon name="zap" />
+                      <span>{CARD_LABEL[c.action] ?? c.action}{" "}
+                        <b>{c.flowName || c.flowId}</b></span>
+                      <span style={{ flex: 1 }} />
+                      {c.runId
+                        ? <button className="small" onClick={() =>
+                            onOpenStudio?.({ kind: "run", runId: c.runId })}>
+                            View run</button>
+                        : <button className="small" onClick={() =>
+                            onOpenStudio?.({ kind: "edit", flowId: c.flowId })}>
+                            Open in Studio</button>}
+                    </div>
+                  )))}
+              {pendingCards
+                .filter((c) => c.anchor === i + 1)
+                .map((c) => (
+                  <PendingActionCard key={c.id} card={c}
+                    onApprove={() => approvePending(c)}
+                    onDiscard={() => discardPending(c)} />
+                ))}
             </div>
           ))}
           {busy && !streaming && (
@@ -187,10 +343,150 @@ export default function Chat({ repo, onOpenStudio }: {
             onKeyDown={(e) => e.key === "Enter" && !busy && send()} />
           <button className="primary" disabled={busy} onClick={send}>Send</button>
           <button onClick={() => {
-            setConvoId(""); setMessages([]); setSaved(new Set()); setFlowCards([]);
+            setConvoId(""); setMessages([]); setSaved(new Set());
+            setFlowCards([]); setPendingCards([]);
           }}>New</button>
         </div>
       </div>
     </div>
+  );
+}
+
+/* Read-only preview of a proposed workflow: a small SVG mini-graph laid out
+   from the nodes' normalized x/y (left→right), plus name/description, the
+   run inputs it needs, and Save/Discard. Deliberately self-contained — it does
+   not use the full FlowCanvas. */
+function DraftCard({ card, onSave, onDiscard, onOpenStudio }: {
+  card: FlowCard;
+  onSave: () => void; onDiscard: () => void;
+  onOpenStudio?: (view: StudioView) => void;
+}) {
+  const state = card.state ?? "pending";
+  const inputs = card.requiredInputs ?? [];
+  return (
+    <div className={`flow-draft${state === "discarded" ? " discarded" : ""}`}>
+      <div className="fd-head">
+        <Icon name="zap" />
+        <span className="fd-title">{card.flowName || "Proposed workflow"}</span>
+        <span className="fd-pill">
+          {state === "saved" ? "saved" : state === "discarded" ? "discarded" : "proposed"}
+        </span>
+      </div>
+      {card.description && <div className="fd-desc">{card.description}</div>}
+      <MiniGraph nodes={card.nodes ?? []} edges={card.edges ?? []} />
+      {inputs.length > 0 && (
+        <div className="fd-inputs small">
+          Needs inputs: {inputs.map((k, idx) => (
+            <span key={k}>{idx > 0 ? " " : ""}<code>{k}</code></span>
+          ))}
+        </div>
+      )}
+      <div className="fd-actions">
+        {state === "pending" && <>
+          <button className="primary small" onClick={onSave}>
+            <Icon name="check" /> Save to Studio</button>
+          <button className="small" onClick={onDiscard}>Discard</button>
+        </>}
+        {state === "saved" && (
+          <button className="small" onClick={() =>
+            onOpenStudio?.({ kind: "edit", flowId: card.flowId })}>
+            Open in Studio</button>
+        )}
+        {state === "discarded" && <span className="muted small">Draft discarded</span>}
+      </div>
+    </div>
+  );
+}
+
+/* Approval card for a connector write (Part 2) or a RAG fix (Part 3) — always
+   starts "pending" showing the human-readable preview the backend rendered,
+   flips to "executed"/"discarded" once the user acts. Reuses .flow-draft
+   styling (same propose-then-approve shape as workflow drafts) with a
+   `.pending-action` variant for the connector-icon header. */
+function PendingActionCard({ card, onApprove, onDiscard }: {
+  card: PendingCard; onApprove: () => void; onDiscard: () => void;
+}) {
+  const icon = card.connector ? CONNECTOR_ICON[card.connector] ?? "zap" : "database";
+  const label = card.kind === "rag_fix"
+    ? "RAG fix"
+    : CONNECTOR_LABEL[card.connector ?? ""] ?? card.connector ?? "Connector write";
+  return (
+    <div className={`flow-draft pending-action${card.state === "discarded" ? " discarded" : ""}`}>
+      <div className="fd-head">
+        <Icon name={icon} />
+        <span className="fd-title">{label}</span>
+        <span className="fd-pill">
+          {card.state === "executed" ? "executed"
+            : card.state === "discarded" ? "discarded" : "proposed"}
+        </span>
+      </div>
+      <div className="fd-desc pending-action-preview">{card.preview}</div>
+      {card.state === "executed" && card.outcome && (
+        <div className="fd-inputs small">
+          {(card.outcome.url as string)
+            ? <a href={card.outcome.url as string} target="_blank" rel="noreferrer">
+                view result</a>
+            : <span className="muted">{JSON.stringify(card.outcome)}</span>}
+        </div>
+      )}
+      <div className="fd-actions">
+        {card.state === "pending" && <>
+          <button className="primary small" onClick={onApprove}>
+            <Icon name="check" /> Approve</button>
+          <button className="small" onClick={onDiscard}>Discard</button>
+        </>}
+        {card.state === "executed" && <span className="muted small">Done</span>}
+        {card.state === "discarded" && <span className="muted small">Discarded</span>}
+      </div>
+    </div>
+  );
+}
+
+function MiniGraph({ nodes, edges }: { nodes: FlowNode[]; edges: FlowEdge[] }) {
+  if (nodes.length === 0) return null;
+  // Normalized x/y come left→right from the backend layout; scale the bounding
+  // box into a compact viewport.
+  const NW = 96, NH = 30, PAD = 14;
+  const xs = nodes.map((n) => n.x), ys = nodes.map((n) => n.y);
+  const minX = Math.min(...xs), maxX = Math.max(...xs);
+  const minY = Math.min(...ys), maxY = Math.max(...ys);
+  const spanX = maxX - minX || 1, spanY = maxY - minY || 1;
+  // target a wide, short strip; cap width so it never overflows the card
+  const W = Math.min(560, 120 + spanX * 0.6);
+  const H = 60 + spanY * 0.6;
+  const pos = (n: FlowNode) => ({
+    x: PAD + ((n.x - minX) / spanX) * (W - 2 * PAD - NW),
+    y: PAD + ((n.y - minY) / spanY) * (H - 2 * PAD - NH),
+  });
+  const byId: Record<string, FlowNode> = {};
+  nodes.forEach((n) => { byId[n.id] = n; });
+  const trunc = (s: string) => (s.length > 14 ? s.slice(0, 13) + "…" : s);
+  return (
+    <svg className="fd-mini" viewBox={`0 0 ${W} ${H}`} width="100%"
+      height={H} preserveAspectRatio="xMidYMid meet" aria-hidden="true">
+      <defs>
+        <marker id="fd-arrow" markerWidth="7" markerHeight="7" refX="6" refY="3"
+          orient="auto"><path d="M0,0 L6,3 L0,6 Z" fill="var(--muted)" /></marker>
+      </defs>
+      {edges.map((e, i) => {
+        const s = byId[e.source], t = byId[e.target];
+        if (!s || !t) return null;
+        const a = pos(s), b = pos(t);
+        return <line key={i} x1={a.x + NW} y1={a.y + NH / 2}
+          x2={b.x} y2={b.y + NH / 2} stroke="var(--muted)" strokeWidth={1.2}
+          markerEnd="url(#fd-arrow)" />;
+      })}
+      {nodes.map((n) => {
+        const p = pos(n);
+        return (
+          <g key={n.id}>
+            <rect x={p.x} y={p.y} width={NW} height={NH} rx={7}
+              fill="var(--bg2)" stroke="var(--primary)" strokeWidth={1} />
+            <text x={p.x + NW / 2} y={p.y + NH / 2 + 4} textAnchor="middle"
+              fontSize={11} fill="var(--fg)">{trunc(n.label || n.id)}</text>
+          </g>
+        );
+      })}
+    </svg>
   );
 }

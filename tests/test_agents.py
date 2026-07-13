@@ -343,7 +343,8 @@ def test_every_role_has_a_guide_and_it_reaches_the_prompt():
     from codeforge.agents.specialists import ROLE_GUIDES, ROLES, SPECIALIST_SYSTEM
     assert set(ROLE_GUIDES) == set(ROLES)
     for role, guide in ROLE_GUIDES.items():
-        assert "Method — examine in this order" in guide, role
+        # every guide is an ordered method checklist (rag words its own lead-in)
+        assert guide.startswith("Method — "), role
     system = SPECIALIST_SYSTEM.format(title="Security Engineer",
                                       focus="x", guide=ROLE_GUIDES["security"])
     assert "TASK:specialist" in system            # mock-provider switch marker

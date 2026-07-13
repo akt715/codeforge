@@ -39,6 +39,9 @@ ROLES: dict[str, tuple[str, str]] = {
     "docs": ("Documentation Engineer",
              "developer docs, API references, readmes, docstrings, examples, "
              "onboarding clarity"),
+    "rag": ("RAG Engineer",
+            "retrieval quality of the code index and knowledge base — NOT code "
+            "review"),
 }
 
 VERDICTS = ("approve", "concerns", "block", "out_of_domain")
@@ -60,6 +63,7 @@ ROLE_TOOLS: dict[str, tuple[str, ...]] = {
     "cloud": ("search_code", "read_file", "kb_search"),
     "release": ("search_code", "read_file", "kb_search"),
     "docs": ("search_code", "read_file", "kb_search"),
+    "rag": ("search_code", "read_file", "kb_search"),
 }
 
 # Per-role review method: what to examine and in what order. Kept deliberately
@@ -130,6 +134,21 @@ Style nits without correctness impact are low severity; don't pad findings with 
 2. Coverage: public APIs, setup steps, configuration, error behavior documented?
 3. Examples: runnable as written? Correct imports, current parameter names?
 4. Audience fit: can a new engineer follow it start-to-finish? Missing prerequisites?""",
+    "rag": """Method — probe first, judge only on what the probes return:
+1. Learn the domain: search_code for the README/entry modules; from them write
+   3-5 questions a NEWCOMER would ask, in their words, not the code's identifiers.
+2. Run each through search_code AND kb_search. Every finding must cite its
+   evidence: the query, what came back, and what should have come back.
+3. Chunk quality: hits split mid-function, whole-file blobs, or too thin to answer.
+4. KB health: entries contradicting the code (read_file to confirm), near-duplicates,
+   entries no plausible phrasing surfaces.
+5. Severity = retrieval impact: high → a plausible question returns wrong or no
+   material; medium → degraded (chunking, stale, duplicate); low → hygiene.
+Give each finding a "fix" applied verbatim on approval: {"type": "kb_add",
+"scope": "team|org", "title": "...", "content": "<final self-contained text>"}
+| {"type": "kb_delete", "entry_id": "<exact id from kb_search>"} |
+{"type": "reindex"} | {"type": "manual"} when only a human can act.
+Judge the INDEX and KB, never the underlying code's correctness.""",
 }
 
 TOOL_HELP = {
@@ -169,7 +188,9 @@ Reply with ONLY JSON:
   "findings": [{{"severity": "high|medium|low", "issue": "...",
     "location": "<file.py:12-24 you actually read, or \\"\\" if none applies>",
     "recommendation": "<specific fix, not 'consider improving'>",
-    "confidence": "high|medium|low"}}],
+    "confidence": "high|medium|low",
+    "fix": <ONLY if your method guide defines structured fixes: exactly one of
+    its shapes; otherwise omit this key entirely>}}],
   "risks": ["<residual risks worth tracking, not restatements of findings>"]}}
 
 Evidence rules:
@@ -208,13 +229,43 @@ def _sanitize_findings(findings) -> list[dict]:
             continue
         severity = str(f.get("severity", "")).lower()
         confidence = str(f.get("confidence", "")).lower()
-        clean.append({
+        entry = {
             "severity": severity if severity in _SEVERITIES else "medium",
             "issue": str(f.get("issue", ""))[:1000],
             "location": str(f.get("location", ""))[:200],
             "recommendation": str(f.get("recommendation", ""))[:1000],
             "confidence": confidence if confidence in _CONFIDENCES else "medium",
-        })
+        }
+        fix = _sanitize_fix(f.get("fix"))
+        if fix:
+            entry["fix"] = fix
+        clean.append(entry)
+    return clean
+
+
+_FIX_TYPES = ("kb_add", "kb_delete", "reindex", "manual")
+
+
+def _sanitize_fix(fix) -> dict | None:
+    """Validate a finding's structured fix (the rag role emits these; the
+    approval executor applies them verbatim, so only known shapes pass)."""
+    if not isinstance(fix, dict):
+        return None
+    ftype = str(fix.get("type", "")).lower()
+    if ftype not in _FIX_TYPES:
+        return None
+    clean = {"type": ftype}
+    if ftype == "kb_add":
+        scope = str(fix.get("scope", "team")).lower()
+        clean["scope"] = scope if scope in ("personal", "team", "org") else "team"
+        clean["title"] = str(fix.get("title", ""))[:200]
+        clean["content"] = str(fix.get("content", ""))[:8000]
+        if not clean["title"] or not clean["content"]:
+            return None      # an empty entry is not an executable fix
+    elif ftype == "kb_delete":
+        clean["entry_id"] = str(fix.get("entry_id", ""))[:100]
+        if not clean["entry_id"]:
+            return None
     return clean
 
 
@@ -339,7 +390,14 @@ class SpecialistAgent:
                                      "edge": a["edge_kind"], "dir": a["direction"]}
                                     for a in adj])
             if call["tool"] == "kb_search":
-                return self.knowledge.as_context(str(args.get("query", "")), k=4)
+                # entries WITH ids — a finding's fix can then name the exact
+                # entry (kb_delete) instead of guessing from titles
+                hits = self.knowledge.search(str(args.get("query", "")), k=4)
+                return _json.dumps([{"id": h.get("id", ""),
+                                     "scope": h.get("scope", ""),
+                                     "title": h.get("title", ""),
+                                     "content": str(h.get("excerpt", ""))[:600]}
+                                    for h in hits])
         except Exception as exc:  # noqa: BLE001 — tool errors go back to the model
             return f"tool error: {exc}"
         return "unknown tool"

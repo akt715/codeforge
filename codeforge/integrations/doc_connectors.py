@@ -35,7 +35,7 @@ def html_to_text(markup: str) -> str:
 @register_doc_connector("confluence")
 @connector(ConnectorManifest(
     id="confluence", kind="docs", title="Confluence",
-    capabilities=("fetch_pages", "sync_to_knowledge"),
+    capabilities=("fetch_pages", "sync_to_knowledge", "publish_page"),
     config=(ConfigField("confluence_base_url"), ConfigField("confluence_email"),
             ConfigField("confluence_api_token", secret=True),
             ConfigField("confluence_space_key", required=False))))
@@ -71,6 +71,38 @@ class ConfluenceConnector(DocConnector):
                 break
             start += data.get("size", 0)
         return pages
+
+    def _text_to_storage(self, body: str) -> str:
+        """Plain text -> minimal Confluence storage-format XHTML (one <p> per
+        paragraph). Callers writing from chat pass plain text, not markup."""
+        paras = [html_lib.escape(p).replace("\n", "<br/>")
+                 for p in body.split("\n\n") if p.strip()]
+        return "".join(f"<p>{p}</p>" for p in paras) or "<p></p>"
+
+    def publish_page(self, title: str, body: str, space: str = "",
+                     page_id: str = "") -> dict:
+        storage = {"value": self._text_to_storage(body), "representation": "storage"}
+        if page_id:
+            current = httpx.get(f"{self.base}/rest/api/content/{page_id}",
+                                params={"expand": "version"}, auth=self.auth, timeout=30)
+            current.raise_for_status()
+            next_version = (current.json().get("version") or {}).get("number", 1) + 1
+            resp = httpx.put(f"{self.base}/rest/api/content/{page_id}", auth=self.auth,
+                             json={"type": "page", "title": title,
+                                   "version": {"number": next_version},
+                                   "body": {"storage": storage}}, timeout=30)
+        else:
+            space = space or self.default_space
+            if not space:
+                raise ValueError("confluence publish requires a space (no page_id given)")
+            resp = httpx.post(f"{self.base}/rest/api/content", auth=self.auth,
+                              json={"type": "page", "title": title,
+                                    "space": {"key": space},
+                                    "body": {"storage": storage}}, timeout=30)
+        resp.raise_for_status()
+        data = resp.json()
+        return {"id": data.get("id", page_id), "title": data.get("title", title),
+                "url": self.base + ((data.get("_links") or {}).get("webui") or "")}
 
 
 NOTION_VERSION = "2022-06-28"

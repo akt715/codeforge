@@ -5,6 +5,7 @@ connected-tool lookups)."""
 from __future__ import annotations
 
 import json
+import re
 import time
 import uuid
 
@@ -29,7 +30,7 @@ WORKFLOWS — you can build and run automation workflows for the user:
 - list_node_types: {}                     → the step catalog (call before building)
 - list_flows: {}                          → the user's saved workflows
 - get_flow: {"flow_id": "..."}           → one workflow's full definition
-- create_flow: {"name": "...", "description": "...", "nodes": [...], "edges": [...]}
+- propose_flow: {"name": "...", "description": "...", "nodes": [...], "edges": [...]}
 - update_flow: {"flow_id": "...", "name"?, "description"?, "nodes"?, "edges"?,
                 "node_config"?: {"<node_id>": {<config key>: <value>}}}
 - run_flow: {"flow_id": "...", "inputs": {...}}
@@ -37,13 +38,19 @@ Workflow rules: nodes are {"id", "type", "label", "config"} — omit x/y, the
 platform lays them out. Exactly one 'start' node; finish with an 'end' node
 (both are added for you if missing). Edges are {"source", "target"} plus
 "when": "true"/"false" only out of a condition node. A config value can
-reference an earlier node's output as {{node_id.field}}. Fill every required
-field (list_node_types marks them); fields with source "repos" take a repo id —
-use the conversation's repository unless told otherwise. Prefer update_flow
-with node_config for small configuration changes. After create/update, tell
-the user what the workflow does and which fields you set; run it only when
-they asked for a run, and report the run id when you do.
-Otherwise reply to the user in markdown."""
+reference an earlier node's output as {{node_id.field}}, and a run input as
+{{start.field}}. Fill every required field (list_node_types marks them); fields
+with source "repos" take a repo id — use the conversation's repository unless
+told otherwise. propose_flow DESIGNS a workflow and shows the user a preview
+card — it does NOT save it. The workflow only exists in the Studio after the
+user clicks "Save to Studio" on that card; you cannot save it yourself. So:
+design → propose_flow → tell the user what it does and which fields you set →
+they approve in the card. Call propose_flow again to revise a draft (the newest
+proposal supersedes the previous one). update_flow / run_flow act on an
+already-saved flow (a flow_id from list_flows/get_flow) — only run when the user
+asked for a run, and report the run id. Prefer update_flow with node_config for
+small tweaks to a saved flow.
+{write_tools}Otherwise reply to the user in markdown."""
 
 # Declared once so the system prompt only advertises tools whose connector is
 # actually configured — a tool CodeForge can't run must not appear as an
@@ -59,7 +66,25 @@ CONNECTOR_TOOL_HELP = {
                     "→ fetch an issue from Jira/Linear/the configured tracker\n",
     "confluence_search": '- confluence_search: {"query": "..."}               '
                          "→ search fetched Confluence/Notion pages by title/text\n",
+    "github_comment": '- github_comment: {"repo": "...", "number": 42, "body": "..."} '
+                      "→ PROPOSE a comment on a GitHub issue/PR (stages for approval)\n",
+    "github_create_issue": '- github_create_issue: {"repo": "...", "title": "...", '
+                           '"body": "...", "labels"?: [...]}  '
+                           "→ PROPOSE a new GitHub issue (stages for approval)\n",
+    "ticket_comment": '- ticket_comment: {"key": "ABC-123", "body": "..."}   '
+                      "→ PROPOSE a comment on the configured tracker (stages for approval)\n",
+    "ticket_transition": '- ticket_transition: {"key": "ABC-123", "to": "Done"} '
+                         "→ PROPOSE a status transition (stages for approval)\n",
+    "confluence_publish": '- confluence_publish: {"title": "...", "body": "...", '
+                          '"space"?: "...", "page_id"?: "..."}  '
+                          "→ PROPOSE creating (space) or updating (page_id) a "
+                          "Confluence page (stages for approval)\n",
 }
+
+RAG_TOOL_HELP = (
+    '- rag_review: {"repo_id"?: "...", "scope"?: "..."}   '
+    "→ run the RAG Engineer against the code index / knowledge base and "
+    "PROPOSE its concrete fixes (stages each for approval)\n")
 
 
 def _arg_hint(args: dict) -> str:
@@ -69,6 +94,22 @@ def _arg_hint(args: dict) -> str:
         if args.get(key):
             return str(args[key])[:60]
     return ""
+
+
+# {{start.<name>}} run inputs referenced anywhere in a node's config — the same
+# detection the Studio Run dialog uses to render one field per input.
+_START_INPUT_RE = re.compile(r"\{\{\s*start\.([A-Za-z_][\w]*)")
+
+
+def _detect_required_inputs(nodes: list[dict]) -> list[str]:
+    """Distinct {{start.*}} run inputs a flow's node configs reference, in
+    first-seen order (deterministic for the UI's required-inputs list)."""
+    text = json.dumps([n.get("config", {}) for n in nodes])
+    seen: list[str] = []
+    for name in _START_INPUT_RE.findall(text):
+        if name not in seen:
+            seen.append(name)
+    return seen
 
 
 def _normalize_flow_graph(nodes: list, edges: list) -> tuple[list[dict], list[dict]]:
@@ -120,7 +161,8 @@ class ConversationManager:
     def __init__(self, db: Database, llm: LLMProvider, retriever: Retriever, graph: GraphStore,
                  bus=None, knowledge=None, get_github=None, get_tracker=None,
                  get_doc_connectors=None, resolver=None, get_repo=None,
-                 get_flows=None, get_flow_runs=None):
+                 get_flows=None, get_flow_runs=None, pending=None,
+                 get_specialists=None):
         self.db = db
         self.llm = llm
         self.retriever = retriever
@@ -130,7 +172,9 @@ class ConversationManager:
         # Connected-tool access (GitHub / Jira / Linear / Confluence / Notion):
         # getters, not direct references, so a live reconfigure (new token,
         # policy change disabling a connector) takes effect on the next chat
-        # turn without restarting — same pattern the flow engine uses.
+        # turn without restarting — same pattern the flow engine uses. The
+        # SAME getters gate write tools, and are called again at approval time
+        # so a policy change after propose still blocks execution.
         self.get_github = get_github or (lambda: None)
         self.get_tracker = get_tracker or (lambda: None)
         self.get_doc_connectors = get_doc_connectors or (lambda: [])
@@ -140,21 +184,50 @@ class ConversationManager:
         # container wires chat before the flow engine exists.
         self.get_flows = get_flows or (lambda: None)
         self.get_flow_runs = get_flow_runs or (lambda: None)
+        # Specialist agents (rag_review from chat): getter for the same reason
+        # — the container builds SpecialistAgent after ConversationManager.
+        self.get_specialists = get_specialists or (lambda: None)
+        # Propose-then-save: workflow drafts are staged here (kind="flow_draft")
+        # until the user approves them in the chat card. Part 2/3 reuse it for
+        # kind="connector_write" and kind="rag_fix". None on deployments
+        # without the store — proposing tools then report unavailable.
+        self.pending = pending
 
     def _system_prompt(self) -> str:
         """Only advertise connector tools that are actually configured (and
         allowed by org policy) right now — an unlisted tool never gets
         called, instead of the model calling it and hitting a config error."""
         help_lines = ""
+        write_lines = ""
         if self.get_github():
             help_lines += (CONNECTOR_TOOL_HELP["github_issues"]
                           + CONNECTOR_TOOL_HELP["github_issue"]
                           + CONNECTOR_TOOL_HELP["github_prs"])
+            write_lines += (CONNECTOR_TOOL_HELP["github_comment"]
+                            + CONNECTOR_TOOL_HELP["github_create_issue"])
         if self.get_tracker():
             help_lines += CONNECTOR_TOOL_HELP["ticket_fetch"]
+            write_lines += (CONNECTOR_TOOL_HELP["ticket_comment"]
+                            + CONNECTOR_TOOL_HELP["ticket_transition"])
         if self.get_doc_connectors():
             help_lines += CONNECTOR_TOOL_HELP["confluence_search"]
-        return CHAT_SYSTEM.replace("{connected_tools}", help_lines)
+            write_lines += CONNECTOR_TOOL_HELP["confluence_publish"]
+        if self.get_specialists() is not None:
+            write_lines += RAG_TOOL_HELP
+        system = CHAT_SYSTEM.replace("{connected_tools}", help_lines)
+        write_block = (
+            f"CONNECTOR WRITES (always staged, never immediate):\n{write_lines}"
+            "WRITES ARE PROPOSALS, NEVER IMMEDIATE — every tool above only "
+            "STAGES a pending action and shows the user a card with a preview; "
+            "it does not touch GitHub/Jira/Confluence/the knowledge base. The "
+            "user clicks Approve or Discard on the card — that is the only "
+            "path that executes anything. When you call one of these tools, "
+            "tell the user what you proposed and that it is awaiting their "
+            "approval, then STOP — never say the action was done, and never "
+            "retry the same write hoping it executes; approval happens in the "
+            "UI, not by you calling the tool again.\n"
+        ) if write_lines else ""
+        return system.replace("{write_tools}", write_block)
 
     def _progress(self, conversation_id: str, detail: str) -> None:
         """Live 'what am I doing' feed for the UI (chat.progress events)."""
@@ -349,13 +422,419 @@ class ConversationManager:
         return repo, repo["url"]
 
     def _flow_action(self, conversation_id: str, action: str, flow: dict,
-                     run_id: str = "") -> None:
+                     run_id: str = "", **extra) -> None:
         """Announce a chat-driven flow change on the bus — the chat UI renders
-        these as workflow cards (open in studio / view run) under the reply."""
+        these as workflow cards (open in studio / view run / approve draft)
+        under the reply. `extra` carries per-action payload (a proposed draft's
+        id + full graph, a discarded draft's id)."""
         if self.bus:
             self.bus.publish("chat.flow_action", conversation_id=conversation_id,
                              action=action, flow_id=flow.get("id", ""),
-                             flow_name=flow.get("name", ""), run_id=run_id)
+                             flow_name=flow.get("name", ""), run_id=run_id, **extra)
+
+    # ---------------- draft approval (REST-driven) -----------------------
+    def _load_draft(self, conversation_id: str, draft_id: str) -> dict:
+        """Fetch a flow_draft pending action, enforcing ownership. Raises
+        KeyError if it does not exist or belongs to another conversation."""
+        if self.pending is None:
+            raise KeyError("draft store unavailable")
+        draft = self.pending.get(draft_id)
+        if (draft is None or draft.get("conversation_id") != conversation_id
+                or draft.get("kind") != "flow_draft"):
+            raise KeyError(f"draft {draft_id} not found")
+        return draft
+
+    def list_drafts(self, conversation_id: str) -> list[dict]:
+        """Pending flow drafts for a conversation (newest first) — lets the UI
+        restore preview cards after a reload."""
+        if self.pending is None:
+            return []
+        return self.pending.list(conversation_id, kind="flow_draft",
+                                 status="pending")
+
+    def save_draft(self, conversation_id: str, draft_id: str) -> dict:
+        """Persist a proposed workflow to the FlowStore and mark the draft
+        saved. Raises KeyError (unknown/foreign draft) or ValueError (draft
+        already saved/discarded)."""
+        flows = self.get_flows()
+        if flows is None:
+            raise ValueError("workflow authoring is not available")
+        draft = self._load_draft(conversation_id, draft_id)
+        if draft["status"] != "pending":
+            raise ValueError(f"draft {draft_id} is already {draft['status']}")
+        payload = draft["payload"]
+        flow = flows.create(payload["name"], payload["nodes"], payload["edges"],
+                            description=payload.get("description",
+                                                    "created from Agent Chat"))
+        self.pending.set_status(draft_id, "saved")
+        # existing "created" card shape so a saved draft looks like any other
+        # chat-created flow (Open in Studio); draft_id lets the UI correlate.
+        self._flow_action(conversation_id, "created", flow, draft_id=draft_id)
+        return flow
+
+    def discard_draft(self, conversation_id: str, draft_id: str) -> dict:
+        """Drop a proposed workflow without persisting. Raises KeyError
+        (unknown/foreign) or ValueError (already saved/discarded)."""
+        draft = self._load_draft(conversation_id, draft_id)
+        if draft["status"] != "pending":
+            raise ValueError(f"draft {draft_id} is already {draft['status']}")
+        self.pending.set_status(draft_id, "discarded")
+        self._flow_action(conversation_id, "draft_discarded", {},
+                          draft_id=draft_id)
+        return {"discarded": True, "draft_id": draft_id}
+
+    # ---------------- generic pending-action approval (writes + rag fixes) --
+    # Part 2 (connector_write) and Part 3 (rag_fix) both stage a PendingActions
+    # record and resolve it through this ONE family — kept general rather than
+    # duplicating save/discard per kind. REST exposes it as
+    # /api/conversations/{cid}/pending/{id}/approve|discard; the earlier
+    # /writes/{id}/approve|discard names from the spec are thin aliases in
+    # api/app.py so both URLs work.
+    _EXECUTABLE_KINDS = ("connector_write", "rag_fix")
+
+    def _load_pending(self, conversation_id: str, pending_id: str,
+                      kinds: tuple[str, ...] = _EXECUTABLE_KINDS) -> dict:
+        """Fetch a pending action, enforcing ownership + kind. Raises KeyError
+        if it does not exist, belongs to another conversation, or isn't one of
+        the expected kinds."""
+        if self.pending is None:
+            raise KeyError("pending-action store unavailable")
+        action = self.pending.get(pending_id)
+        if (action is None or action.get("conversation_id") != conversation_id
+                or action.get("kind") not in kinds):
+            raise KeyError(f"pending action {pending_id} not found")
+        return action
+
+    def list_pending(self, conversation_id: str,
+                     kinds: tuple[str, ...] = _EXECUTABLE_KINDS) -> list[dict]:
+        """Pending connector-write / rag-fix actions for a conversation
+        (newest first) — lets the UI restore approval cards after a reload."""
+        if self.pending is None:
+            return []
+        out = []
+        for kind in kinds:
+            out.extend(self.pending.list(conversation_id, kind=kind, status="pending"))
+        return sorted(out, key=lambda d: d["created_at"], reverse=True)
+
+    def approve_pending(self, conversation_id: str, pending_id: str) -> dict:
+        """Execute a staged connector write or rag fix NOW, via the container
+        getters (re-checked so a policy change since propose still blocks it),
+        and mark it saved. Raises KeyError (unknown/foreign) or ValueError
+        (already actioned). Raises RuntimeError if execution fails — the
+        action stays pending so the user can retry or discard."""
+        action = self._load_pending(conversation_id, pending_id)
+        if action["status"] != "pending":
+            raise ValueError(f"pending action {pending_id} is already {action['status']}")
+        payload = action["payload"]
+        if action["kind"] == "connector_write":
+            outcome = self._execute_write(payload)
+        else:
+            outcome = self._execute_rag_fix(payload)
+        self.pending.set_status(pending_id, "saved")
+        event = "write_executed" if action["kind"] == "connector_write" else "rag_fix_executed"
+        self._pending_action_event(conversation_id, event, pending_id,
+                                   payload.get("preview", ""), outcome=outcome)
+        return {"executed": True, "pending_id": pending_id, "outcome": outcome}
+
+    def discard_pending(self, conversation_id: str, pending_id: str) -> dict:
+        """Drop a staged connector write or rag fix without executing it.
+        Raises KeyError (unknown/foreign) or ValueError (already actioned)."""
+        action = self._load_pending(conversation_id, pending_id)
+        if action["status"] != "pending":
+            raise ValueError(f"pending action {pending_id} is already {action['status']}")
+        self.pending.set_status(pending_id, "discarded")
+        event = "write_discarded" if action["kind"] == "connector_write" else "rag_fix_discarded"
+        self._pending_action_event(conversation_id, event, pending_id,
+                                   action["payload"].get("preview", ""))
+        return {"discarded": True, "pending_id": pending_id}
+
+    def _pending_action_event(self, conversation_id: str, action: str, pending_id: str,
+                              preview: str, **extra) -> None:
+        """Announce a connector-write / rag-fix state change on the SAME bus
+        topic flow cards use (chat.flow_action) — the chat UI already polls it,
+        so approval cards ride along for free."""
+        if self.bus:
+            self.bus.publish("chat.flow_action", conversation_id=conversation_id,
+                             action=action, pending_id=pending_id, preview=preview, **extra)
+
+    def _stage_pending(self, conversation_id: str, kind: str, payload: dict,
+                       proposed_action: str, *, supersede: bool = False,
+                       extra: dict | None = None) -> dict:
+        """Stage one pending action and announce it. `supersede` discards any
+        still-pending action of the same kind first (connector writes: only
+        one in flight makes sense per conversation; rag fixes: each fix is its
+        own record, never superseded — see _propose_rag_fixes)."""
+        if supersede:
+            for old_id in self.pending.supersede_pending(conversation_id, kind):
+                event = "write_discarded" if kind == "connector_write" else "rag_fix_discarded"
+                self._pending_action_event(conversation_id, event, old_id, "")
+        action = self.pending.create(conversation_id, kind, payload)
+        self._pending_action_event(conversation_id, proposed_action, action["id"],
+                                   payload.get("preview", ""), **(extra or {}))
+        return action
+
+    # ---------------- connector writes (Part 2) ---------------------------
+    def _stage_write(self, conversation_id: str, tool: str, args: dict,
+                     connector: str, preview: str) -> str:
+        """Stage a connector write tool call as a pending action instead of
+        running it. A fresh write proposal supersedes any still-pending write
+        in the conversation (only one in-flight write makes sense at a time)."""
+        if self.pending is None:
+            return "error: proposing connector writes is not available on this deployment"
+        payload = {"tool": tool, "args": args, "preview": preview, "connector": connector}
+        action = self._stage_pending(conversation_id, "connector_write", payload,
+                                     "write_proposed", supersede=True,
+                                     extra={"tool": tool, "connector": connector})
+        return json.dumps({
+            "proposed": True, "pending_id": action["id"], "tool": tool,
+            "preview": preview,
+            "note": ("Shown to the user as an approval card; PENDING their "
+                     "approval. Nothing was sent to " + connector + ". Tell the "
+                     "user what you proposed and stop — do not call this tool "
+                     "again for the same action."),
+        })
+
+    def _execute_write(self, payload: dict) -> dict:
+        """Run a staged connector write for real, re-resolving the connector
+        (so a token change or policy toggle since propose time is honored).
+        Raises RuntimeError with a readable message on any failure."""
+        tool, args, connector = payload["tool"], payload["args"], payload["connector"]
+        try:
+            if tool == "github_comment":
+                gh = self.get_github()
+                if gh is None:
+                    raise RuntimeError("GitHub is not configured or is disabled by policy")
+                _, url = self._resolve_repo(args, None)
+                return gh.comment_on_issue(url, int(args["number"]), str(args["body"]))
+            if tool == "github_create_issue":
+                gh = self.get_github()
+                if gh is None:
+                    raise RuntimeError("GitHub is not configured or is disabled by policy")
+                _, url = self._resolve_repo(args, None)
+                return gh.create_issue(url, str(args["title"]), str(args.get("body", "")),
+                                       labels=args.get("labels") or None)
+            if tool == "ticket_comment":
+                tracker = self.get_tracker()
+                if tracker is None:
+                    raise RuntimeError("no issue tracker configured or it is disabled by policy")
+                return tracker.add_comment(str(args["key"]), str(args["body"]))
+            if tool == "ticket_transition":
+                tracker = self.get_tracker()
+                if tracker is None:
+                    raise RuntimeError("no issue tracker configured or it is disabled by policy")
+                return tracker.transition_issue(str(args["key"]), str(args["to"]))
+            if tool == "confluence_publish":
+                connectors = self.get_doc_connectors()
+                confluence = next((c for c in connectors if c.name == "confluence"), None)
+                if confluence is None:
+                    raise RuntimeError("Confluence is not configured or is disabled by policy")
+                return confluence.publish_page(
+                    str(args["title"]), str(args["body"]),
+                    space=str(args.get("space") or ""), page_id=str(args.get("page_id") or ""))
+        except RuntimeError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — surfaced to the caller as a 502
+            raise RuntimeError(f"{connector} write failed: {exc}") from exc
+        raise RuntimeError(f"unknown write tool {tool!r}")
+
+    def _github_write_preview(self, tool: str, args: dict, repo_ref: str) -> str:
+        if tool == "github_comment":
+            return (f"Comment on {repo_ref} issue/PR #{args.get('number')}:\n\n"
+                    f"{args.get('body', '')}")
+        labels = args.get("labels") or []
+        label_txt = f" [labels: {', '.join(labels)}]" if labels else ""
+        return (f"Create GitHub issue on {repo_ref}{label_txt}:\n"
+                f"Title: {args.get('title', '')}\n\n{args.get('body', '')}")
+
+    def _run_write_tool(self, tool: str, args: dict, repo_id: str | None,
+                        conversation_id: str) -> str:
+        """Build a human-readable preview and stage the write — never executes."""
+        try:
+            if tool in ("github_comment", "github_create_issue"):
+                if self.get_github() is None:
+                    return "error: GitHub is not configured (Settings → Connectors)"
+                repo, url = self._resolve_repo(args, repo_id)
+                args = {**args, "repo": url}
+                preview = self._github_write_preview(tool, args, repo.get("name") or url)
+                return self._stage_write(conversation_id, tool, args, "github", preview)
+            if tool in ("ticket_comment", "ticket_transition"):
+                if self.get_tracker() is None:
+                    return "error: no issue tracker configured (Settings → Connectors)"
+                if tool == "ticket_comment":
+                    preview = f"Comment on {args.get('key')}:\n\n{args.get('body', '')}"
+                else:
+                    preview = f"Transition {args.get('key')} → {args.get('to')}"
+                return self._stage_write(conversation_id, tool, args, "tracker", preview)
+            if tool == "confluence_publish":
+                if not self.get_doc_connectors():
+                    return "error: no document connector configured (Settings → Connectors)"
+                mode = "Update" if args.get("page_id") else "Create"
+                target = args.get("page_id") or args.get("space") or "(default space)"
+                preview = (f"{mode} Confluence page ({target}):\n"
+                          f"Title: {args.get('title', '')}\n\n{args.get('body', '')}")
+                return self._stage_write(conversation_id, tool, args, "confluence", preview)
+        except ValueError as exc:
+            return f"tool error: {exc}"
+        return "unknown tool"
+
+    WRITE_TOOLS = ("github_comment", "github_create_issue",
+                   "ticket_comment", "ticket_transition", "confluence_publish")
+
+    # ---------------- RAG review + fixes (Part 3) --------------------------
+    def _rag_fix_preview(self, finding: dict) -> str:
+        location = str(finding.get("location", "")).strip()
+        loc_txt = f" [{location}]" if location else ""
+        head = f"{finding.get('issue', '')}{loc_txt}"
+        fix = finding.get("fix")
+        if isinstance(fix, dict):
+            # the preview must state EXACTLY what approval will do
+            if fix.get("type") == "kb_add":
+                body = fix.get("content", "")
+                body = body if len(body) <= 400 else body[:400] + "…"
+                return (f"{head}\nWill add {fix.get('scope', 'team')} KB entry "
+                        f"“{fix.get('title', '')}”:\n{body}")
+            if fix.get("type") == "kb_delete":
+                return f"{head}\nWill delete KB entry {fix.get('entry_id', '')}"
+            if fix.get("type") == "reindex":
+                return f"{head}\nWill re-index the repository"
+        action = str(finding.get("recommendation", "")).strip() or "(no recommendation given)"
+        return f"{head}\nProposed fix: {action}"
+
+    def _run_rag_review_tool(self, args: dict, repo_id: str | None,
+                             conversation_id: str) -> str:
+        """Run the RAG specialist and stage each actionable (medium/high)
+        finding as its own pending rag_fix — one card per fix, none superseding
+        another, so the user can approve some and discard others independently."""
+        specialists = self.get_specialists()
+        if specialists is None or self.pending is None:
+            return "error: the RAG review agent is not available on this deployment"
+        repo_ref = args.get("repo_id") or repo_id or ""
+        report = specialists.run("rag", str(args.get("scope") or "retrieval quality review"),
+                                 repo_id=str(repo_ref) if repo_ref else "")
+        staged = []
+        for finding in report.get("findings", []):
+            if finding.get("severity") not in ("high", "medium"):
+                continue  # low-severity hygiene notes are informational only
+            fix = finding.get("fix")
+            if isinstance(fix, dict) and fix.get("type") == "manual":
+                continue  # only a human can act — report it, don't card it
+            preview = self._rag_fix_preview(finding)
+            payload = {"finding": finding, "preview": preview, "repo_id": repo_ref}
+            action = self._stage_pending(conversation_id, "rag_fix", payload,
+                                         "rag_fixes_proposed", supersede=False)
+            staged.append({"pending_id": action["id"], "preview": preview})
+        # one combined announcement carrying the full list (in addition to the
+        # per-fix _pending_action_event already emitted by _stage_pending) so
+        # the UI can render them as a single "N fixes proposed" group if it
+        # wants to, while still being able to key off individual pending_ids.
+        if self.bus and staged:
+            self.bus.publish("chat.flow_action", conversation_id=conversation_id,
+                             action="rag_fixes_proposed", fixes=staged)
+        return json.dumps({
+            "reviewed": True, "verdict": report.get("verdict", ""),
+            "summary": report.get("summary", ""), "fixes_proposed": staged,
+            "note": ("Each fix is a separate approval card PENDING the user — "
+                     "nothing was changed in the knowledge base or index yet. "
+                     "Summarize the findings and stop; do not call this tool "
+                     "again for the same review.") if staged else
+                    "No actionable (medium/high) findings — nothing staged.",
+        })
+
+    def _execute_rag_fix(self, payload: dict) -> dict:
+        """Apply an approved rag fix. Preferred path: the finding carries a
+        structured, pre-validated "fix" (the rag guide requires one; the
+        sanitizer only passes known shapes) and it is applied exactly as the
+        approval card previewed it. Findings without one fall back to keyword
+        mapping of the free-text recommendation — kept for older reports."""
+        finding = payload["finding"]
+        if self.knowledge is None:
+            raise RuntimeError("knowledge service is not available")
+        fix = finding.get("fix")
+        if isinstance(fix, dict) and fix.get("type"):
+            if fix["type"] == "kb_add":
+                doc = self.knowledge.add(
+                    fix.get("scope", "team"), fix["title"], fix["content"],
+                    tags=["rag-fix"],
+                    source={"type": "rag_fix", "issue": finding.get("issue", "")})
+                return {"action": "kb_upserted", "scope": fix.get("scope", "team"),
+                        "id": doc["id"]}
+            if fix["type"] == "kb_delete":
+                for scope in ("personal", "team", "org"):
+                    for entry in self.knowledge.list(scope):
+                        if entry["id"] == fix["entry_id"]:
+                            self.knowledge.delete(scope, entry["id"])
+                            return {"action": "deleted", "scope": scope,
+                                    "id": entry["id"]}
+                raise RuntimeError(
+                    f"KB entry {fix['entry_id']!r} no longer exists")
+            if fix["type"] == "reindex":
+                repo_id = payload.get("repo_id") or ""
+                if not repo_id:
+                    raise RuntimeError("reindex fix has no repo_id to run against")
+                return {"action": "reindex_requested", "repo_id": repo_id}
+            # "manual" is never staged (see _run_rag_review_tool); anything
+            # else was stripped by the sanitizer — fall through to keywords.
+        recommendation = str(finding.get("recommendation", "")).lower()
+        location = str(finding.get("location", "")).strip()
+        if "delete" in recommendation or "remove" in recommendation or "stale" in recommendation:
+            for scope in ("personal", "team", "org"):
+                for entry in self.knowledge.list(scope):
+                    if entry["id"] == location or entry["title"] == location:
+                        self.knowledge.delete(scope, entry["id"])
+                        return {"action": "deleted", "scope": scope, "id": entry["id"]}
+            raise RuntimeError(f"could not resolve KB entry to delete from location {location!r}")
+        if "reindex" in recommendation:
+            repo_id = payload.get("repo_id") or ""
+            if not repo_id:
+                raise RuntimeError("reindex fix has no repo_id to run against")
+            return {"action": "reindex_requested", "repo_id": repo_id}
+        # default: add/update a KB entry capturing the recommendation so the
+        # gap the RAG agent found becomes retrievable.
+        title = location or str(finding.get("issue", "RAG fix"))[:80]
+        doc = self.knowledge.add(
+            "team", title, str(finding.get("recommendation", "")),
+            tags=["rag-fix"], source={"type": "rag_fix", "issue": finding.get("issue", "")})
+        return {"action": "kb_upserted", "scope": "team", "id": doc["id"]}
+
+    def _propose_flow(self, args: dict, conversation_id: str) -> str:
+        """Stage a workflow the model designed as a pending draft (kind
+        flow_draft) WITHOUT persisting it to the FlowStore, and announce it on
+        the bus so the chat UI can preview it. The user approves via the chat
+        card (POST .../drafts/{id}/save), which is the only path that actually
+        creates the flow. A fresh proposal supersedes any still-pending draft in
+        the same conversation so the UI only ever shows the newest as pending."""
+        if self.pending is None:
+            return ("error: proposing workflows is not available on this "
+                    "deployment")
+        nodes, edges = _normalize_flow_graph(args.get("nodes") or [],
+                                             args.get("edges") or [])
+        # Validate now so the model can correct a bad graph before the user
+        # ever sees a card — mirrors what flows.create would reject on save.
+        from codeforge.flows.model import validate_definition
+        validate_definition(nodes, edges)
+        name = str(args.get("name") or "Chat workflow")
+        description = str(args.get("description") or "proposed from Agent Chat")
+        required_inputs = _detect_required_inputs(nodes)
+        payload = {"name": name, "description": description,
+                   "nodes": nodes, "edges": edges,
+                   "required_inputs": required_inputs}
+        superseded = self.pending.supersede_pending(conversation_id, "flow_draft")
+        for old_id in superseded:
+            self._flow_action(conversation_id, "draft_discarded", {}, draft_id=old_id)
+        draft = self.pending.create(conversation_id, "flow_draft", payload)
+        self._flow_action(conversation_id, "proposed",
+                          {"name": name}, draft_id=draft["id"],
+                          nodes=nodes, edges=edges,
+                          required_inputs=required_inputs, description=description)
+        return json.dumps({
+            "proposed": True, "draft_id": draft["id"], "name": name,
+            "nodes": [n["id"] for n in nodes],
+            "required_inputs": required_inputs,
+            "note": ("Draft shown to the user as a preview card. It does NOT "
+                     "exist in the Studio yet — the user must click 'Save to "
+                     "Studio' on the card to create it. Describe the workflow "
+                     "and which fields you set; do not claim it was saved."),
+        })
 
     def _run_flow_tool(self, tool: str, args: dict, repo_id: str | None,
                        conversation_id: str) -> str:
@@ -385,17 +864,12 @@ class ConversationManager:
             f = flows.get(str(args.get("flow_id", "")))
             return json.dumps({k: f.get(k) for k in
                                ("id", "name", "description", "nodes", "edges", "version")})
-        if tool == "create_flow":
-            nodes, edges = _normalize_flow_graph(args.get("nodes") or [],
-                                                 args.get("edges") or [])
-            flow = flows.create(str(args.get("name") or "Chat workflow"), nodes, edges,
-                                description=str(args.get("description") or
-                                                "created from Agent Chat"))
-            self._flow_action(conversation_id, "created", flow)
-            return json.dumps({"created": True, "flow_id": flow["id"],
-                               "name": flow["name"],
-                               "nodes": [n["id"] for n in flow["nodes"]],
-                               "note": "the user can open it under Studio"})
+        # create_flow is an ALIAS for propose_flow in chat: the model can never
+        # silently persist a workflow — every design is staged as a draft the
+        # user must approve in the chat card. (The REST POST /api/flows path is
+        # unaffected and still persists directly.)
+        if tool in ("propose_flow", "create_flow"):
+            return self._propose_flow(args, conversation_id)
         if tool == "update_flow":
             flow_id = str(args.get("flow_id", ""))
             head = flows.get(flow_id)
@@ -435,8 +909,8 @@ class ConversationManager:
                                "note": "the user can watch it under Studio → run"})
         return "unknown tool"
 
-    FLOW_TOOLS = ("list_node_types", "list_flows", "get_flow", "create_flow",
-                  "update_flow", "run_flow")
+    FLOW_TOOLS = ("list_node_types", "list_flows", "get_flow", "propose_flow",
+                  "create_flow", "update_flow", "run_flow")
 
     def _run_tool(self, repo_id: str | None, call: dict,
                   conversation_id: str = "") -> str:
@@ -445,6 +919,10 @@ class ConversationManager:
         try:
             if tool in self.FLOW_TOOLS:
                 return self._run_flow_tool(tool, args, repo_id, conversation_id)
+            if tool in self.WRITE_TOOLS:
+                return self._run_write_tool(tool, args, repo_id, conversation_id)
+            if tool == "rag_review":
+                return self._run_rag_review_tool(args, repo_id, conversation_id)
             if tool == "search_code":
                 if not repo_id:
                     return "error: no repository attached to this conversation"
