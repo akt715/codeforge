@@ -9,6 +9,28 @@ import json
 
 import pytest
 
+from codeforge.llm.base import LLMProvider
+
+
+class _CodexLikeToolProvider(LLMProvider):
+    """Codex bridge shape: prose plus fenced JSON arrives as stream chunks."""
+
+    name = "codex"
+    model = "codex"
+
+    def __init__(self, replies: list[str]):
+        self.replies = iter(replies)
+        self.requests: list[list[dict]] = []
+
+    def complete(self, system, messages, max_tokens=4096, temperature=0.2) -> str:
+        return next(self.replies)
+
+    def stream(self, system, messages, max_tokens=4096, temperature=0.2):
+        self.requests.append(messages)
+        reply = next(self.replies)
+        for i in range(0, len(reply), 24):
+            yield reply[i:i + 24]
+
 
 def test_system_prompt_only_advertises_configured_connectors(container):
     chat = container.chat
@@ -140,6 +162,36 @@ def test_system_prompt_always_advertises_flow_tools(container):
         assert tool in prompt
     # create_flow is no longer advertised — the model proposes, it never saves
     assert "create_flow" not in prompt
+
+
+def test_codex_workflow_turn_gets_catalog_and_recovers_fenced_tool_call(container):
+    """Regression for Codex claiming the catalog was unavailable in chat."""
+    provider = _CodexLikeToolProvider([
+        "I will create it.\n```json\n"
+        '{"tool":"propose_flow","args":{"name":"Security and performance",'
+        '"description":"checks both concerns","nodes":['
+        '{"id":"security","type":"agent.security","config":'
+        '{"subject":"Review the attached repository for security risks"}},'
+        '{"id":"performance","type":"agent.performance","config":'
+        '{"subject":"Review the attached repository for performance risks"}}],'
+        '"edges":[{"source":"security","target":"performance"}]}}\n```',
+        "I proposed the workflow. Save it in Studio when ready.",
+    ])
+    container.chat.llm = provider
+    cid = container.chat.create(None, "workflow")['id']
+
+    reply = "".join(container.chat.send_stream(
+        cid, "Create a workflow for security and performance testing."))
+
+    assert reply == "I proposed the workflow. Save it in Studio when ready."
+    assert len(provider.requests) == 2
+    first_prompt = provider.requests[0][-1]["content"]
+    assert "WORKFLOW STEP CATALOG (already retrieved by CodeForge" in first_prompt
+    assert '"type":"agent.security"' in first_prompt
+    assert '"type":"agent.performance"' in first_prompt
+    drafts = container.chat.list_drafts(cid)
+    assert len(drafts) == 1
+    assert drafts[0]["payload"]["name"] == "Security and performance"
 
 
 def test_chat_proposes_saves_configures_and_runs_a_flow(container):

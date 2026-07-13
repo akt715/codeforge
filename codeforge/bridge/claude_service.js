@@ -267,6 +267,10 @@ function runCodex(prompt, system, model) {
     const requestedModel = String(model).replace(/^codex[:/]?/i, '');
     const fullPrompt = [
       system ? `System instructions:\n${system}` : '',
+      'The System instructions describe CodeForge platform tools. They are real tools ' +
+        'available to the caller, even though this Codex process runs in an empty sandbox. ' +
+        'When they require a raw JSON tool call, return that object exactly; do not claim a ' +
+        'tool or catalog is unavailable based on this sandbox.',
       'Answer the user request. Do not modify files unless the prompt explicitly asks for code changes.',
       `User request:\n${prompt}`,
     ].filter(Boolean).join('\n\n');

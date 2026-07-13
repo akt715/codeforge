@@ -108,6 +108,34 @@ def _arg_hint(args: dict) -> str:
 # {{start.<name>}} run inputs referenced anywhere in a node's config — the same
 # detection the Studio Run dialog uses to render one field per input.
 _START_INPUT_RE = re.compile(r"\{\{\s*start\.([A-Za-z_][\w]*)")
+_WORKFLOW_WORD_RE = re.compile(r"\b(?:workflow|flow|automation)\b", re.I)
+_WORKFLOW_DESIGN_RE = re.compile(
+    r"\b(?:create|build|draft|design|make|write|set[ -]?up|configure)\b", re.I)
+
+
+def _compact_node_catalog() -> str:
+    """Return the usable flow shapes in a small enough form for chat context.
+
+    The full ``list_node_types`` payload is deliberately rich for the Studio,
+    but large enough for some CLI-backed models to truncate before they reach
+    specialist shapes. Chat only needs the executable type plus the fields it
+    must populate in a proposed graph.
+    """
+    from codeforge.flows.nodes import describe_node_types
+
+    shapes = []
+    for spec in describe_node_types():
+        if spec.get("hidden"):
+            continue
+        fields = []
+        for field in spec["fields"]:
+            if field.get("required") or field.get("options") or field.get("source"):
+                fields.append({key: field[key] for key in
+                               ("name", "required", "options", "source")
+                               if field.get(key) or key in ("name", "required")})
+        shapes.append({"type": spec["type"], "title": spec["title"],
+                       "category": spec["category"], "fields": fields})
+    return json.dumps(shapes, separators=(",", ":"))
 
 
 def _detect_required_inputs(nodes: list[dict]) -> list[str]:
@@ -260,6 +288,39 @@ class ConversationManager:
             "SELECT role, content, created_at FROM messages WHERE conversation_id=? "
             "ORDER BY id LIMIT ?", (conversation_id, limit))]
 
+    def _workflow_catalog_context(self, text: str, history: list[dict]) -> str:
+        """Supply the catalog proactively for workflow-design turns.
+
+        Chat's tool protocol is text-only for the Codex CLI provider. Asking
+        that provider to first request a catalog adds an avoidable round trip
+        and it sometimes mistakes the empty CLI sandbox for an unavailable
+        platform capability. The catalog is local, stable for the request,
+        and does not need model discretion to retrieve, so attach a compact
+        authoritative copy before asking it to design the flow.
+        """
+        if self.get_flows() is None or self.get_flow_runs() is None:
+            return ""
+        direct_request = bool(_WORKFLOW_WORD_RE.search(text)
+                              and _WORKFLOW_DESIGN_RE.search(text))
+        prior_user_requested_flow = any(
+            m.get("role") == "user" and _WORKFLOW_WORD_RE.search(m.get("content", ""))
+            for m in history[:-1])
+        follow_up = bool(prior_user_requested_flow
+                         and _WORKFLOW_DESIGN_RE.search(text)
+                         and re.search(r"\b(?:it|one|this|that)\b", text, re.I))
+        if not (direct_request or follow_up):
+            return ""
+        return (
+            "WORKFLOW STEP CATALOG (already retrieved by CodeForge; it is available):\n"
+            f"{_compact_node_catalog()}\n\n"
+            "For this workflow-design request, use only these node types. Do not say the "
+            "catalog, workflow tools, or repository is unavailable because the CLI sandbox "
+            "has no files. The catalog above is authoritative. If the requested outcome is "
+            "specific enough, reply with ONLY a propose_flow tool-call JSON object now; do "
+            "not call list_node_types again. Ask one concise question only when a material "
+            "workflow choice is genuinely missing."
+        )
+
     def _prepare(self, conversation_id: str, text: str, repo_id: str | None) -> tuple[str | None, list[dict]]:
         convo = self.db.query_one("SELECT * FROM conversations WHERE id=?", (conversation_id,))
         if not convo:
@@ -290,12 +351,15 @@ class ConversationManager:
         history = self.history(conversation_id, limit=20)
         messages = [{"role": m["role"], "content": m["content"]}
                     for m in history if m["role"] in ("user", "assistant")]
-        if context or kb_context:
+        workflow_catalog = self._workflow_catalog_context(text, history)
+        if context or kb_context or workflow_catalog:
             parts = []
             if context:
                 parts.append(f"RETRIEVED CONTEXT:\n{context}")
             if kb_context:
                 parts.append(f"KNOWLEDGE (cite as [KB:scope:title]):\n{kb_context}")
+            if workflow_catalog:
+                parts.append(workflow_catalog)
             messages[-1] = {"role": "user",
                             "content": "\n\n".join(parts) + f"\n\nQUESTION:\n{text}"}
         return repo_id, messages
@@ -322,6 +386,11 @@ class ConversationManager:
         repo_id, messages = self._prepare(conversation_id, text, repo_id)
         system = self._system_prompt()
         reply = ""
+        # `codex exec` emits a completed response as artificial stream chunks.
+        # Buffer it so a prose-prefixed/fenced tool call can be recovered before
+        # anything is sent to the browser. Native streaming providers keep the
+        # existing low-latency path below.
+        buffer_for_tool_recovery = self.llm.name == "codex"
         for step in range(9):  # 1 initial turn + up to 8 tool round-trips
             self._progress(conversation_id, "asking the model…")
             chunks: list[str] = []
@@ -334,14 +403,16 @@ class ConversationManager:
                     if not pending.strip():
                         continue
                     is_tool_call = pending.lstrip().startswith("{")
-                    if not is_tool_call:
+                    if not is_tool_call and not buffer_for_tool_recovery:
                         yield pending
                         pending = ""
-                elif not is_tool_call:
+                elif not is_tool_call and not buffer_for_tool_recovery:
                     yield chunk
             reply = "".join(chunks)
 
-            call = self._parse_tool_call(reply) if is_tool_call else None
+            call = (self._parse_tool_call(reply) if is_tool_call
+                    else self._find_embedded_tool_call(reply)
+                    if buffer_for_tool_recovery else None)
             # A normal answer can legitimately start with a JSON code example.
             # We buffer candidate tool calls so their protocol JSON never
             # flashes in the UI, but must return it if it was not actually a
@@ -350,6 +421,8 @@ class ConversationManager:
                 yield reply
                 break
             if call is None:
+                if buffer_for_tool_recovery:
+                    yield reply
                 break
             args = call.get("args", {})
             arg_hint = _arg_hint(args)
