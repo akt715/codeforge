@@ -82,13 +82,22 @@ export default function Pipeline({ repo }: { repo: Repo | null }) {
   // cancel the blocker and retry once, rather than dead-ending on the error.
   const startRun = async (kind: "full" | "incremental") => {
     if (!repo) return;
+    // An incremental sync with no changed files returns {id: null, message:
+    // "no changes to index"} — a real, successful outcome, not a started run.
+    // Report it explicitly; otherwise the click looks like it did nothing.
     const fire = () => kind === "full"
-      ? api.post(`/api/repos/${repo.id}/runs`, { kind: "full" })
-      : api.post(`/api/repos/${repo.id}/sync`);
+      ? api.post<{ id: string | null; message?: string }>(
+          `/api/repos/${repo.id}/runs`, { kind: "full" })
+      : api.post<{ id: string | null; message?: string }>(`/api/repos/${repo.id}/sync`);
     setBusy(true);
     try {
-      await fire();
-      toast(kind === "full" ? "Full re-index started" : "Incremental sync started", "success");
+      const r = await fire();
+      if (r && r.id == null) {
+        toast(r.message || "Already up to date — no changes to index", "info");
+      } else {
+        toast(kind === "full" ? "Full re-index started" : "Incremental sync started",
+              "success");
+      }
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       if (msg.startsWith("409")) {
@@ -100,8 +109,11 @@ export default function Pipeline({ repo }: { repo: Repo | null }) {
         if (ok && blocker) {
           try {
             await api.post(`/api/runs/${blocker.id}/cancel`);
-            await fire();
-            toast("Started a new run", "success");
+            const r = await fire();
+            toast(r && r.id == null
+              ? (r.message || "Already up to date — no changes to index")
+              : "Started a new run",
+              r && r.id == null ? "info" : "success");
           } catch (e2) { toast(e2, "error"); }
         }
       } else {
