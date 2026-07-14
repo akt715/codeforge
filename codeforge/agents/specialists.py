@@ -52,14 +52,18 @@ VERDICTS = ("approve", "concerns", "block", "out_of_domain")
 # Graph traversal goes to the roles whose job is structure/impact/flow
 # analysis (security traces source→sink through callers); knowledge search
 # to the roles that lean on runbooks/standards/changelogs/org docs.
+# repo_map goes to roles whose judgments span package boundaries (structure,
+# blast radius, service/pipeline layout). Diff-scoped (reviewer) and
+# schema/config/doc-scoped roles stay without it: every extra tool lengthens
+# the prompt and competes for the bounded investigation budget.
 ROLE_TOOLS: dict[str, tuple[str, ...]] = {
     "architect": ("repo_map", "search_code", "read_file", "neighbors", "kb_search"),
     "reviewer": ("search_code", "read_file", "neighbors"),
     "performance": ("repo_map", "search_code", "read_file", "neighbors"),
     "database": ("search_code", "read_file", "neighbors"),
-    "security": ("search_code", "read_file", "neighbors", "kb_search"),
-    "data": ("search_code", "read_file", "neighbors"),
-    "devops": ("search_code", "read_file", "kb_search"),
+    "security": ("repo_map", "search_code", "read_file", "neighbors", "kb_search"),
+    "data": ("repo_map", "search_code", "read_file", "neighbors"),
+    "devops": ("repo_map", "search_code", "read_file", "kb_search"),
     "cloud": ("search_code", "read_file", "kb_search"),
     "release": ("search_code", "read_file", "kb_search"),
     "docs": ("search_code", "read_file", "kb_search"),

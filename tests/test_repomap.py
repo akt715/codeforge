@@ -113,13 +113,18 @@ def test_repo_map_node_runs_through_executor(seeded, settings):
     assert "Repository architecture map" in out["map"]
 
 
-def test_architect_gets_repo_map_tool_only_with_repo(settings):
+def test_repo_map_tool_grants_follow_role_scope(settings):
     from codeforge.agents.specialists import SpecialistAgent
 
     agent = SpecialistAgent.__new__(SpecialistAgent)
     agent.retriever = object()
     agent.graph = object()
     agent.knowledge = None
-    assert "repo_map" in agent._available_tools("architect", "some-repo")
+    # roles whose judgments span package boundaries get the map
+    for role in ("architect", "performance", "security", "data", "devops"):
+        assert "repo_map" in agent._available_tools(role, "some-repo"), role
+    # diff-/schema-/config-scoped roles do not
+    for role in ("reviewer", "database", "cloud", "release", "docs", "rag"):
+        assert "repo_map" not in agent._available_tools(role, "some-repo"), role
+    # and nobody gets it without a repository attached
     assert "repo_map" not in agent._available_tools("architect", "")
-    assert "repo_map" not in agent._available_tools("reviewer", "some-repo")
