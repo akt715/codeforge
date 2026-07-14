@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, OrgOverviewData, Repo } from "../api";
+import { api, OrgOverviewData, pollWhileVisible, Repo } from "../api";
 import { Icon, useLocalStorage } from "./ui";
 
 /* Portfolio rollup across every repo: latest review verdict, open findings by
@@ -11,9 +11,7 @@ function OrgOverview({ onOpen, onNavigate }:
   useEffect(() => {
     const load = () => api.get<OrgOverviewData>("/api/org/overview")
       .then(setData).catch(() => {});
-    load();
-    const t = setInterval(load, 8000);
-    return () => clearInterval(t);
+    return pollWhileVisible(load, 8000);
   }, []);
 
   const reviewed = data?.repos.filter((r) => r.verdict || r.schedules) ?? [];
@@ -82,6 +80,8 @@ function GettingStarted({ repos, onNavigate }:
   const [connected, setConnected] = useState(0);
   const [flowCount, setFlowCount] = useState(0);
 
+  // These drive the first-run checklist and only need reading once — keying on
+  // repos.length re-fired all three every time the repo poll changed the count.
   useEffect(() => {
     api.get<{ llm_provider?: string }>("/api/settings")
       .then((s) => setProvider(String(s.llm_provider ?? ""))).catch(() => {});
@@ -90,7 +90,7 @@ function GettingStarted({ repos, onNavigate }:
       .catch(() => {});
     api.get<unknown[]>("/api/flows").then((f) => setFlowCount(f.length))
       .catch(() => {});
-  }, [repos.length]);
+  }, []);
 
   const steps = [
     { done: repos.length > 0, label: "Add a repository", page: "",

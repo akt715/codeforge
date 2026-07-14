@@ -344,3 +344,28 @@ export interface RunTrace {
   started_at: number; finished_at: number | null;
   steps: TraceStep[]; llm_totals: UsageAgg; note: string;
 }
+
+/**
+ * Poll `fn` every `intervalMs`, but only while the tab is visible. When the tab
+ * is hidden the timer is torn down (no background traffic); on return it fires
+ * once immediately and resumes. Returns a cleanup fn for useEffect.
+ *
+ * Use this instead of a bare setInterval for any status/list poll — a
+ * backgrounded CodeForge tab otherwise keeps hitting /api/repos,
+ * /api/attention, etc. forever.
+ */
+export function pollWhileVisible(fn: () => void, intervalMs: number): () => void {
+  let timer: ReturnType<typeof setInterval> | null = null;
+  const start = () => {
+    if (timer != null) return;
+    fn();
+    timer = setInterval(fn, intervalMs);
+  };
+  const stop = () => {
+    if (timer != null) { clearInterval(timer); timer = null; }
+  };
+  const onVis = () => (document.hidden ? stop() : start());
+  document.addEventListener("visibilitychange", onVis);
+  if (!document.hidden) start();
+  return () => { stop(); document.removeEventListener("visibilitychange", onVis); };
+}

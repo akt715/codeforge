@@ -418,7 +418,17 @@ class PipelineService:
 
             ctl.current_stage = "linking"
             self._update_current(run_id, "", "linking")
-            link_stats = linker.global_pass()
+            # Incremental/reprocess runs only touched a handful of files — scope
+            # the cross-file link pass to those instead of re-resolving the whole
+            # graph (a one-file sync on a 70k-node repo otherwise spends minutes
+            # here). A full run re-links everything (changed_paths=None).
+            run_row = self._run_row(run_id)
+            changed_paths: set[str] | None = None
+            if run_row["kind"] in ("incremental", "reprocess"):
+                changed_paths = {
+                    r["path"] for r in self.db.query(
+                        "SELECT path FROM file_tasks WHERE run_id=?", (run_id,))}
+            link_stats = linker.global_pass(changed_paths)
             # a cancel/stop that arrived during the linking stage was not seen
             # by the loop's checks — honor it instead of declaring completion
             if ctl.cancel.is_set():

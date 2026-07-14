@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, FileTask, Repo, Run } from "../api";
+import { Icon } from "./ui";
 
 function fmtDur(s?: number | null): string {
   if (s == null) return "—";
@@ -12,6 +13,11 @@ const STATUS_BADGE: Record<string, string> = {
   cancelled: "red", stopped: "yellow", pending: "", stopping: "yellow",
 };
 
+// A run in one of these states can still change on its own — only then is
+// polling worthwhile. A terminal run (completed/failed/cancelled/stopped) is
+// frozen, so we stop hitting the server for it.
+const ACTIVE = new Set(["pending", "running", "paused", "stopping"]);
+
 export default function Pipeline({ repo }: { repo: Repo | null }) {
   const [runs, setRuns] = useState<Run[]>([]);
   const [selected, setSelected] = useState<string>("");
@@ -19,28 +25,48 @@ export default function Pipeline({ repo }: { repo: Repo | null }) {
   const [fileFilter, setFileFilter] = useState<string>("");
 
   const refresh = () => {
-    if (!repo) return;
-    api.get<Run[]>(`/api/runs?repo_id=${repo.id}`).then((rs) => {
+    if (!repo) return Promise.resolve<Run[]>([]);
+    return api.get<Run[]>(`/api/runs?repo_id=${repo.id}`).then((rs) => {
       setRuns(rs);
       if (rs.length && !rs.find((r) => r.id === selected)) setSelected(rs[0].id);
-    }).catch(() => {});
+      return rs;
+    }).catch(() => [] as Run[]);
   };
 
-  useEffect(() => { refresh(); const t = setInterval(refresh, 1500); return () => clearInterval(t); },
-    [repo?.id]);
+  // Self-scheduling poll: after each fetch, only queue the next tick while some
+  // run is still active. Once everything is terminal the loop goes quiet
+  // instead of firing GET /api/runs forever (a large repo's linking pass keeps
+  // a run "running" for minutes — the old fixed interval never let up).
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout>;
+    let stopped = false;
+    const tick = () => refresh().then((rs) => {
+      if (stopped) return;
+      if (rs.some((r) => ACTIVE.has(r.status))) timer = setTimeout(tick, 1500);
+    });
+    tick();
+    return () => { stopped = true; clearTimeout(timer); };
+  }, [repo?.id]);
+
+  const run = runs.find((r) => r.id === selected);
+  const runActive = run ? ACTIVE.has(run.status) : false;
 
   useEffect(() => {
     if (!selected) return;
+    let timer: ReturnType<typeof setTimeout>;
+    let stopped = false;
     const load = () => api.get<FileTask[]>(
       `/api/runs/${selected}/files${fileFilter ? `?status=${fileFilter}` : ""}`)
-      .then(setFiles).catch(() => {});
+      .then((fs) => {
+        setFiles(fs);
+        // Keep refreshing the file table only while the run is live.
+        if (!stopped && runActive) timer = setTimeout(load, 3000);
+      }).catch(() => {});
     load();
-    const t = setInterval(load, 3000);
-    return () => clearInterval(t);
-  }, [selected, fileFilter]);
+    return () => { stopped = true; clearTimeout(timer); };
+  }, [selected, fileFilter, runActive]);
 
-  if (!repo) return <div className="muted">Add a repository first.</div>;
-  const run = runs.find((r) => r.id === selected);
+  if (!repo) return <div className="muted">Add a repository first.</div>
 
   const act = (action: string) =>
     api.post(`/api/runs/${selected}/${action}`).then(refresh).catch((e) => alert(e));
@@ -113,11 +139,25 @@ export default function Pipeline({ repo }: { repo: Repo | null }) {
             </div>
 
             {run.status === "running" && (
-              <div className="small" style={{ marginTop: 8 }}>
-                <span className="muted">Current: </span>
-                <span className="mono">{run.current_file || "…"}</span>
-                <span className="badge purple" style={{ marginLeft: 8 }}>{run.current_stage || "…"}</span>
-              </div>
+              run.remaining === 0 && run.processing === 0 ? (
+                // All files are indexed; the run is now in the cross-file link
+                // pass (resolve externals / OVERRIDES / DOCUMENTED_BY). This has
+                // no per-file progress, so surface it explicitly — otherwise the
+                // banner reads "running" with an empty current file and a
+                // "pending" filter shows nothing, which looks stuck.
+                <div className="small row" style={{ marginTop: 8, gap: 6 }}>
+                  <Icon name="loader" spin size={13} />
+                  <span className="muted">All files indexed — </span>
+                  <span className="mono">linking the graph</span>
+                  <span className="muted"> (resolving cross-file references); this can take a bit on large repos.</span>
+                </div>
+              ) : (
+                <div className="small" style={{ marginTop: 8 }}>
+                  <span className="muted">Current: </span>
+                  <span className="mono">{run.current_file || "…"}</span>
+                  <span className="badge purple" style={{ marginLeft: 8 }}>{run.current_stage || "…"}</span>
+                </div>
+              )
             )}
             {run.error && <div className="error-text small" style={{ marginTop: 8 }}>{run.error}</div>}
           </div>
@@ -155,6 +195,15 @@ export default function Pipeline({ repo }: { repo: Repo | null }) {
                     </td>
                   </tr>
                 ))}
+                {files.length === 0 && (
+                  <tr><td colSpan={6} className="muted small" style={{ textAlign: "center", padding: 16 }}>
+                    {fileFilter
+                      ? `No ${fileFilter} files.${runActive && (fileFilter === "pending" || fileFilter === "processing")
+                          ? " Every file is indexed — the run is now linking the graph."
+                          : ""}`
+                      : "No files in this run."}
+                  </td></tr>
+                )}
               </tbody>
             </table>
             <div className="row" style={{ marginTop: 10 }}>

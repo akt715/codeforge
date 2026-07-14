@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, Attention, Repo } from "./api";
+import { api, Attention, pollWhileVisible, Repo } from "./api";
 import Dashboard from "./components/Dashboard";
 import Pipeline from "./components/Pipeline";
 import GraphView from "./components/GraphView";
@@ -69,13 +69,13 @@ export default function App() {
     setPage("flows");
   };
 
+  // Needs-review badge is the one thing that should feel live — poll it while
+  // the tab is visible. (8s: a gate showing up a few seconds late is fine.)
   useEffect(() => {
     const poll = () =>
       api.get<Attention>("/api/attention")
         .then((a) => setNeedsReview(a.counts.needs_review)).catch(() => {});
-    poll();
-    const t = setInterval(poll, 5000);
-    return () => clearInterval(t);
+    return pollWhileVisible(poll, 8000);
   }, []);
 
   const refreshRepos = () =>
@@ -87,11 +87,10 @@ export default function App() {
         r.length && !r.find((x) => x.id === current) ? r[0].id : current);
     }).catch(() => {});
 
-  useEffect(() => {
-    refreshRepos();
-    const t = setInterval(refreshRepos, 5000);
-    return () => clearInterval(t);
-  }, []);
+  // The repo list rarely changes mid-session, and every mutation (add / sync /
+  // delete) calls refreshRepos() directly — so a slow background poll is enough
+  // to catch out-of-band changes without hammering /api/repos every 5s.
+  useEffect(() => pollWhileVisible(refreshRepos, 30000), []);
 
   const repo = repos.find((r) => r.id === repoId) ?? null;
 
