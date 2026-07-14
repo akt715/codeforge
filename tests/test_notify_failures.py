@@ -39,15 +39,28 @@ class _OkNotifier(Notifier):
 
 
 class _Svc:
-    def __init__(self, notifiers):
+    def __init__(self, notifiers, approval_tokens=None, public_url=None):
         self._n = notifiers
+        self.approval_tokens = approval_tokens
+        self.public_url = public_url
 
     def get_notifiers(self):
         return self._n
 
 
-def _run_notify(config, notifiers):
-    return EXECUTORS["notify"](config, {}, _Svc(notifiers), {})
+class _RecordingNotifier(Notifier):
+    name = "email"
+
+    def __init__(self):
+        self.seen_url = "__unset__"
+
+    def notify(self, title, message, url="") -> bool:
+        self.seen_url = url
+        return True
+
+
+def _run_notify(config, notifiers, svc=None):
+    return EXECUTORS["notify"](config, {}, svc or _Svc(notifiers), {})
 
 
 def test_requested_channel_that_fails_errors_with_the_real_reason():
@@ -145,3 +158,54 @@ def test_email_notifier_reports_a_clear_diagnosis_for_a_corrupted_password(setti
     ok = n.notify("subject", "body")
     assert ok is False
     assert n.last_error   # never silent
+
+
+# --- notify "Attach report link" -------------------------------------------
+# The notify node's Message field is literal text typed by the user — it was
+# never wired to the client-facing HTML report (findings table, verdict,
+# cost), which only ever went out automatically via scheduled deliver=True
+# runs. report_link=True lets ANY run (manual or scheduled) attach a real
+# signed link to that report, reusing the exact endpoint the Report button and
+# the scheduler already use (approval_tokens.sign + REPORT_CLAIM).
+
+class _FakeApprovalTokens:
+    def sign(self, run_id, node_id, ttl_s=0):
+        assert node_id == "__report__"
+        return f"tok-{run_id}"
+
+
+def test_report_link_resolves_a_signed_url_when_run_id_is_set():
+    from codeforge.flows.engine import _current_run_id
+
+    tok = _current_run_id.set("run123")
+    try:
+        n = _RecordingNotifier()
+        svc = _Svc([n], approval_tokens=_FakeApprovalTokens(),
+                  public_url=lambda p: f"https://cf.example{p}")
+        out = _run_notify({"channel": "email", "message": "hi",
+                           "report_link": True}, [n], svc=svc)
+        assert out["sent"] == 1
+        assert n.seen_url == "https://cf.example/api/reports/tok-run123"
+    finally:
+        _current_run_id.reset(tok)
+
+
+def test_report_link_off_falls_back_to_explicit_url_field():
+    n = _RecordingNotifier()
+    svc = _Svc([n], approval_tokens=_FakeApprovalTokens(),
+              public_url=lambda p: f"https://cf.example{p}")
+    _run_notify({"channel": "email", "message": "hi",
+                "url": "https://manual.example/x"}, [n], svc=svc)
+    assert n.seen_url == "https://manual.example/x"
+
+
+def test_report_link_without_a_run_id_degrades_to_no_url():
+    """Outside a real flow run (e.g. a bare node.run() call) there is no run
+    id to sign — must not raise, just send without a link."""
+    n = _RecordingNotifier()
+    svc = _Svc([n], approval_tokens=_FakeApprovalTokens(),
+              public_url=lambda p: f"https://cf.example{p}")
+    out = _run_notify({"channel": "email", "message": "hi",
+                       "report_link": True}, [n], svc=svc)
+    assert out["sent"] == 1
+    assert n.seen_url == ""

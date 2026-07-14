@@ -492,6 +492,21 @@ def _fetch_resource(config, ctx, svc, node_def):
     return out
 
 
+def _report_link_url(svc) -> str:
+    """Signed 30-day link to THIS run's client-facing HTML report — the same
+    page opened by the Report button and the deliver=True scheduler path
+    (both go through the API's report/link endpoint; this reproduces it
+    in-process). '' if the run id or signer isn't available (e.g. a manual
+    node.run() call outside a real flow run, or no public_base_url set)."""
+    from codeforge.flows.engine import current_run_id
+    from codeforge.flows.report import REPORT_CLAIM
+    run_id = current_run_id()
+    if not run_id or svc.approval_tokens is None or svc.public_url is None:
+        return ""
+    token = svc.approval_tokens.sign(run_id, REPORT_CLAIM, ttl_s=30 * 24 * 3600)
+    return svc.public_url(f"/api/reports/{token}")
+
+
 @node(NodeSpec("notify", "Notify", "connector",
                "Sends a message through a configured communication provider "
                "(Slack, Teams, Google Chat, email) — no webhook URLs to paste.",
@@ -506,7 +521,8 @@ def _fetch_resource(config, ctx, svc, node_def):
                 field("url", "Link URL", advanced=True,
                       help="optional link attached to the notification; "
                            "ignored if Attach report link is on"),
-                field("report_link", "Attach report link", "checkbox", advanced=True,
+                field("report_link", "Attach report link", "bool", default=False,
+                      advanced=True,
                       help="attach a signed 30-day link to THIS run's client-"
                            "facing HTML report (findings, verdict, cost) — the "
                            "same page the Report button opens, not the plain "
