@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, FileTask, Repo, Run } from "../api";
-import { Icon } from "./ui";
+import { Icon, toast } from "./ui";
 
 function fmtDur(s?: number | null): string {
   if (s == null) return "—";
@@ -23,6 +23,9 @@ export default function Pipeline({ repo }: { repo: Repo | null }) {
   const [selected, setSelected] = useState<string>("");
   const [files, setFiles] = useState<FileTask[]>([]);
   const [fileFilter, setFileFilter] = useState<string>("");
+  const [busy, setBusy] = useState(false);
+  // Bumped after start/cancel so the (idle-quiescent) poll loop re-arms.
+  const [pollEpoch, setPollEpoch] = useState(0);
 
   const refresh = () => {
     if (!repo) return Promise.resolve<Run[]>([]);
@@ -46,10 +49,13 @@ export default function Pipeline({ repo }: { repo: Repo | null }) {
     });
     tick();
     return () => { stopped = true; clearTimeout(timer); };
-  }, [repo?.id]);
+  }, [repo?.id, pollEpoch]);
 
   const run = runs.find((r) => r.id === selected);
   const runActive = run ? ACTIVE.has(run.status) : false;
+  // Only one run per repo can be active at a time (the API enforces it), so
+  // there is at most one — this is the run that would 409 a new start.
+  const activeRun = runs.find((r) => ACTIVE.has(r.status)) ?? null;
 
   useEffect(() => {
     if (!selected) return;
@@ -71,6 +77,43 @@ export default function Pipeline({ repo }: { repo: Repo | null }) {
   const act = (action: string) =>
     api.post(`/api/runs/${selected}/${action}`).then(refresh).catch((e) => alert(e));
 
+  // Start a full re-index or an incremental sync. If a previous run is wedged
+  // active (e.g. stuck in the linking stage), the API returns 409 — offer to
+  // cancel the blocker and retry once, rather than dead-ending on the error.
+  const startRun = async (kind: "full" | "incremental") => {
+    if (!repo) return;
+    const fire = () => kind === "full"
+      ? api.post(`/api/repos/${repo.id}/runs`, { kind: "full" })
+      : api.post(`/api/repos/${repo.id}/sync`);
+    setBusy(true);
+    try {
+      await fire();
+      toast(kind === "full" ? "Full re-index started" : "Incremental sync started", "success");
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      if (msg.startsWith("409")) {
+        const blocker = runs.find((r) => ACTIVE.has(r.status));
+        const ok = window.confirm(
+          `A ${blocker?.kind ?? ""} run is already in progress for this repo`
+          + `${blocker ? ` (${blocker.status})` : ""}.\n\n`
+          + "Cancel it and start a new run?");
+        if (ok && blocker) {
+          try {
+            await api.post(`/api/runs/${blocker.id}/cancel`);
+            await fire();
+            toast("Started a new run", "success");
+          } catch (e2) { toast(e2, "error"); }
+        }
+      } else {
+        toast(e, "error");
+      }
+    } finally {
+      setBusy(false);
+      setPollEpoch((n) => n + 1);   // re-arm the poll for the new run
+      refresh();
+    }
+  };
+
   return (
     <div>
       <h1>Pipeline — {repo.name}</h1>
@@ -83,14 +126,39 @@ export default function Pipeline({ repo }: { repo: Repo | null }) {
             </option>
           ))}
         </select>
-        <button className="primary" onClick={() =>
-          api.post(`/api/repos/${repo.id}/runs`, { kind: "full" }).then(refresh).catch((e) => alert(e))}>
+        <button className="primary" disabled={busy || activeRun != null}
+          title={activeRun ? "a run is already in progress — cancel it first" : ""}
+          onClick={() => startRun("full")}>
           New full run
         </button>
-        <button onClick={() =>
-          api.post(`/api/repos/${repo.id}/sync`).then(refresh).catch((e) => alert(e))}>
+        <button disabled={busy || activeRun != null}
+          title={activeRun ? "a run is already in progress — cancel it first" : ""}
+          onClick={() => startRun("incremental")}>
           Incremental sync
         </button>
+        {activeRun && (
+          // The API refuses a new run while one is active (409). Surface the
+          // blocker and let the user cancel it right here instead of hitting a
+          // raw error — the usual cause is a previous run wedged in the linking
+          // stage on a large repo.
+          <span className="row small" style={{ gap: 6 }}>
+            <span className="muted">
+              {activeRun.kind} run in progress ({activeRun.status})
+            </span>
+            <button className="danger small" disabled={busy}
+              onClick={async () => {
+                setBusy(true);
+                try {
+                  await api.post(`/api/runs/${activeRun.id}/cancel`);
+                  toast("Cancelled the in-progress run", "success");
+                  await refresh();
+                } catch (e) { toast(e, "error"); } finally {
+                  setBusy(false);
+                  setPollEpoch((n) => n + 1);
+                }
+              }}>Cancel it</button>
+          </span>
+        )}
       </div>
 
       {run && (
