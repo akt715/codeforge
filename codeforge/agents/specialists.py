@@ -215,6 +215,34 @@ _SEVERITIES = ("high", "medium", "low")
 _CONFIDENCES = ("high", "medium", "low")
 
 
+def _report_markdown(report: dict) -> str:
+    """Human-readable markdown of a specialist report, exposed to flows as the
+    `assessment` output field so transform templates render a real document."""
+    parts = []
+    if report.get("summary"):
+        parts.append(str(report["summary"]))
+    findings = report.get("findings") or []
+    if findings:
+        lines = ["## Findings"]
+        for f in findings:
+            if not isinstance(f, dict):
+                continue
+            sev = str(f.get("severity", "info")).upper()
+            loc = f.get("location", "")
+            conf = str(f.get("confidence", "")).lower()
+            head = f"- **[{sev}]**" + (f" `{loc}`" if loc else "")
+            if conf and conf != "high":
+                head += f" _({conf} confidence)_"
+            lines.append(f"{head} {f.get('issue', '')}")
+            if f.get("recommendation"):
+                lines.append(f"  - Recommendation: {f['recommendation']}")
+        parts.append("\n".join(lines))
+    risks = [r for r in (report.get("risks") or []) if r]
+    if risks:
+        parts.append("## Risks\n" + "\n".join(f"- {r}" for r in risks))
+    return "\n\n".join(parts)
+
+
 def _sanitize_findings(findings) -> list[dict]:
     """Coerce model output into the finding contract: dicts only, severity and
     confidence clamped to the vocab, strings everywhere. Malformed entries are
@@ -476,6 +504,11 @@ class SpecialistAgent:
         report["result"] = report["verdict"]   # flows branch on edge `when` labels
         report["model_used"] = getattr(llm, "model", "") or getattr(llm, "name", "")
         report["tools_used"] = tools_used
+        # Preformatted markdown of the whole report. Transform/report templates
+        # reference scalar fields ({{review.assessment}} is what chat-authored
+        # flows reach for); without this the only renderable keys were summary
+        # and verdict, and findings/risks (lists) stringified as Python reprs.
+        report["assessment"] = _report_markdown(report)
         return report
 
     def _user_message(self, role: str, subject: str, context: str,

@@ -60,6 +60,10 @@ class IssueTracker(ABC):
 
 class Notifier(ABC):
     name: str = "base"
+    # Why the last notify() returned False (SMTP reply, HTTP status, …).
+    # Surfaced by the flow `notify` node so a failed send is diagnosable from
+    # the run instead of only from a server-log warning.
+    last_error: str = ""
 
     @abstractmethod
     def notify(self, title: str, message: str, url: str = "") -> bool: ...

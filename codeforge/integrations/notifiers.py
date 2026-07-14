@@ -34,8 +34,14 @@ class SlackNotifier(Notifier):
         text = f"*{title}*\n{message}" + (f"\n<{url}>" if url else "")
         try:
             resp = httpx.post(self.webhook_url, json={"text": text}, timeout=15)
-            return resp.status_code < 300
+            if resp.status_code >= 300:
+                self.last_error = f"webhook returned HTTP {resp.status_code}"
+                log.warning("slack notify failed: %s", self.last_error)
+                return False
+            self.last_error = ""
+            return True
         except httpx.HTTPError as exc:
+            self.last_error = str(exc)
             log.warning("slack notify failed: %s", exc)
             return False
 
@@ -59,8 +65,14 @@ class TeamsNotifier(Notifier):
                                         "targets": [{"os": "default", "uri": url}]}]
         try:
             resp = httpx.post(self.webhook_url, json=card, timeout=15)
-            return resp.status_code < 300
+            if resp.status_code >= 300:
+                self.last_error = f"webhook returned HTTP {resp.status_code}"
+                log.warning("teams notify failed: %s", self.last_error)
+                return False
+            self.last_error = ""
+            return True
         except httpx.HTTPError as exc:
+            self.last_error = str(exc)
             log.warning("teams notify failed: %s", exc)
             return False
 
@@ -80,8 +92,14 @@ class GoogleChatNotifier(Notifier):
     def _post(self, payload: dict) -> bool:
         try:
             resp = httpx.post(self.webhook_url, json=payload, timeout=15)
-            return resp.status_code < 300
+            if resp.status_code >= 300:
+                self.last_error = f"webhook returned HTTP {resp.status_code}"
+                log.warning("google chat notify failed: %s", self.last_error)
+                return False
+            self.last_error = ""
+            return True
         except httpx.HTTPError as exc:
+            self.last_error = str(exc)
             log.warning("google chat notify failed: %s", exc)
             return False
 
@@ -133,6 +151,7 @@ class EmailNotifier(Notifier):
         from email.mime.multipart import MIMEMultipart
         from email.mime.text import MIMEText
         if not self.recipients:
+            self.last_error = "no recipients configured (smtp_to)"
             return False
         msg = MIMEMultipart("alternative")
         msg["Subject"], msg["From"], msg["To"] = subject, self.sender, ", ".join(self.recipients)
@@ -146,8 +165,10 @@ class EmailNotifier(Notifier):
                 if self.username:
                     smtp.login(self.username, self.password)
                 smtp.sendmail(self.sender, self.recipients, msg.as_string())
+            self.last_error = ""
             return True
         except (smtplib.SMTPException, OSError) as exc:
+            self.last_error = str(exc)
             log.warning("email notify failed: %s", exc)
             return False
 

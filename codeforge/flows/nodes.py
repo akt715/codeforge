@@ -518,9 +518,22 @@ def _notify(config, ctx, svc, node_def):
         if not notifiers:
             raise RuntimeError(f"notifier '{channel}' is not configured "
                                "(Settings → Connectors)")
-    sent = [n.name for n in notifiers
-            if n.notify(title, message, url=str(config.get("url", "")))]
+    sent, failed = [], []
+    for n in notifiers:
+        if n.notify(title, message, url=str(config.get("url", ""))):
+            sent.append(n.name)
+        else:
+            failed.append({"notifier": n.name,
+                           "error": getattr(n, "last_error", "") or "send failed"})
+    # A specifically-requested channel that failed to deliver is a node
+    # failure, not a quiet {"sent": 0} — the whole point of channel=email is
+    # that the mail arrives, and the SMTP/webhook error must reach the run.
+    if channel != "all" and not sent:
+        raise RuntimeError(
+            f"{channel} notification failed: {failed[0]['error']}" if failed
+            else f"{channel} notification failed")
     return {"sent": len(sent), "notifiers": sent,
+            **({"failed": failed} if failed else {}),
             **({} if notifiers else {"note": "no notifiers configured"})}
 
 
