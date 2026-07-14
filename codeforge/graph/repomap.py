@@ -32,6 +32,43 @@ def _package(path: str, depth: int) -> str:
     return "/".join(parts[: min(depth, len(parts) - 1)])
 
 
+_TEST_SEGMENTS = {"test", "tests", "__tests__", "testing", "spec", "specs"}
+
+
+def _is_test(path: str) -> bool:
+    parts = path.lower().split("/")
+    return (any(p in _TEST_SEGMENTS for p in parts)
+            or parts[-1].startswith("test_") or parts[-1].endswith("_test.py")
+            or ".test." in parts[-1] or ".spec." in parts[-1])
+
+
+def _pagerank(edges: Counter, damping: float = 0.85, iters: int = 30) -> dict[str, float]:
+    """Plain power-iteration PageRank over a weighted digraph given as
+    {(src, dst): weight}. Nodes are file paths; a few thousand nodes converge
+    in well under a second — no dependency needed. Importance here beats raw
+    fan-in because a file referenced by other IMPORTANT files ranks above one
+    referenced the same number of times from leaves (Aider's repo-map result)."""
+    out_w: dict[str, float] = defaultdict(float)
+    incoming: dict[str, list[tuple[str, float]]] = defaultdict(list)
+    nodes: set[str] = set()
+    for (s, d), w in edges.items():
+        out_w[s] += w
+        incoming[d].append((s, w))
+        nodes.add(s); nodes.add(d)
+    if not nodes:
+        return {}
+    rank = {n: 1.0 / len(nodes) for n in nodes}
+    base = (1.0 - damping) / len(nodes)
+    for _ in range(iters):
+        # mass of dangling nodes (no out-edges) is spread uniformly
+        dangling = sum(r for n, r in rank.items() if out_w[n] == 0)
+        spread = damping * dangling / len(nodes)
+        rank = {n: base + spread + damping * sum(
+                    rank[s] * w / out_w[s] for s, w in incoming.get(n, []))
+                for n in nodes}
+    return rank
+
+
 def build_repo_map(graph: GraphStore, repo_id: str, depth: int = 2) -> dict:
     files = graph.find_nodes(repo_id, kind=NodeKind.FILE, limit=200000)
 
@@ -48,9 +85,14 @@ def build_repo_map(graph: GraphStore, repo_id: str, depth: int = 2) -> dict:
         if f.language:
             pkg_langs[pkg][f.language] += 1
 
-    # one pass over every edge in the repo
-    matrix: Counter = Counter()          # (src_pkg, dst_pkg) -> deps
-    file_fan_in: Counter = Counter()     # cross-file references into a file
+    # one pass over every edge in the repo. Test code is aggregated separately:
+    # `tests -> prod` reference counts dominate a mixed matrix (they were the
+    # top rows on every real repo tried) and say nothing about the production
+    # architecture an architect must judge.
+    matrix: Counter = Counter()          # prod (src_pkg, dst_pkg) -> deps
+    test_matrix: Counter = Counter()     # edges whose source is test code
+    file_graph: Counter = Counter()      # prod file -> prod file, for PageRank
+    file_fan_in: Counter = Counter()
     edges_seen = 0
     dep_edges = 0
     for kind, src_path, dst_path in graph.iter_edge_paths(repo_id):
@@ -58,13 +100,32 @@ def build_repo_map(graph: GraphStore, repo_id: str, depth: int = 2) -> dict:
         if kind not in DEP_KINDS or not src_path or not dst_path:
             continue        # structural edges and external endpoints
         dep_edges += 1
-        if src_path != dst_path:
-            file_fan_in[dst_path] += 1
-            sp, dp = _package(src_path, depth), _package(dst_path, depth)
+        if src_path == dst_path:
+            continue
+        sp, dp = _package(src_path, depth), _package(dst_path, depth)
+        if _is_test(src_path) or _is_test(dst_path):
             if sp != dp:
-                matrix[(sp, dp)] += 1
+                test_matrix[(sp, dp)] += 1
+            continue
+        file_fan_in[dst_path] += 1
+        file_graph[(src_path, dst_path)] += 1
+        if sp != dp:
+            matrix[(sp, dp)] += 1
 
     cycles = _package_cycles(matrix)
+    rank = _pagerank(file_graph)
+    top_files = sorted(rank, key=lambda p: -rank[p])[:15]
+
+    # API surface of the most important files: top declared symbols with real
+    # signatures, so the agent sees interfaces without spending read_file calls
+    api: dict[str, list[str]] = {}
+    for p in top_files[:6]:
+        syms = [n for n in graph.find_nodes(repo_id, path=p, limit=60)
+                if n.kind in (NodeKind.CLASS, NodeKind.INTERFACE,
+                              NodeKind.FUNCTION, NodeKind.METHOD)]
+        syms.sort(key=lambda n: (n.kind not in (NodeKind.CLASS, NodeKind.INTERFACE),
+                                 n.start_line or 0))
+        api[p] = [(s.signature or s.qualified_name)[:120] for s in syms[:4]]
 
     return {
         "repo_id": repo_id,
@@ -73,14 +134,20 @@ def build_repo_map(graph: GraphStore, repo_id: str, depth: int = 2) -> dict:
                      "dependency_edges": dep_edges},
         "packages": [
             {"package": p, "files": pkg_files[p], "loc": pkg_loc[p],
-             "languages": dict(pkg_langs[p].most_common(3))}
+             "languages": dict(pkg_langs[p].most_common(3)),
+             "test": _is_test(p + "/")}
             for p in sorted(pkg_files, key=lambda p: -pkg_loc[p])],
         "dependencies": [
             {"from": s, "to": d, "count": n}
             for (s, d), n in matrix.most_common()],
+        "test_dependencies": [
+            {"from": s, "to": d, "count": n}
+            for (s, d), n in test_matrix.most_common(8)],
         "hotspots": [
-            {"path": p, "fan_in": n, "loc": file_loc.get(p, 0)}
-            for p, n in file_fan_in.most_common(15)],
+            {"path": p, "pagerank": round(rank[p], 5),
+             "fan_in": file_fan_in.get(p, 0), "loc": file_loc.get(p, 0),
+             "api": api.get(p, [])}
+            for p in top_files],
         "largest_files": [
             {"path": p, "loc": n}
             for p, n in sorted(file_loc.items(), key=lambda kv: -kv[1])[:10]],
@@ -158,7 +225,8 @@ def render_repo_map(m: dict, max_chars: int = 7000) -> str:
     if m["dependencies"]:
         deps = [f"- `{d['from']}` → `{d['to']}` ({d['count']} refs)"
                 for d in m["dependencies"][:25]]
-        sections.append("## Cross-package dependencies (strongest first)\n" + "\n".join(deps))
+        sections.append("## Cross-package dependencies (production code, strongest first)\n"
+                        + "\n".join(deps))
 
     if m["package_cycles"]:
         cyc = [f"- {' ↔ '.join(c)}" for c in m["package_cycles"]]
@@ -167,9 +235,19 @@ def render_repo_map(m: dict, max_chars: int = 7000) -> str:
         sections.append("## Package cycles\nNone at this granularity.")
 
     if m["hotspots"]:
-        hot = [f"- `{h['path']}` — fan-in {h['fan_in']}, {h['loc']} lines"
-               for h in m["hotspots"][:10]]
-        sections.append("## Hotspot files (most depended-on)\n" + "\n".join(hot))
+        hot = []
+        for h in m["hotspots"][:10]:
+            hot.append(f"- `{h['path']}` — importance {h['pagerank']}, "
+                       f"fan-in {h['fan_in']}, {h['loc']} lines")
+            hot.extend(f"    - `{sig}`" for sig in h.get("api", [])[:4])
+        sections.append("## Hotspot files (PageRank over the production "
+                        "dependency graph) with key APIs\n" + "\n".join(hot))
+
+    if m.get("test_dependencies"):
+        td = [f"- `{d['from']}` → `{d['to']}` ({d['count']} refs)"
+              for d in m["test_dependencies"][:5]]
+        sections.append("## Test coupling (excluded from the matrix above)\n"
+                        + "\n".join(td))
 
     if m["largest_files"]:
         big = [f"- `{f['path']}` — {f['loc']} lines" for f in m["largest_files"][:6]]

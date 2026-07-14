@@ -45,6 +45,21 @@ from codeforge.storage.router import StorageRouter, parse_purpose_overrides
 from codeforge.usage import TrackedLLM, UsageTracker
 from codeforge.vector.base import create_embedder
 
+# NO-BREAK SPACE, zero-width space/non-joiner/joiner, BOM. A password or token
+# copy-pasted from a web page frequently carries these invisibly, but
+# smtplib/httpx auth code encodes the value to ascii/latin-1 and raises deep
+# inside the library with a position number, not a field name (exactly what
+# "'ascii' codec can't encode character '\xa0'" was). Stripped only from
+# connector credential fields at the point they're saved, so a bad paste is
+# cleaned once instead of failing unrecognizably on every future send.
+_INVISIBLE_CHARS = "".join(
+    chr(cp) for cp in (0x00A0, 0x200B, 0x200C, 0x200D, 0xFEFF))
+_INVISIBLE_CHARS_RE = re.compile(f"[{_INVISIBLE_CHARS}]")
+
+
+def _strip_invisible_chars(value: str) -> str:
+    return _INVISIBLE_CHARS_RE.sub("", value)
+
 
 class Container:
     def __init__(self, settings: Settings | None = None):
@@ -159,7 +174,9 @@ class Container:
                          resolver=self.resolver,
                          test_agent=self.test_agent,
                          agent_profiles=self.agent_profiles,
-                         policies=self.policies),
+                         policies=self.policies,
+                         approval_tokens=self.approval_tokens,
+                         public_url=self.public_url),
             self.bus)
         self.flow_schedules = FlowScheduler(
             self.storage.store("flows"), self.flows, self.flow_runs, self.bus)
@@ -268,6 +285,8 @@ class Container:
                    if k in EDITABLE_CONNECTOR_FIELDS and v is not None}
         if not changes:
             raise ValueError("no connector fields provided")
+        changes = {k: (_strip_invisible_chars(v) if isinstance(v, str) else v)
+                   for k, v in changes.items()}
         self.settings = self.settings.model_copy(update=changes)
         self.storage.settings = self.settings
         self.git_provider = create_git_provider(self.settings)

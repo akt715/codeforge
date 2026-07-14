@@ -93,6 +93,8 @@ class FlowServices:
     test_agent: object = None
     agent_profiles: object = None
     policies: object = None
+    approval_tokens: object = None
+    public_url: Callable[[str], str] | None = None
 
 
 class FlowRunner:

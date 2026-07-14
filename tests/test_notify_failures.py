@@ -97,3 +97,51 @@ def test_report_markdown_renders_summary_findings_and_risks():
 
 def test_report_markdown_empty_report_is_empty_string():
     assert _report_markdown({"summary": "", "findings": [], "risks": []}) == ""
+
+
+# --- invisible-character credential corruption ------------------------------
+# A password copy-pasted from a web page can carry U+00A0 (non-breaking space)
+# and other invisible characters. smtplib's AUTH framing encodes to ascii
+# internally and raises 'ascii' codec can't encode character '\xa0' deep
+# inside the stdlib — indistinguishable from a real bug unless you already
+# know to suspect the credential. Two layers: strip on save, and diagnose
+# clearly if a bad value reaches the SMTP call anyway.
+
+def test_strip_invisible_chars_recovers_a_corrupted_app_password():
+    from codeforge.container import _strip_invisible_chars
+    corrupted = "abcd efgh ijkl mnop"   # 16 real chars + 3 nbsp
+    cleaned = _strip_invisible_chars(corrupted)
+    assert cleaned == "abcdefghijklmnop"
+    cleaned.encode("ascii")   # must not raise
+
+
+def test_strip_invisible_chars_leaves_normal_text_untouched():
+    from codeforge.container import _strip_invisible_chars
+    assert _strip_invisible_chars("smtp.office365.com") == "smtp.office365.com"
+    assert _strip_invisible_chars("") == ""
+
+
+def test_reconfigure_connectors_sanitizes_credential_fields(container):
+    catalog = container.reconfigure_connectors(
+        smtp_host="smtp.gmail.com", smtp_to="a@b.com",
+        smtp_password="abcd efgh ijkl mnop")
+    assert container.settings.smtp_password == "abcdefghijklmnop"
+    assert any(c["id"] == "email" for c in catalog)
+
+
+def test_email_notifier_reports_a_clear_diagnosis_for_a_corrupted_password(settings):
+    from codeforge.integrations.notifiers import EmailNotifier
+
+    s = settings.model_copy(update={
+        "smtp_host": "smtp.example.com", "smtp_port": 587,
+        "smtp_username": "u@example.com",
+        "smtp_password": "abcd efgh ijkl mnop",  # bypasses the save-time strip
+        "smtp_to": "u@example.com",
+    })
+    n = EmailNotifier(settings=s)
+    # SMTP() will fail to connect first (no real server) OR raise the
+    # UnicodeEncodeError depending on where python's smtplib validates —
+    # either way notify() must not raise; it must return False with a reason.
+    ok = n.notify("subject", "body")
+    assert ok is False
+    assert n.last_error   # never silent

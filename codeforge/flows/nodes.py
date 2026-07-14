@@ -504,7 +504,13 @@ def _fetch_resource(config, ctx, svc, node_def):
                 field("title", "Title", advanced=True,
                       help="blank uses the first line of the message"),
                 field("url", "Link URL", advanced=True,
-                      help="optional link attached to the notification"))))
+                      help="optional link attached to the notification; "
+                           "ignored if Attach report link is on"),
+                field("report_link", "Attach report link", "checkbox", advanced=True,
+                      help="attach a signed 30-day link to THIS run's client-"
+                           "facing HTML report (findings, verdict, cost) — the "
+                           "same page the Report button opens, not the plain "
+                           "text in Message above"))))
 def _notify(config, ctx, svc, node_def):
     channel = str(config.get("channel") or "all")
     message = str(config.get("message", ""))
@@ -512,6 +518,9 @@ def _notify(config, ctx, svc, node_def):
     if not title:
         lines = message.strip().splitlines()
         title = lines[0][:120] if lines else "Workflow notification"
+    url = str(config.get("url", ""))
+    if config.get("report_link"):
+        url = _report_link_url(svc) or url
     notifiers = svc.get_notifiers()
     if channel != "all":
         notifiers = [n for n in notifiers if n.name == channel]
@@ -520,7 +529,7 @@ def _notify(config, ctx, svc, node_def):
                                "(Settings → Connectors)")
     sent, failed = [], []
     for n in notifiers:
-        if n.notify(title, message, url=str(config.get("url", ""))):
+        if n.notify(title, message, url=url):
             sent.append(n.name)
         else:
             failed.append({"notifier": n.name,

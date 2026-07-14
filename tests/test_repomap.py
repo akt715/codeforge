@@ -113,6 +113,32 @@ def test_repo_map_node_runs_through_executor(seeded, settings):
     assert "Repository architecture map" in out["map"]
 
 
+def test_test_code_is_excluded_from_the_prod_matrix(store):
+    """tests -> prod reference counts dominated every real repo's matrix and
+    say nothing about production architecture; they get their own bucket."""
+    fp, ft = _file("app/core/a.py"), _file("tests/unit/test_a.py")
+    p, t = _fn("core.alpha", "app/core/a.py"), _fn("t.test_alpha", "tests/unit/test_a.py")
+    store.upsert_nodes([fp, ft, p, t])
+    store.upsert_edges([GraphEdge(t.id, p.id, EdgeKind.CALLS, REPO,
+                                  path="tests/unit/test_a.py")])
+    m = build_repo_map(store, REPO)
+    assert m["dependencies"] == []                       # prod matrix untouched
+    assert m["test_dependencies"][0]["from"] == "tests/unit"
+    md = render_repo_map(m)
+    assert "Test coupling" in md
+
+
+def test_hotspots_carry_pagerank_and_api_signatures(seeded):
+    # make core.alpha's signature visible on the node
+    m = build_repo_map(seeded, REPO)
+    assert m["hotspots"], "prod dep graph should yield ranked files"
+    top = m["hotspots"][0]
+    assert "pagerank" in top and top["pagerank"] > 0
+    assert isinstance(top["api"], list)          # signatures/qualified names
+    md = render_repo_map(m)
+    assert "PageRank" in md
+
+
 def test_repo_map_tool_grants_follow_role_scope(settings):
     from codeforge.agents.specialists import SpecialistAgent
 

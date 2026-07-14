@@ -171,6 +171,21 @@ class EmailNotifier(Notifier):
             self.last_error = str(exc)
             log.warning("email notify failed: %s", exc)
             return False
+        except UnicodeEncodeError as exc:
+            # smtplib's AUTH/DATA framing encodes to ascii internally; a stray
+            # non-breaking space or other invisible char in a copy-pasted
+            # credential raises here with a byte position, not a field name.
+            # reconfigure_connectors now strips these on save, but this stays
+            # as a clear diagnosis instead of a bare traceback for any value
+            # set another way (env var, direct settings edit).
+            self.last_error = (
+                f"smtp_password or another email field contains a non-ASCII "
+                f"character ({exc.reason} at position {exc.start}) — likely an "
+                f"invisible character from a copy-paste. Re-enter the "
+                f"credential by typing it or pasting into a plain-text editor "
+                f"first.")
+            log.warning("email notify failed: %s", self.last_error)
+            return False
 
     def notify(self, title: str, message: str, url: str = "") -> bool:
         return self._send(title, message + (f"\n\n{url}" if url else ""))
