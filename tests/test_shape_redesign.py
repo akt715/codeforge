@@ -55,8 +55,9 @@ def test_agent_shapes_expose_capability_cards():
     types = {t["type"]: t for t in describe_node_types()}
     card = types["agent.architect"]["agent"]
     assert card["purpose"].startswith("system design")
-    assert {t["id"] for t in card["tools"]} == {"search_code", "read_file",
-                                                "neighbors", "kb_search"}
+    assert {t["id"] for t in card["tools"]} == {"repo_map", "search_code",
+                                                "read_file", "neighbors",
+                                                "kb_search"}
     assert any("Read-only repository" in p for p in card["permissions"])
     assert "TASK:specialist" in card["system_prompt"]
     assert card["prompt_override_name"] == "specialist/architect"

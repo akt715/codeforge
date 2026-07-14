@@ -56,6 +56,14 @@ class GraphStore(ABC):
     @abstractmethod
     def stats(self, repo_id: str) -> dict[str, Any]: ...
 
+    def iter_edge_paths(self, repo_id: str):
+        """Yield (edge_kind, src_path, dst_path) for EVERY edge of the repo —
+        the whole-graph scan behind the repo architecture map. Paths are the
+        endpoints' file paths ('' for externals). Concrete default so existing
+        third-party stores keep working; sqlite implements it."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support whole-graph edge scans")
+
 
 _REGISTRY: dict[str, Callable[..., GraphStore]] = {}
 

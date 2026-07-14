@@ -1,47 +1,64 @@
-"""RetrievedContext.as_prompt must emit high-priority (graph-expansion) snippets
-first so they survive the generator's tight char budget. Measured on beam/
-OpenHands, enabling expansion raises how often a modified symbol's callers are
-in-context — but only if those caller snippets aren't the first thing truncated."""
+"""RetrievedContext.as_prompt renders snippets in INSERTION order under a
+block-aligned budget. Callers that need dependency snippets to survive a tight
+window (the generator) prepend them via dependents_of_file; as_prompt must NOT
+globally re-sort — a priority sort once let the top hit's call-graph neighbors
+crowd every other topic out of code_search context (one frontend util's four
+callers consumed the whole 10k window on a broad architecture query)."""
 
 from __future__ import annotations
 
 from codeforge.agents.retriever import RetrievedContext
 
 
-def _snip(path: str, text: str, priority: int) -> dict:
+def _snip(path: str, text: str, priority: int = 0) -> dict:
     return {"path": path, "start_line": 1, "end_line": 1, "text": text,
             "why": "test", "priority": priority}
 
 
-def test_higher_priority_snippets_come_first():
+def test_insertion_order_is_preserved_regardless_of_priority_tags():
     ctx = RetrievedContext(query="q", snippets=[
-        _snip("a.py", "vector-hit", 0),
-        _snip("caller.py", "CALLER-BODY", 2),   # a caller of the edited symbol
-        _snip("b.py", "callee", 1),
+        _snip("first_vector_hit.py", "a", 0),
+        _snip("expansion_neighbor.py", "b", 2),   # tag must NOT promote it
+        _snip("second_vector_hit.py", "c", 0),
     ])
     out = ctx.as_prompt(max_chars=10000)
-    # priority 2 (caller) precedes priority 1 (callee) precedes 0 (vector hit)
-    assert out.index("caller.py") < out.index("b.py") < out.index("a.py")
+    assert (out.index("first_vector_hit.py")
+            < out.index("expansion_neighbor.py")
+            < out.index("second_vector_hit.py"))
 
 
-def test_caller_survives_a_tight_budget_that_drops_low_priority():
-    # Budget only fits ~one block. The caller (priority 2) must win over the
-    # vector hit (priority 0), which is exactly the reversal that makes
-    # expansion pay off under truncation.
+def test_prepended_dependents_survive_a_tight_budget():
+    # The generator prepends dependents_of_file snippets; under a budget that
+    # fits one block, the prepended caller wins — by position, not by sort.
     big = "X" * 500
     ctx = RetrievedContext(query="q", snippets=[
-        _snip("vec.py", big, 0),
-        _snip("caller.py", big, 2),
+        _snip("caller.py", big, 2),      # prepended by the generator
+        _snip("vector_hit.py", big, 0),
     ])
     out = ctx.as_prompt(max_chars=600)
     assert "caller.py" in out
-    assert "vec.py" not in out
+    assert "vector_hit.py" not in out
 
 
-def test_stable_within_a_priority_tier():
+def test_budget_stops_at_block_boundary_not_mid_snippet():
+    big = "Y" * 400
     ctx = RetrievedContext(query="q", snippets=[
-        _snip("first.py", "1", 0),
-        _snip("second.py", "2", 0),
+        _snip("a.py", big), _snip("b.py", big), _snip("c.py", big),
     ])
-    out = ctx.as_prompt(max_chars=10000)
-    assert out.index("first.py") < out.index("second.py")
+    out = ctx.as_prompt(max_chars=900)
+    # two full blocks fit; the third must be dropped entirely, never truncated
+    # into a half-snippet that misleads the model
+    assert "a.py" in out and "b.py" in out and "c.py" not in out
+
+
+def test_diverse_topics_share_the_window():
+    """Regression for the code_search gutting: many same-symbol neighbors must
+    not evict distinct vector hits that arrived earlier."""
+    blk = "Z" * 300
+    snippets = [_snip("auth/routes.py", blk, 0),
+                _snip("app_server/service.py", blk, 0)]
+    snippets += [_snip(f"frontend/caller_{i}.ts", blk, 2) for i in range(6)]
+    ctx = RetrievedContext(query="q", snippets=snippets)
+    out = ctx.as_prompt(max_chars=1400)
+    assert "auth/routes.py" in out
+    assert "app_server/service.py" in out

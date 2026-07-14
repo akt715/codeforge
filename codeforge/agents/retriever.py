@@ -21,15 +21,15 @@ class RetrievedContext:
     snippets: list[dict] = field(default_factory=list)   # {path, start_line, end_line, text, why, priority}
 
     def as_prompt(self, max_chars: int = 24000) -> str:
-        # Higher-priority snippets are emitted first so they survive truncation.
-        # Graph-expansion neighbors (callers/callees of the edited symbol) mark
-        # themselves priority>0 — they are exactly the code most likely to break
-        # on a change, so they must not be the first thing a tight budget drops.
-        # Stable sort keeps original (relevance) order within a priority tier.
-        ordered = sorted(self.snippets, key=lambda s: -s.get("priority", 0))
+        # Insertion order, deliberately: retrieval relevance first, graph
+        # expansion after. Callers that must lead the budget (the generator's
+        # dependents_of_file) are PREPENDED by their caller instead of sorted
+        # here — a global priority sort let the top hit's call-graph neighbors
+        # crowd every other topic out of a tight window, which gutted
+        # code_search context diversity for broad queries.
         parts: list[str] = []
         total = 0
-        for s in ordered:
+        for s in self.snippets:
             block = (f"--- {s['path']}:{s['start_line']}-{s['end_line']} ({s['why']}) ---\n"
                      f"{s['text']}\n")
             if total + len(block) > max_chars and parts:

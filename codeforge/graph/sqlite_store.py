@@ -208,6 +208,19 @@ class SqliteGraphStore(GraphStore):
         return {"nodes": nodes, "edges": edges,
                 "total_nodes": sum(nodes.values()), "total_edges": sum(edges.values())}
 
+    def iter_edge_paths(self, repo_id: str):
+        # One JOIN scans every edge with both endpoints' file paths — a few
+        # hundred thousand rows on the largest indexed repos, well within a
+        # single in-process pass.
+        rows = self.db.query(
+            """SELECT e.kind AS kind, ns.path AS src_path, nd.path AS dst_path
+               FROM graph_edges e
+               JOIN graph_nodes ns ON ns.id = e.src
+               JOIN graph_nodes nd ON nd.id = e.dst
+               WHERE e.repo_id=?""", (repo_id,))
+        for r in rows:
+            yield r["kind"], r["src_path"] or "", r["dst_path"] or ""
+
     @staticmethod
     def _kinds_clause(edge_kinds: list[str] | None) -> tuple[str, tuple]:
         if not edge_kinds:

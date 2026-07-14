@@ -53,9 +53,9 @@ VERDICTS = ("approve", "concerns", "block", "out_of_domain")
 # analysis (security traces source→sink through callers); knowledge search
 # to the roles that lean on runbooks/standards/changelogs/org docs.
 ROLE_TOOLS: dict[str, tuple[str, ...]] = {
-    "architect": ("search_code", "read_file", "neighbors", "kb_search"),
+    "architect": ("repo_map", "search_code", "read_file", "neighbors", "kb_search"),
     "reviewer": ("search_code", "read_file", "neighbors"),
-    "performance": ("search_code", "read_file", "neighbors"),
+    "performance": ("repo_map", "search_code", "read_file", "neighbors"),
     "database": ("search_code", "read_file", "neighbors"),
     "security": ("search_code", "read_file", "neighbors", "kb_search"),
     "data": ("search_code", "read_file", "neighbors"),
@@ -152,6 +152,7 @@ Judge the INDEX and KB, never the underlying code's correctness.""",
 }
 
 TOOL_HELP = {
+    "repo_map": '- repo_map: {"depth": 2}                       → WHOLE-REPO architecture digest (every file/edge: package sizes, cross-package deps, hotspots, cycles); call this FIRST for repo-wide questions',
     "search_code": '- search_code: {"query": "..."}                → semantic search over the attached repository',
     "read_file": '- read_file: {"path": "...", "start": 1, "end": 200} → read those lines of a repo file',
     "neighbors": '- neighbors: {"node_id": "pkg.mod.func"}       → code-graph callers/callees/imports of a symbol',
@@ -383,7 +384,7 @@ class SpecialistAgent:
             if name in ("search_code", "read_file"):
                 if repo_id and self.retriever is not None:
                     tools.append(name)
-            elif name == "neighbors":
+            elif name in ("neighbors", "repo_map"):
                 if repo_id and self.graph is not None:
                     tools.append(name)
             elif name == "kb_search":
@@ -395,6 +396,11 @@ class SpecialistAgent:
         import json as _json
         args = call.get("args") or {}
         try:
+            if call["tool"] == "repo_map":
+                from codeforge.graph.repomap import build_repo_map, render_repo_map
+                m = build_repo_map(self.graph, repo_id,
+                                   depth=int(args.get("depth") or 2))
+                return render_repo_map(m, max_chars=6000)
             if call["tool"] == "search_code":
                 ctx = self.retriever.retrieve(repo_id, str(args.get("query", "")), k=6)
                 return ctx.as_prompt(max_chars=6000)

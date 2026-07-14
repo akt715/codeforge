@@ -1,0 +1,125 @@
+"""Whole-repo architecture map: every indexed file and dependency edge is
+aggregated to package level — the piece that lets an architect agent reason
+about a repo it cannot read line-by-line. Coverage numbers are part of the
+output contract (the digest must prove it walked everything)."""
+
+from __future__ import annotations
+
+import pytest
+
+from codeforge.db import Database
+from codeforge.graph.base import create_graph_store
+from codeforge.graph.repomap import build_repo_map, render_repo_map
+from codeforge.graph.schema import EdgeKind, GraphEdge, GraphNode, NodeKind, node_id
+
+REPO = "r1"
+
+
+def _file(path: str, loc: int = 100) -> GraphNode:
+    return GraphNode(id=node_id(REPO, NodeKind.FILE, path), repo_id=REPO,
+                     kind=NodeKind.FILE, name=path.rsplit("/", 1)[-1],
+                     qualified_name=path, path=path, language="python",
+                     metadata={"loc": loc})
+
+
+def _fn(qn: str, path: str) -> GraphNode:
+    return GraphNode(id=node_id(REPO, NodeKind.FUNCTION, qn), repo_id=REPO,
+                     kind=NodeKind.FUNCTION, name=qn.rsplit(".", 1)[-1],
+                     qualified_name=qn, path=path)
+
+
+@pytest.fixture
+def store(settings):
+    settings.data_dir.mkdir(parents=True, exist_ok=True)
+    return create_graph_store(settings, db=Database(settings.db_path))
+
+
+@pytest.fixture
+def seeded(store):
+    """Two packages with a mutual dependency (cycle) plus a leaf package:
+    app/core/a.py <-> app/api/b.py, and lib/util/c.py used by app/core."""
+    fa, fb, fc = (_file("app/core/a.py", 300), _file("app/api/b.py", 200),
+                  _file("lib/util/c.py", 50))
+    a, b, cfn = (_fn("core.alpha", "app/core/a.py"),
+                 _fn("api.beta", "app/api/b.py"),
+                 _fn("util.gamma", "lib/util/c.py"))
+    store.upsert_nodes([fa, fb, fc, a, b, cfn])
+    store.upsert_edges([
+        # structural (must not count as dependencies)
+        GraphEdge(fa.id, a.id, EdgeKind.CONTAINS, REPO, path="app/core/a.py"),
+        GraphEdge(fb.id, b.id, EdgeKind.CONTAINS, REPO, path="app/api/b.py"),
+        GraphEdge(fc.id, cfn.id, EdgeKind.CONTAINS, REPO, path="lib/util/c.py"),
+        # cross-package dependencies
+        GraphEdge(a.id, b.id, EdgeKind.CALLS, REPO, path="app/core/a.py"),
+        GraphEdge(b.id, a.id, EdgeKind.CALLS, REPO, path="app/api/b.py"),
+        GraphEdge(a.id, cfn.id, EdgeKind.IMPORTS, REPO, path="app/core/a.py"),
+    ])
+    return store
+
+
+def test_coverage_counts_every_file_and_edge(seeded):
+    m = build_repo_map(seeded, REPO)
+    assert m["coverage"]["files"] == 3
+    assert m["coverage"]["edges_scanned"] == 6      # 3 structural + 3 dep
+    assert m["coverage"]["dependency_edges"] == 3   # structural excluded
+
+
+def test_packages_aggregate_files_and_loc(seeded):
+    m = build_repo_map(seeded, REPO)
+    by_name = {p["package"]: p for p in m["packages"]}
+    assert by_name["app/core"]["loc"] == 300
+    assert by_name["app/api"]["files"] == 1
+    assert by_name["lib/util"]["files"] == 1
+
+
+def test_cross_package_dependency_matrix(seeded):
+    m = build_repo_map(seeded, REPO)
+    deps = {(d["from"], d["to"]): d["count"] for d in m["dependencies"]}
+    assert deps[("app/core", "app/api")] == 1
+    assert deps[("app/api", "app/core")] == 1
+    assert deps[("app/core", "lib/util")] == 1
+
+
+def test_mutual_dependency_reported_as_cycle(seeded):
+    m = build_repo_map(seeded, REPO)
+    assert ["app/api", "app/core"] in m["package_cycles"]
+    # the leaf package is not in any cycle
+    assert all("lib/util" not in c for c in m["package_cycles"])
+
+
+def test_render_contains_coverage_and_sections(seeded):
+    md = render_repo_map(build_repo_map(seeded, REPO))
+    assert "Coverage: ALL 3 indexed files" in md
+    assert "## Packages (by size)" in md
+    assert "## Cross-package dependencies" in md
+    assert "app/api` ↔ `app/core" in md.replace("` ↔ `", "` ↔ `") or "app/api ↔ app/core" in md
+
+
+def test_repo_map_node_runs_through_executor(seeded, settings):
+    from codeforge.flows.nodes import EXECUTORS
+
+    class _Retriever:
+        graph = seeded
+
+    class _Svc:
+        retriever = _Retriever()
+        resolver = None
+
+        def get_repo(self, repo_id):
+            return {"id": repo_id}
+
+    out = EXECUTORS["repo_map"]({"repo_id": REPO}, {}, _Svc(), {})
+    assert out["files"] == 3 and out["packages"] == 3 and out["cycles"] == 1
+    assert "Repository architecture map" in out["map"]
+
+
+def test_architect_gets_repo_map_tool_only_with_repo(settings):
+    from codeforge.agents.specialists import SpecialistAgent
+
+    agent = SpecialistAgent.__new__(SpecialistAgent)
+    agent.retriever = object()
+    agent.graph = object()
+    agent.knowledge = None
+    assert "repo_map" in agent._available_tools("architect", "some-repo")
+    assert "repo_map" not in agent._available_tools("architect", "")
+    assert "repo_map" not in agent._available_tools("reviewer", "some-repo")

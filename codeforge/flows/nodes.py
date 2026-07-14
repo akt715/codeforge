@@ -664,6 +664,28 @@ def _code_search(config, ctx, svc, node_def):
             "snippets": rctx.snippets[:8]}
 
 
+@node(NodeSpec("repo_map", "Repository map", "code",
+               "Whole-repo architecture digest from the code graph: EVERY "
+               "indexed file and dependency edge aggregated to package level "
+               "— sizes, cross-package dependencies, hotspots, cycles. "
+               "Structural coverage is total; pair with agent tools for "
+               "line-level drill-down.",
+               (field("repo_id", "Repository", advanced=True,
+                      help="blank uses start.repo_id or the repo in the "
+                           "flow's Context section"),
+                field("depth", "Package depth", "number", default=2, advanced=True,
+                      help="directory levels that define a package (2 = "
+                           "'src/utils'; raise for monorepos with deep trees"))))
+def _repo_map(config, ctx, svc, node_def):
+    from codeforge.graph.repomap import build_repo_map, render_repo_map
+    repo_id = _repo_id(svc, _node_repo_ref(config, ctx))
+    m = build_repo_map(svc.retriever.graph, repo_id,
+                       depth=int(config.get("depth") or 2))
+    return {"map": render_repo_map(m), **m["coverage"],
+            "packages": len(m["packages"]),
+            "cycles": len(m["package_cycles"])}
+
+
 def _derive_objective(config, ctx) -> tuple[str, str]:
     """(goal, ticket_text) for the coding engine — there is no Goal field to
     type. Precedence: explicit config values (API/legacy flows) → the nearest
