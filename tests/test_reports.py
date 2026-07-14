@@ -75,6 +75,55 @@ def test_render_report_shows_failures():
     assert "boom &amp; &lt;crash&gt;" in html
 
 
+def test_empty_agent_result_is_not_reported_as_a_clean_pass():
+    """A security node that FAILED with no findings must not render as a blank
+    (which reads as 'all clear') — it must say the review didn't complete."""
+    run = _run_doc(status="failed",
+                   node_states={"s": {"status": "done"},
+                                "sec": {"status": "failed", "error": "provider timeout"},
+                                "gate": {"status": "pending"},
+                                "end": {"status": "pending"}},
+                   context={"sec": {}})   # no verdict, no findings
+    html = render_report(run, build_trace(run, _NoUsage()))
+    assert "did not complete" in html
+    assert "do not read this as a pass" in html
+    assert "no issues found" not in html   # must NOT claim a clean review
+
+
+def test_completed_agent_with_no_findings_says_reviewed_no_issues():
+    run = _run_doc(context={"sec": {}})   # sec status stays done in _run_doc
+    html = render_report(run, build_trace(run, _NoUsage()))
+    assert "Reviewed — no issues found." in html
+
+
+def test_rollup_banner_surfaces_blocking_verdict():
+    run = _run_doc(context={
+        "sec": {"verdict": "block",
+                "findings": [{"severity": "high", "issue": "sql injection",
+                              "recommendation": "parameterize"},
+                             {"severity": "low", "issue": "typo",
+                              "recommendation": "fix"}]}})
+    html = render_report(run, build_trace(run, _NoUsage()))
+    assert "blocking verdict" in html
+    assert "1 high" in html and "1 low" in html
+
+
+def test_rollup_ignores_findings_from_incomplete_steps():
+    """Findings on a node that never completed must not inflate the headline
+    tally — the banner counts only done agent steps."""
+    run = _run_doc(status="failed",
+                   node_states={"s": {"status": "done"},
+                                "sec": {"status": "failed", "error": "x"},
+                                "gate": {"status": "pending"},
+                                "end": {"status": "pending"}},
+                   context={"sec": {"verdict": "block",
+                                    "findings": [{"severity": "high", "issue": "partial",
+                                                  "recommendation": "n/a"}]}})
+    html = render_report(run, build_trace(run, _NoUsage()))
+    # no completed agent findings → no rollup banner at all
+    assert "blocking verdict" not in html
+
+
 def _tiny_flow(container, name="report flow"):
     return container.flows.create(name, [
         {"id": "s", "type": "start", "label": "s", "x": 0, "y": 0, "config": {}},

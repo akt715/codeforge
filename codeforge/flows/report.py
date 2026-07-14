@@ -112,21 +112,41 @@ def _findings_table(findings: list) -> str:
             + "".join(rows) + "</tbody></table>")
 
 
-def _node_body(node_type: str, output: dict) -> str:
-    """The part of a node's output a client actually wants to read."""
+def _node_body(node_type: str, output: dict, status: str = "done") -> str:
+    """The part of a node's output a client actually wants to read.
+
+    `status` is the node's execution status so the report never presents a
+    step that errored / was skipped / never ran as a clean result — an empty
+    findings table must not read as "reviewed, all clear" when the review did
+    not actually complete.
+    """
     if not isinstance(output, dict):
         return f"<p>{_e(output)}</p>" if output else ""
     parts = []
     if node_type.startswith("agent.") or "verdict" in output:
-        if output.get("verdict"):
-            parts.append(f'<p><strong>Verdict:</strong> {_e(output["verdict"])}</p>')
+        verdict = output.get("verdict")
+        findings = output.get("findings") or []
+        if verdict:
+            parts.append(f'<p><strong>Verdict:</strong> {_e(verdict)}</p>')
         if output.get("summary"):
             parts.append(f"<p>{_e(output['summary'])}</p>")
-        parts.append(_findings_table(output.get("findings") or []))
+        parts.append(_findings_table(findings))
         risks = [r for r in (output.get("risks") or []) if r]
         if risks:
             parts.append("<p><strong>Risks:</strong></p><ul>"
                          + "".join(f"<li>{_e(r)}</li>" for r in risks) + "</ul>")
+        # Be explicit when there is nothing to show, and only claim a clean
+        # review when the node actually completed. Otherwise say why there is
+        # no result, so the reader doesn't misread silence as approval.
+        if not verdict and not findings and not risks and not output.get("summary"):
+            if status == "done":
+                parts.append('<p class="muted">Reviewed — no issues found.</p>')
+            elif status == "skipped":
+                parts.append('<p class="muted">This step was skipped; it produced '
+                             'no findings.</p>')
+            else:
+                parts.append('<p style="color:#dc2626">This review did not complete, '
+                             'so no findings are available — do not read this as a pass.</p>')
     elif node_type == "approval":
         note = output.get("note", "")
         parts.append("<p>Approved by a human reviewer"
@@ -143,6 +163,48 @@ def _node_body(node_type: str, output: dict) -> str:
             pretty = _e(json.dumps(slim, indent=2)[:1500])
             parts.append(f"<pre>{pretty}</pre>")
     return "".join(p for p in parts if p)
+
+
+def _rollup_banner(trace: dict, outputs: dict) -> str:
+    """Headline summary across all agent nodes: blocking verdicts and a
+    severity tally. Leads the report so a reader learns the bottom line without
+    scanning every card — and only counts findings from steps that completed,
+    so the tally can't overstate or understate what was actually reviewed."""
+    sev = {"high": 0, "medium": 0, "low": 0}
+    blockers = []
+    for step in trace["steps"]:
+        if not step["type"].startswith("agent.") or step["status"] != "done":
+            continue
+        out = outputs.get(step["node_id"], {})
+        if not isinstance(out, dict):
+            continue
+        if str(out.get("verdict", "")).lower() in ("block", "blocked", "reject"):
+            blockers.append(step["label"] or step["node_id"])
+        for f in (out.get("findings") or []):
+            if isinstance(f, dict):
+                s = str(f.get("severity", "")).lower()
+                if s in sev:
+                    sev[s] += 1
+    total = sum(sev.values())
+    if not blockers and total == 0:
+        return ""
+    chips = []
+    for name, color in (("high", "#dc2626"), ("medium", "#d97706"), ("low", "#6b7280")):
+        if sev[name]:
+            chips.append(f'<span style="color:{color};font-weight:600">{sev[name]} {name}</span>')
+    sev_line = " · ".join(chips) if chips else "no severity-tagged findings"
+    if blockers:
+        headline = (f'⛔ {len(blockers)} blocking verdict'
+                    f'{"s" if len(blockers) > 1 else ""} — '
+                    + ", ".join(_e(b) for b in blockers))
+        border = "#dc2626"
+    else:
+        headline = f"{total} finding{'s' if total != 1 else ''} to review"
+        border = "#d97706" if sev["high"] or sev["medium"] else "#6b7280"
+    return (f'<div style="border-left:4px solid {border};background:#fff;'
+            f'padding:12px 16px;margin:20px 0;border-radius:6px">'
+            f'<div style="font-weight:600;margin-bottom:2px">{headline}</div>'
+            f'<div style="font-size:13px;color:#6b7280">{sev_line}</div></div>')
 
 
 def render_report(run: dict, trace: dict, brand: str = "CodeForge",
@@ -173,7 +235,7 @@ def render_report(run: dict, trace: dict, brand: str = "CodeForge",
           {_pill(step['status'])}
         </div>
         {error}
-        {_node_body(step['type'], outputs.get(node_id, {}))}
+        {_node_body(step['type'], outputs.get(node_id, {}), step['status'])}
       </section>""")
 
     inputs = run.get("inputs") or {}
@@ -235,6 +297,7 @@ def render_report(run: dict, trace: dict, brand: str = "CodeForge",
     <div class="stat"><b>{totals.get('calls', 0)}</b><span>LLM calls</span></div>
     <div class="stat"><b>~${totals.get('cost', 0):.4f}</b><span>est. LLM cost</span></div>
   </div>
+  {_rollup_banner(trace, outputs)}
   {inputs_html}
   {"".join(cards)}
   <footer>Generated by {_e(brand)} · {_e(_ts(time.time()))} · run {_e(run['id'])}

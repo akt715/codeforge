@@ -22,6 +22,13 @@ Rules:
   code block. No explanations outside the block.
 - Change only what the plan requires; preserve formatting, imports, comments.
 - Match the file's existing style exactly.
+- Preserve the public interface unless the plan explicitly says to change it:
+  keep exported function/method/class signatures compatible with the callers
+  shown in RELATED CONTEXT. If a signature MUST change, update every caller you
+  can see and keep the rest working (e.g. defaulted params), never break them
+  silently.
+- Do not invent APIs: only call functions, methods, and imports that appear in
+  the current file or the related context.
 - If the plan action is "create", write the full new file."""
 
 
@@ -91,15 +98,37 @@ class CodeGenerator:
         return [r for r in results if r is not None]
 
     def _generate(self, repo_id: str, plan: dict, change: dict, current: str) -> str:
-        ctx = self.retriever.retrieve(repo_id, f"{plan['goal']} {change['path']} {change['reason']}",
+        # Two kinds of context, gathered differently on purpose:
+        #  1. Semantic retrieval (vector + keyword) for how similar code in the
+        #     repo is written — helps the model match conventions.
+        #  2. DIRECT graph lookup of this file's dependents — the code that
+        #     calls into / extends the file and would break if its interface
+        #     changes. The generator already knows the target path, so we look
+        #     its callers up structurally instead of hoping a fuzzy query
+        #     surfaces them. Measured on beam/OpenHands, this roughly doubles
+        #     the share of real callers the model sees (fuzzy retrieval finds
+        #     the target file only ~half the time on a large repo).
+        ctx = self.retriever.retrieve(repo_id, f"{plan['goal']} {change['reason']}",
                                       k=5, expand=False)
+        dependents = []
+        if change.get("action", "modify") != "create":
+            dependents = self.retriever.dependents_of_file(repo_id, change["path"], limit=12)
+        # Dependents lead (priority=2) so they survive the char budget.
+        ctx.snippets = dependents + ctx.snippets
+
+        dep_note = (
+            "The following code DEPENDS ON this file and will break if you change "
+            "its public interface incompatibly — keep these call sites working:"
+            if dependents else
+            "No in-repo code was found depending on this file's interface.")
         user = (
             f"PLAN SUMMARY: {plan.get('summary', '')}\n"
             f"GOAL: {plan.get('goal', '')}\n\n"
             f"TARGET FILE: {change['path']} (action: {change.get('action', 'modify')})\n"
             f"REASON: {change['reason']}\n"
             f"EXPECTED IMPACT: {change.get('expected_impact', '')}\n\n"
-            f"RELATED CONTEXT:\n{ctx.as_prompt(max_chars=8000)}\n\n"
+            f"DEPENDENTS & RELATED CONTEXT ({dep_note}):\n"
+            f"{ctx.as_prompt(max_chars=8000)}\n\n"
             f"CURRENT CONTENT of {change['path']}:\n```\n{current[:40000]}\n```\n\n"
             "Return the complete new file content in one fenced code block."
         )

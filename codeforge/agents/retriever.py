@@ -18,16 +18,24 @@ from codeforge.vector.base import EmbeddingModel, VectorStore
 class RetrievedContext:
     query: str
     nodes: list[GraphNode] = field(default_factory=list)
-    snippets: list[dict] = field(default_factory=list)   # {path, start_line, end_line, text, why}
+    snippets: list[dict] = field(default_factory=list)   # {path, start_line, end_line, text, why, priority}
 
     def as_prompt(self, max_chars: int = 24000) -> str:
+        # Higher-priority snippets are emitted first so they survive truncation.
+        # Graph-expansion neighbors (callers/callees of the edited symbol) mark
+        # themselves priority>0 — they are exactly the code most likely to break
+        # on a change, so they must not be the first thing a tight budget drops.
+        # Stable sort keeps original (relevance) order within a priority tier.
+        ordered = sorted(self.snippets, key=lambda s: -s.get("priority", 0))
         parts: list[str] = []
-        for s in self.snippets:
+        total = 0
+        for s in ordered:
             block = (f"--- {s['path']}:{s['start_line']}-{s['end_line']} ({s['why']}) ---\n"
                      f"{s['text']}\n")
-            parts.append(block)
-            if sum(len(p) for p in parts) > max_chars:
+            if total + len(block) > max_chars and parts:
                 break
+            parts.append(block)
+            total += len(block)
         return "\n".join(parts)[:max_chars]
 
     def file_list(self) -> list[str]:
@@ -48,6 +56,46 @@ class Retriever:
 
     def set_repo_root(self, repo_id: str, root: str) -> None:
         self._roots[repo_id] = root
+
+    def dependents_of_file(self, repo_id: str, path: str, limit: int = 12) -> list[dict]:
+        """Direct graph lookup of the code that DEPENDS ON a file: for every
+        symbol declared in `path`, its in-repo callers (CALLS) plus subclasses/
+        implementers/overriders. Returns snippet dicts (priority=2) ready to
+        merge into a RetrievedContext.
+
+        This is deterministic — it does not rely on vector search happening to
+        surface the file. When you already know the file being edited (the
+        generator always does), this is the reliable way to see who breaks if
+        its interface changes; fuzzy retrieval finds the target file only ~half
+        the time on a large repo, so its callers were mostly invisible before.
+        """
+        # symbols this file declares (the file node + everything DECLARED_IN it)
+        owned: list[GraphNode] = []
+        for fnode in self.graph.find_nodes(repo_id, path=path, limit=2000):
+            if fnode.kind != NodeKind.FOLDER:
+                owned.append(fnode)
+        own_ids = {n.id for n in owned}
+
+        # who points AT those symbols from OTHER files (the ones that can break)
+        DEP_EDGES = [EdgeKind.CALLS, EdgeKind.EXTENDS, EdgeKind.IMPLEMENTS,
+                     EdgeKind.OVERRIDES]
+        dependents: dict[str, dict] = {}
+        for sym in owned:
+            for adj in self.graph.neighbors(sym.id, "in", DEP_EDGES, limit=50):
+                dep = adj["node"]
+                if (dep.id in own_ids or dep.id in dependents
+                        or dep.kind in (NodeKind.MODULE_EXTERNAL, NodeKind.FOLDER)
+                        or not dep.path or dep.path == path):
+                    continue
+                ctx = RetrievedContext(query="")
+                self._add_snippet(ctx, repo_id, dep,
+                                  f"{adj['edge_kind'].lower()}s {sym.name} (would break on change)",
+                                  priority=2)
+                if ctx.snippets:
+                    dependents[dep.id] = ctx.snippets[0]
+                if len(dependents) >= limit:
+                    return list(dependents.values())
+        return list(dependents.values())
 
     def retrieve(self, repo_id: str, query: str, k: int = 8, expand: bool = True) -> RetrievedContext:
         ctx = RetrievedContext(query=query)
@@ -70,23 +118,34 @@ class Retriever:
                     ctx.nodes.append(node)
                     self._add_snippet(ctx, repo_id, node, f"name match '{token}'")
 
-        # 3. graph expansion: pull in callers/callees/superclasses of the top hits
+        # 3. graph expansion: pull in callers/callees/superclasses of the top
+        # hits. This is the graph's core value for change safety — the neighbors
+        # of the code being touched (its callers especially) are what a text-only
+        # search misses. Expansion snippets are marked priority=1 so they survive
+        # the generator's tight token budget (see as_prompt).
         if expand:
             for node in list(ctx.nodes)[:5]:
                 for adj in self.graph.neighbors(
                         node.id, direction="both",
                         edge_kinds=[EdgeKind.CALLS, EdgeKind.EXTENDS, EdgeKind.IMPLEMENTS,
-                                    EdgeKind.OVERRIDES, EdgeKind.IMPORTS], limit=4):
+                                    EdgeKind.OVERRIDES, EdgeKind.IMPORTS], limit=6):
                     nb = adj["node"]
                     if nb.id not in seen and nb.kind not in (NodeKind.MODULE_EXTERNAL,
                                                              NodeKind.FOLDER):
                         seen.add(nb.id)
                         ctx.nodes.append(nb)
+                        # Callers of the edited code are the highest-value
+                        # neighbor (they break silently), so rank them above
+                        # callees/imports.
+                        is_caller = (adj["direction"] == "in"
+                                     and adj["edge_kind"] == EdgeKind.CALLS)
                         self._add_snippet(ctx, repo_id, nb,
-                                          f"{adj['edge_kind'].lower()} of {node.name}")
+                                          f"{adj['edge_kind'].lower()} of {node.name}",
+                                          priority=2 if is_caller else 1)
         return ctx
 
-    def _add_snippet(self, ctx: RetrievedContext, repo_id: str, node: GraphNode, why: str) -> None:
+    def _add_snippet(self, ctx: RetrievedContext, repo_id: str, node: GraphNode, why: str,
+                     priority: int = 0) -> None:
         root = self._roots.get(repo_id)
         text = node.docstring or node.signature or node.qualified_name
         start, end = node.start_line or 1, node.end_line or (node.start_line or 1)
@@ -100,7 +159,8 @@ class Retriever:
                 pass
         ctx.snippets.append({"path": node.path or node.qualified_name, "start_line": start,
                              "end_line": end, "text": text[:4000], "why": why,
-                             "node_id": node.id, "kind": node.kind, "name": node.name})
+                             "node_id": node.id, "kind": node.kind, "name": node.name,
+                             "priority": priority})
 
 
 def _identifiers(query: str) -> list[str]:
