@@ -9,6 +9,7 @@ render real buttons; Slack/Teams fall back to plain links).
 
 from __future__ import annotations
 
+import html as _html
 import logging
 
 import httpx
@@ -188,19 +189,36 @@ class EmailNotifier(Notifier):
             return False
 
     def notify(self, title: str, message: str, url: str = "") -> bool:
-        return self._send(title, message + (f"\n\n{url}" if url else ""))
+        text = message + (f"\n\n{url}" if url else "")
+        if not url:
+            return self._send(title, text)
+        # a plain-text-only part leaves the URL dead in most mail clients —
+        # attach an HTML alternative with a real anchor (plus the visible
+        # link for clients that strip button styling)
+        safe = _html.escape(url, quote=True)
+        label = "View report" if "/api/reports/" in url else "Open link"
+        button = ("display:inline-block;padding:10px 22px;border-radius:6px;"
+                  "color:#fff;text-decoration:none;font-weight:600;"
+                  "background:#4F46E5")
+        html = (f"<p>{_html.escape(message)}</p>"
+                f'<p><a href="{safe}" style="{button}">{label}</a></p>'
+                f'<p style="font-size:12px;color:#6b7280">If the button does '
+                f'not work, copy this link:<br>'
+                f'<a href="{safe}">{safe}</a></p>')
+        return self._send(title, text, html)
 
     def notify_approval(self, title: str, message: str, approve_url: str,
                         reject_url: str, details_url: str = "") -> bool:
         text = f"{message}\n\nApprove: {approve_url}\nReject: {reject_url}"
         button = ("display:inline-block;padding:10px 22px;border-radius:6px;"
                   "color:#fff;text-decoration:none;font-weight:600")
-        html = (f"<p>{message}</p>"
-                f'<p><a href="{approve_url}" style="{button};background:#16a34a">'
-                f'Approve</a>&nbsp;&nbsp;'
-                f'<a href="{reject_url}" style="{button};background:#dc2626">'
-                f'Reject</a></p>')
+        html = (f"<p>{_html.escape(message)}</p>"
+                f'<p><a href="{_html.escape(approve_url, quote=True)}" '
+                f'style="{button};background:#16a34a">Approve</a>&nbsp;&nbsp;'
+                f'<a href="{_html.escape(reject_url, quote=True)}" '
+                f'style="{button};background:#dc2626">Reject</a></p>')
         if details_url:
             text += f"\nDetails: {details_url}"
-            html += f'<p><a href="{details_url}">View run details</a></p>'
+            html += (f'<p><a href="{_html.escape(details_url, quote=True)}">'
+                     f'View run details</a></p>')
         return self._send(title, text, html)

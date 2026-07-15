@@ -108,6 +108,38 @@ def test_rollup_banner_surfaces_blocking_verdict():
     assert "1 high" in html and "1 low" in html
 
 
+def test_findings_show_code_excerpt_and_examined_footer():
+    run = _run_doc(context={
+        "sec": {"verdict": "concerns",
+                "findings": [{"severity": "high",
+                              "issue": "refund() trusts amount_cents",
+                              "location": "payments/processor.py:42",
+                              "recommendation": "validate",
+                              "excerpt": "41: def refund(x):\n"
+                                         "42:     charge(<x>)\n"
+                                         "43:     return True"}],
+                "tools_used": ["read_file", "read_file", "search_code"],
+                "model_used": "claude-opus-4-8"}})
+    html = render_report(run, build_trace(run, _NoUsage()))
+    assert "42:     charge(&lt;x&gt;)" in html    # excerpt rendered, escaped
+    assert "Examined via 2× read_file, 1× search_code" in html
+    assert "model claude-opus-4-8" in html
+
+
+def test_agent_that_used_no_tools_says_so():
+    run = _run_doc(context={"sec": {"verdict": "approve", "findings": [],
+                                    "tools_used": [], "model_used": "m1"}})
+    html = render_report(run, build_trace(run, _NoUsage()))
+    assert "Assessed from the provided material only" in html
+
+
+def test_long_input_values_are_truncated_in_the_header():
+    run = _run_doc(inputs={"goal": "g" * 500})
+    html = render_report(run, build_trace(run, _NoUsage()))
+    assert "g" * 200 + "…" in html
+    assert "g" * 201 not in html
+
+
 def test_rollup_ignores_findings_from_incomplete_steps():
     """Findings on a node that never completed must not inflate the headline
     tally — the banner counts only done agent steps."""

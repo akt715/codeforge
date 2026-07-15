@@ -17,6 +17,7 @@ instructions) replaces the built-in user message.
 from __future__ import annotations
 
 import logging
+import re
 
 from codeforge.llm.base import LLMProvider, available_llm_providers, create_llm
 
@@ -224,6 +225,11 @@ def _report_markdown(report: dict) -> str:
     """Human-readable markdown of a specialist report, exposed to flows as the
     `assessment` output field so transform templates render a real document."""
     parts = []
+    verdict = str(report.get("verdict", "")).strip()
+    if verdict:
+        # the bottom line leads — a mailed {{review.assessment}} must not
+        # lose block/concerns/approve to formatting
+        parts.append(f"**Verdict: {verdict.upper().replace('_', ' ')}**")
     if report.get("summary"):
         parts.append(str(report["summary"]))
     findings = report.get("findings") or []
@@ -241,11 +247,49 @@ def _report_markdown(report: dict) -> str:
             lines.append(f"{head} {f.get('issue', '')}")
             if f.get("recommendation"):
                 lines.append(f"  - Recommendation: {f['recommendation']}")
+            if f.get("excerpt"):
+                lines.append("  ```")
+                lines.extend("  " + ln for ln in str(f["excerpt"]).splitlines())
+                lines.append("  ```")
         parts.append("\n".join(lines))
     risks = [r for r in (report.get("risks") or []) if r]
     if risks:
         parts.append("## Risks\n" + "\n".join(f"- {r}" for r in risks))
     return "\n\n".join(parts)
+
+
+# a location the report can excerpt: repo-relative path + line (range's first
+# line is used). Anything else — bare file, "line 12", prose — gets no excerpt.
+_LOCATION_RE = re.compile(r"^(?P<path>[^:\s]+):(?P<line>\d+)(?:-\d+)?$")
+
+
+def _attach_excerpts(findings: list[dict], root) -> None:
+    """Best-effort code excerpt (the cited line ± 1) for findings whose
+    `location` resolves inside the repo, so a report reader can verify the
+    finding without opening the tool. Locations that don't resolve — agent
+    typo, file since deleted, prose location — simply get no excerpt; a
+    finding must never be dropped or errored over its annotation."""
+    if not root or not findings:
+        return
+    from pathlib import Path
+    base = Path(root).resolve()
+    for f in findings:
+        m = _LOCATION_RE.match(f.get("location", ""))
+        if not m:
+            continue
+        try:
+            path = (base / m.group("path")).resolve()
+            if not path.is_relative_to(base):
+                continue
+            lines = path.read_text(errors="replace").splitlines()
+        except OSError:
+            continue
+        line = int(m.group("line"))
+        if not 1 <= line <= len(lines):
+            continue
+        start, end = max(1, line - 1), min(line + 1, len(lines))
+        f["excerpt"] = "\n".join(f"{i}: {lines[i - 1][:160]}"
+                                 for i in range(start, end + 1))[:500]
 
 
 def _sanitize_findings(findings) -> list[dict]:
@@ -509,6 +553,9 @@ class SpecialistAgent:
         report.setdefault("findings", [])
         report.setdefault("risks", [])
         report["findings"] = _sanitize_findings(report["findings"])
+        if repo_id and self.retriever is not None:
+            _attach_excerpts(report["findings"],
+                             self.retriever._roots.get(repo_id))
         report["role"] = role
         report["title"] = title
         report["result"] = report["verdict"]   # flows branch on edge `when` labels

@@ -112,6 +112,24 @@ def test_report_markdown_empty_report_is_empty_string():
     assert _report_markdown({"summary": "", "findings": [], "risks": []}) == ""
 
 
+def test_report_markdown_leads_with_the_verdict():
+    """The bottom line must survive into mailed/templated assessments —
+    a report whose markdown omits block/approve is not actionable."""
+    md = _report_markdown({"summary": "Sound overall.", "verdict": "block",
+                           "findings": [], "risks": []})
+    assert md.startswith("**Verdict: BLOCK**")
+    assert "Sound overall." in md
+
+
+def test_report_markdown_renders_finding_excerpts():
+    md = _report_markdown({"verdict": "concerns", "findings": [
+        {"severity": "high", "issue": "bug", "location": "f.py:2",
+         "recommendation": "fix", "confidence": "high",
+         "excerpt": "1: a\n2: b"}], "risks": []})
+    assert "  ```" in md
+    assert "  2: b" in md
+
+
 # --- invisible-character credential corruption ------------------------------
 # A password copy-pasted from a web page can carry U+00A0 (non-breaking space)
 # and other invisible characters. smtplib's AUTH framing encodes to ascii
@@ -158,6 +176,38 @@ def test_email_notifier_reports_a_clear_diagnosis_for_a_corrupted_password(setti
     ok = n.notify("subject", "body")
     assert ok is False
     assert n.last_error   # never silent
+
+
+# --- email link rendering ----------------------------------------------------
+# notify() used to send a plain-text-only MIME part with the URL appended as
+# text — mail clients that don't auto-linkify showed a dead string instead of
+# a link. With a URL there must now be an HTML alternative with a real anchor.
+
+def _capturing_email_notifier(settings):
+    from codeforge.integrations.notifiers import EmailNotifier
+    s = settings.model_copy(update={"smtp_host": "smtp.example.com",
+                                    "smtp_to": "client@example.com"})
+    n = EmailNotifier(settings=s)
+    sent = {}
+    n._send = lambda subject, text, html="": sent.update(
+        subject=subject, text=text, html=html) or True
+    return n, sent
+
+
+def test_email_notify_with_url_sends_a_clickable_html_link(settings):
+    n, sent = _capturing_email_notifier(settings)
+    assert n.notify("Report ready", "Run finished.",
+                    url="https://cf.example/api/reports/tok1?x=1&y=2")
+    assert 'href="https://cf.example/api/reports/tok1?x=1&amp;y=2"' in sent["html"]
+    assert "View report" in sent["html"]          # report URLs get a report button
+    # the plain-text part keeps the raw URL for text-only clients
+    assert "https://cf.example/api/reports/tok1?x=1&y=2" in sent["text"]
+
+
+def test_email_notify_without_url_stays_plain_text(settings):
+    n, sent = _capturing_email_notifier(settings)
+    assert n.notify("hello", "no link here")
+    assert sent["html"] == ""
 
 
 # --- notify "Attach report link" -------------------------------------------

@@ -370,3 +370,42 @@ def test_findings_are_sanitized_to_the_contract(container):
     assert f1["issue"] == "a bare string finding"  # malformed kept, not dropped
     assert f2 == {"severity": "low", "issue": "fine", "location": "a.py:1",
                   "recommendation": "fix", "confidence": "high"}
+
+
+# --- finding excerpts --------------------------------------------------------
+# Findings located at `path:line` get the cited source (± 1 line) attached, so
+# a report reader can verify the finding without opening the tool.
+
+def test_attach_excerpts_resolves_locations_inside_the_repo(tmp_path):
+    from codeforge.agents.specialists import _attach_excerpts
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "m.py").write_text("a = 1\nb = 2\nc = 3\nd = 4\n")
+    findings = [
+        {"issue": "ok", "location": "pkg/m.py:2"},
+        {"issue": "range", "location": "pkg/m.py:3-4"},
+        {"issue": "prose", "location": "somewhere in m.py"},
+        {"issue": "escape", "location": "../secrets.txt:1"},
+        {"issue": "out of range", "location": "pkg/m.py:99"},
+        {"issue": "missing file", "location": "pkg/nope.py:1"},
+    ]
+    _attach_excerpts(findings, str(tmp_path))
+    assert findings[0]["excerpt"] == "1: a = 1\n2: b = 2\n3: c = 3"
+    assert findings[1]["excerpt"].splitlines()[0] == "2: b = 2"
+    for f in findings[2:]:                 # unresolvable → no excerpt, no error
+        assert "excerpt" not in f
+
+
+def test_specialist_findings_carry_code_excerpts(container, indexed_repo):
+    llm = ScriptedLLM([
+        '{"summary": "Found it.", "verdict": "concerns", "risks": [],'
+        ' "findings": [{"severity": "medium", "issue": "add is untyped",'
+        ' "location": "pkg/math_utils.py:4", "recommendation": "annotate",'
+        ' "confidence": "high"}]}',
+    ])
+    container.specialists.llm = llm
+    report = container.specialists.run("reviewer", "review the math utils",
+                                       repo_id=indexed_repo)
+    assert "def add(a, b):" in report["findings"][0]["excerpt"]
+    # the markdown assessment leads with the verdict and carries the excerpt
+    assert report["assessment"].startswith("**Verdict: CONCERNS**")
+    assert "def add(a, b):" in report["assessment"]

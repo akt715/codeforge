@@ -13,6 +13,7 @@ from __future__ import annotations
 import html
 import json
 import time
+from collections import Counter
 from datetime import datetime
 
 # claim marker used in signed report tokens (ApprovalTokens.sign node_id slot)
@@ -99,17 +100,27 @@ def _findings_table(findings: list) -> str:
         location = (f'<td><code style="font-size:12px">'
                     f'{_e(f.get("location", "") or "—")}</code></td>'
                     if has_location else "")
+        issue = _e(f.get("issue", ""))
+        if f.get("excerpt"):
+            # pre-wrap so one long source line can't stretch the column, but
+            # keep a readable code width — below it the whole table scrolls
+            # in its wrapper rather than wrapping code every few characters
+            issue += (f'<pre style="margin:8px 0 0;font-size:12px;'
+                      f'white-space:pre-wrap;overflow-wrap:anywhere;'
+                      f'min-width:30ch">'
+                      f'{_e(f["excerpt"])}</pre>')
         rows.append(
             f'<tr><td style="color:{color};font-weight:600;white-space:nowrap">'
             f'{_e(sev or "info")}{conf}</td>'
-            f'<td>{_e(f.get("issue", ""))}</td>{location}'
+            f'<td>{issue}</td>{location}'
             f'<td>{_e(f.get("recommendation", ""))}</td></tr>')
     if not rows:
         return ""
     loc_head = "<th>Location</th>" if has_location else ""
-    return (f'<table><thead><tr><th>Severity</th><th>Finding</th>{loc_head}'
+    return (f'<div style="overflow-x:auto">'
+            f'<table><thead><tr><th>Severity</th><th>Finding</th>{loc_head}'
             '<th>Recommendation</th></tr></thead><tbody>'
-            + "".join(rows) + "</tbody></table>")
+            + "".join(rows) + "</tbody></table></div>")
 
 
 def _node_body(node_type: str, output: dict, status: str = "done") -> str:
@@ -147,6 +158,22 @@ def _node_body(node_type: str, output: dict, status: str = "done") -> str:
             else:
                 parts.append('<p style="color:#dc2626">This review did not complete, '
                              'so no findings are available — do not read this as a pass.</p>')
+        # methodology footer: what the agent actually examined. "Approve" from
+        # an agent that read 4 files carries more weight than one that only saw
+        # the prompt — say which it was.
+        tools = [str(t) for t in (output.get("tools_used") or []) if t]
+        model = str(output.get("model_used") or "")
+        if status == "done" and (tools or model):
+            if tools:
+                counts = Counter(tools)
+                examined = "Examined via " + ", ".join(
+                    f"{n}× {t}" for t, n in counts.items())
+            else:
+                examined = "Assessed from the provided material only"
+            if model:
+                examined += f" · model {model}"
+            parts.append(f'<p class="muted" style="font-size:12px">'
+                         f'{_e(examined)}</p>')
     elif node_type == "approval":
         note = output.get("note", "")
         parts.append("<p>Approved by a human reviewer"
@@ -241,9 +268,13 @@ def render_report(run: dict, trace: dict, brand: str = "CodeForge",
     inputs = run.get("inputs") or {}
     inputs_html = ""
     if inputs:
+        # inputs can carry a whole pasted goal/ticket — show the gist, the
+        # cards below hold the real content
+        vals = {k: (s[:200] + "…" if len(s := str(v)) > 200 else s)
+                for k, v in inputs.items()}
         inputs_html = ("<p class='muted'>"
                        + " · ".join(f"<strong>{_e(k)}:</strong> {_e(v)}"
-                                    for k, v in inputs.items()) + "</p>")
+                                    for k, v in vals.items()) + "</p>")
 
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
@@ -268,14 +299,18 @@ def render_report(run: dict, trace: dict, brand: str = "CodeForge",
   .stat span {{ font-size: 12.5px; color: #6b7280; }}
   .card {{ background: #fff; border: 1px solid #e5e7eb; border-radius: 10px;
           padding: 16px 20px; margin: 12px 0; }}
-  .card-head {{ display: flex; align-items: center; gap: 12px; }}
-  .card-head h3 {{ margin: 0; font-size: 16px; flex: 1; }}
+  .card-head {{ display: flex; align-items: center; gap: 6px 12px;
+               flex-wrap: wrap; }}
+  .card-head h3 {{ margin: 0; font-size: 16px; flex: 1; min-width: 60%; }}
   .card-head .meta {{ color: #6b7280; font-size: 12.5px; }}
   table {{ border-collapse: collapse; width: 100%; margin: 10px 0; font-size: 13.5px; }}
   th, td {{ text-align: left; padding: 7px 10px; border-bottom: 1px solid #f0f0f4;
            vertical-align: top; }}
+  td {{ overflow-wrap: anywhere; }}
   th {{ color: #6b7280; font-size: 12px; text-transform: uppercase;
-       letter-spacing: .04em; }}
+       letter-spacing: .04em; white-space: nowrap; }}
+  h1, h3, p {{ overflow-wrap: anywhere; }}
+  code {{ word-break: break-all; }}
   pre {{ background: #f6f6f9; border-radius: 8px; padding: 12px; font-size: 12.5px;
         overflow-x: auto; }}
   .muted {{ color: #6b7280; font-size: 13.5px; }}
