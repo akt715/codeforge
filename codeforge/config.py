@@ -39,6 +39,7 @@ EDITABLE_BACKEND_FIELDS = frozenset({
 # Connector credentials editable from the settings/connectors UI. Hot-applied:
 # integrations are stateless REST adapters, rebuilt on change.
 EDITABLE_CONNECTOR_FIELDS = frozenset({
+    "bridge_url",       # agent-CLI connectors (claude_code/codex/copilot)
     "github_token", "gitlab_token",
     "jira_base_url", "jira_email", "jira_api_token", "linear_api_key",
     "azure_boards_org_url", "azure_boards_project", "azure_boards_pat",

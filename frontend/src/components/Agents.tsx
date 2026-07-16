@@ -9,6 +9,14 @@ import { Icon, toast } from "./ui";
 
 interface Catalog { llm_providers: string[]; llm_models: Record<string, string[]> }
 
+/* Account-login CLI backends get a friendly name; API-key providers keep
+   their id. Keep in sync with integrations/agent_clis.py. */
+const PROVIDER_LABELS: Record<string, string> = {
+  bridge: "bridge — Claude Code (account login)",
+  codex: "codex — ChatGPT login",
+  copilot: "copilot — GitHub login",
+};
+
 function AgentCard({ agent, catalog, onSaved }: {
   agent: AgentInfo; catalog: Catalog | null; onSaved: () => void;
 }) {
@@ -70,10 +78,20 @@ function AgentCard({ agent, catalog, onSaved }: {
 
       <div className="form-grid">
         <label>Provider</label>
-        <select value={provider} onChange={(e) => { setProvider(e.target.value); setProbe(null); }}>
-          <option value="">(platform default)</option>
-          {(catalog?.llm_providers ?? []).map((x) => <option key={x} value={x}>{x}</option>)}
-        </select>
+        <div>
+          <select value={provider} style={{ width: "100%" }}
+            onChange={(e) => { setProvider(e.target.value); setProbe(null); }}>
+            <option value="">(platform default)</option>
+            {(catalog?.llm_providers ?? []).map((x) =>
+              <option key={x} value={x}>{PROVIDER_LABELS[x] ?? x}</option>)}
+          </select>
+          {["bridge", "codex", "copilot"].includes(provider) && (
+            <div className="muted small" style={{ marginTop: 4 }}>
+              runs your locally logged-in CLI through the bridge — account
+              login, no API key (see Connectors → Coding agents)
+            </div>
+          )}
+        </div>
 
         <label>Model</label>
         <input value={model} onChange={(e) => setModel(e.target.value)}

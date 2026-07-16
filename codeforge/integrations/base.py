@@ -159,6 +159,7 @@ def register_cicd_provider(name: str):
 
 
 def _load_builtins() -> None:
+    import codeforge.integrations.agent_clis       # noqa: F401
     import codeforge.integrations.cicd             # noqa: F401
     import codeforge.integrations.doc_connectors   # noqa: F401
     import codeforge.integrations.git_providers    # noqa: F401

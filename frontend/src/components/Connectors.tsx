@@ -18,6 +18,8 @@ interface ProbeResult {
 }
 
 const KIND_META: Record<string, { label: string; icon: string; blurb: string }> = {
+  agents: { label: "Coding agents", icon: "cpu",
+            blurb: "account-login CLIs (Claude, ChatGPT, GitHub) — no API keys; assign per agent on the Agents page" },
   git: { label: "Git providers", icon: "github",
          blurb: "repository hosting — PRs, issues, remotes" },
   issues: { label: "Issue trackers", icon: "flag",
@@ -29,7 +31,7 @@ const KIND_META: Record<string, { label: string; icon: string; blurb: string }> 
   notify: { label: "Notifications", icon: "bell",
             blurb: "approval requests and run updates" },
 };
-const KIND_ORDER = ["git", "issues", "cicd", "docs", "notify"];
+const KIND_ORDER = ["agents", "git", "issues", "cicd", "docs", "notify"];
 
 function StatusBadge({ c }: { c: Connector }) {
   if (c.disabled) return <span className="badge red">disabled by policy</span>;

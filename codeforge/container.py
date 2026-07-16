@@ -295,6 +295,11 @@ class Container:
         self.issue_tracker = create_issue_tracker(self.settings)
         self.notifiers = create_notifiers(self.settings)
         self.doc_connectors = create_doc_connectors(self.settings)
+        if "bridge_url" in changes and self.settings.llm_provider in (
+                "bridge", "codex", "copilot"):
+            # the active LLM caches the bridge endpoint — rebuild it so the
+            # agent-CLI connectors point where the user just said
+            self.reconfigure_llm(bridge_url=self.settings.bridge_url)
         self.cicd = create_cicd_provider(self.settings)
         self.workflows.pr_manager.git_provider = self.git_provider
         save_overrides(self.settings.data_dir, changes)
@@ -316,6 +321,7 @@ class Container:
                                    self.cicd] if p}
         active |= {n.name for n in self.notifiers}
         active |= {d.name for d in self.doc_connectors}
+        active |= self._active_agent_clis()
         catalog = describe_connectors(self.settings, active)
         disabled = set(self.policies.get()["disabled_connectors"])
         for entry in catalog:
@@ -323,6 +329,22 @@ class Container:
             if entry["disabled"]:
                 entry["active"] = False
         return catalog
+
+    def _active_agent_clis(self) -> set[str]:
+        """Agent-CLI connectors currently serving LLM traffic: the platform
+        provider plus every enabled agent profile's provider override."""
+        from codeforge.agents.specialists import ROLES
+        from codeforge.integrations.agent_clis import PROVIDER_CONNECTORS
+        providers = {self.settings.llm_provider}
+        try:
+            for role in list(ROLES) + ["test"]:
+                profile = self.agent_profiles.get(role)
+                if profile.get("enabled", True) and profile.get("provider"):
+                    providers.add(profile["provider"])
+        except Exception:  # profiles store unavailable — platform default only
+            pass
+        return {PROVIDER_CONNECTORS[p] for p in providers
+                if p in PROVIDER_CONNECTORS}
 
     def set_pending_backend_overrides(self, **changes) -> dict:
         """Persist storage-backend edits. These own live DB state and cannot be
