@@ -316,6 +316,67 @@ def test_specialist_reads_file_through_the_tool_loop(container, indexed_repo):
     assert "'str' object" not in tool_result
 
 
+def test_specialist_turn_budget_node_beats_profile_beats_default(container, indexed_repo):
+    """The investigation-turn budget resolves node config > agent profile >
+    platform default, and the prompt advertises the budget that is enforced."""
+    from codeforge.agents.specialists import DEFAULT_MAX_STEPS
+    final = ('{"summary": "ok", "verdict": "approve", "findings": [],'
+             ' "risks": []}')
+
+    llm = ScriptedLLM([final])
+    container.specialists.llm = llm
+    container.specialists.run("reviewer", "s", repo_id=indexed_repo)
+    assert f"at most {DEFAULT_MAX_STEPS} tool calls" in llm.calls[0]["system"]
+
+    container.agent_profiles.set("reviewer", max_steps=12)
+    llm = ScriptedLLM([final])
+    container.specialists.llm = llm
+    container.specialists.run("reviewer", "s", repo_id=indexed_repo)
+    assert "at most 12 tool calls" in llm.calls[0]["system"]
+
+    llm = ScriptedLLM([final])
+    container.specialists.llm = llm
+    container.specialists.run("reviewer", "s", repo_id=indexed_repo, max_steps=3)
+    assert "at most 3 tool calls" in llm.calls[0]["system"]
+
+    # absurd values clamp to the cap instead of running away
+    llm = ScriptedLLM([final])
+    container.specialists.llm = llm
+    container.specialists.run("reviewer", "s", repo_id=indexed_repo, max_steps=999)
+    assert "at most 32 tool calls" in llm.calls[0]["system"]
+
+
+def test_specialist_turn_budget_exhaustion_still_yields_a_report(container, indexed_repo):
+    """A model that keeps calling tools past the budget gets the final-report
+    demand — the run ends with a report, never a dangling tool call."""
+    container.agent_profiles.set("reviewer", max_steps=1)
+    llm = ScriptedLLM([
+        '{"tool": "search_code", "args": {"query": "a"}}',
+        '{"tool": "search_code", "args": {"query": "b"}}',
+        '{"summary": "forced", "verdict": "approve", "findings": [], "risks": []}',
+    ])
+    container.specialists.llm = llm
+    report = container.specialists.run("reviewer", "s", repo_id=indexed_repo)
+    assert report["summary"] == "forced"
+    assert "at most 1 tool calls" in llm.calls[0]["system"]
+
+
+def test_agents_api_max_steps_roundtrip_and_bounds(client):
+    updated = client.put("/api/agents/reviewer", json={"max_steps": 12})
+    assert updated.status_code == 200
+    assert updated.json()["max_steps"] == 12
+    assert client.put("/api/agents/reviewer",
+                      json={"max_steps": 99}).status_code == 422
+
+
+def test_specialist_node_offers_investigation_turns_field():
+    from codeforge.flows.nodes import describe_node_types
+    types = {t["type"]: t for t in describe_node_types()}
+    fields = {f["name"]: f for f in types["agent.architect"]["fields"]}
+    assert fields["max_steps"]["advanced"]
+    assert "turns" in fields["max_steps"]["label"].lower()
+
+
 def test_specialist_without_repo_gets_no_code_tools(container):
     llm = ScriptedLLM([
         '{"summary": "No repo attached.", "verdict": "concerns",'

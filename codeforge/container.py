@@ -151,7 +151,8 @@ class Container:
                                            knowledge=self.knowledge,
                                            settings=self.settings,
                                            profiles=self.agent_profiles,
-                                           usage=self.usage)
+                                           usage=self.usage,
+                                           cache=self.storage.store("cache"))
         self.test_agent = TestAgent(
             get_llm=lambda ov=None: self.specialists.provider_for("test", ov),
             retriever=self.retriever, executor=self.executor,

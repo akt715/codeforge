@@ -85,16 +85,28 @@ def build_repo_map(graph: GraphStore, repo_id: str, depth: int = 2) -> dict:
         if f.language:
             pkg_langs[pkg][f.language] += 1
 
-    # one pass over every edge in the repo. Test code is aggregated separately:
-    # `tests -> prod` reference counts dominate a mixed matrix (they were the
-    # top rows on every real repo tried) and say nothing about the production
-    # architecture an architect must judge.
+    # Every edge in the repo, in two passes. Test code is aggregated
+    # separately: `tests -> prod` reference counts dominate a mixed matrix
+    # (they were the top rows on every real repo tried) and say nothing about
+    # the production architecture an architect must judge.
+    #
+    # Cross-package corroboration: CALLS/EXTENDS/... edges are resolved by
+    # qualified-name SUFFIX matching (GraphLinker.global_pass), so a bare
+    # `.uuid` call can land on any same-named symbol anywhere in the repo —
+    # on large repos this INVENTED cross-package dependencies (and cycles)
+    # that grep could prove had zero real import behind them. IMPORTS edges
+    # come from actual import statements, so a cross-package reference only
+    # counts when at least one import exists between the two packages;
+    # uncorroborated ones are dropped and reported in `coverage`.
     matrix: Counter = Counter()          # prod (src_pkg, dst_pkg) -> deps
     test_matrix: Counter = Counter()     # edges whose source is test code
     file_graph: Counter = Counter()      # prod file -> prod file, for PageRank
     file_fan_in: Counter = Counter()
     edges_seen = 0
     dep_edges = 0
+    phantom_dropped = 0
+    buffered: list[tuple[str, str, str, str, str]] = []
+    import_pairs: set[tuple[str, str]] = set()
     for kind, src_path, dst_path in graph.iter_edge_paths(repo_id):
         edges_seen += 1
         if kind not in DEP_KINDS or not src_path or not dst_path:
@@ -103,9 +115,18 @@ def build_repo_map(graph: GraphStore, repo_id: str, depth: int = 2) -> dict:
         if src_path == dst_path:
             continue
         sp, dp = _package(src_path, depth), _package(dst_path, depth)
+        if kind == EdgeKind.IMPORTS and sp != dp:
+            import_pairs.add((sp, dp))
+        buffered.append((kind, src_path, dst_path, sp, dp))
+
+    for kind, src_path, dst_path, sp, dp in buffered:
         if _is_test(src_path) or _is_test(dst_path):
             if sp != dp:
                 test_matrix[(sp, dp)] += 1
+            continue
+        if sp != dp and kind != EdgeKind.IMPORTS \
+                and (sp, dp) not in import_pairs:
+            phantom_dropped += 1        # name collision, not a dependency
             continue
         file_fan_in[dst_path] += 1
         file_graph[(src_path, dst_path)] += 1
@@ -131,7 +152,8 @@ def build_repo_map(graph: GraphStore, repo_id: str, depth: int = 2) -> dict:
         "repo_id": repo_id,
         "depth": depth,
         "coverage": {"files": len(files), "edges_scanned": edges_seen,
-                     "dependency_edges": dep_edges},
+                     "dependency_edges": dep_edges,
+                     "uncorroborated_dropped": phantom_dropped},
         "packages": [
             {"package": p, "files": pkg_files[p], "loc": pkg_loc[p],
              "languages": dict(pkg_langs[p].most_common(3)),
@@ -211,10 +233,14 @@ def render_repo_map(m: dict, max_chars: int = 7000) -> str:
     """Compact markdown for prompts. Sections are emitted in importance order
     and the tail sections are dropped first if the budget bites."""
     cov = m["coverage"]
+    dropped = cov.get("uncorroborated_dropped", 0)
     sections: list[str] = [
         f"# Repository architecture map (depth {m['depth']})\n"
         f"Coverage: ALL {cov['files']} indexed files · {cov['edges_scanned']} edges scanned "
-        f"({cov['dependency_edges']} dependency edges aggregated)."]
+        f"({cov['dependency_edges']} dependency edges aggregated"
+        + (f"; {dropped} name-collision refs dropped — no import between the "
+           f"packages backs them" if dropped else "")
+        + ")."]
 
     rows = [f"| {p['package']} | {p['files']} | {p['loc']:,} | "
             f"{', '.join(p['languages']) or '—'} |"

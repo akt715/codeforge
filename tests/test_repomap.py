@@ -37,7 +37,9 @@ def store(settings):
 @pytest.fixture
 def seeded(store):
     """Two packages with a mutual dependency (cycle) plus a leaf package:
-    app/core/a.py <-> app/api/b.py, and lib/util/c.py used by app/core."""
+    app/core/a.py <-> app/api/b.py (calls backed by imports, as in real
+    code — uncorroborated cross-package refs are dropped as name-collision
+    phantoms), and lib/util/c.py imported by app/core."""
     fa, fb, fc = (_file("app/core/a.py", 300), _file("app/api/b.py", 200),
                   _file("lib/util/c.py", 50))
     a, b, cfn = (_fn("core.alpha", "app/core/a.py"),
@@ -52,6 +54,8 @@ def seeded(store):
         # cross-package dependencies
         GraphEdge(a.id, b.id, EdgeKind.CALLS, REPO, path="app/core/a.py"),
         GraphEdge(b.id, a.id, EdgeKind.CALLS, REPO, path="app/api/b.py"),
+        GraphEdge(fa.id, fb.id, EdgeKind.IMPORTS, REPO, path="app/core/a.py"),
+        GraphEdge(fb.id, fa.id, EdgeKind.IMPORTS, REPO, path="app/api/b.py"),
         GraphEdge(a.id, cfn.id, EdgeKind.IMPORTS, REPO, path="app/core/a.py"),
     ])
     return store
@@ -60,8 +64,9 @@ def seeded(store):
 def test_coverage_counts_every_file_and_edge(seeded):
     m = build_repo_map(seeded, REPO)
     assert m["coverage"]["files"] == 3
-    assert m["coverage"]["edges_scanned"] == 6      # 3 structural + 3 dep
-    assert m["coverage"]["dependency_edges"] == 3   # structural excluded
+    assert m["coverage"]["edges_scanned"] == 8      # 3 structural + 5 dep
+    assert m["coverage"]["dependency_edges"] == 5   # structural excluded
+    assert m["coverage"]["uncorroborated_dropped"] == 0
 
 
 def test_packages_aggregate_files_and_loc(seeded):
@@ -75,9 +80,29 @@ def test_packages_aggregate_files_and_loc(seeded):
 def test_cross_package_dependency_matrix(seeded):
     m = build_repo_map(seeded, REPO)
     deps = {(d["from"], d["to"]): d["count"] for d in m["dependencies"]}
-    assert deps[("app/core", "app/api")] == 1
-    assert deps[("app/api", "app/core")] == 1
+    assert deps[("app/core", "app/api")] == 2       # call + its import
+    assert deps[("app/api", "app/core")] == 2
     assert deps[("app/core", "lib/util")] == 1
+
+
+def test_name_collision_refs_without_imports_are_dropped(store):
+    """CALLS edges are resolved by qualified-name suffix matching, so a bare
+    `.uuid` call can land on any same-named symbol in another package. With
+    no import anywhere between the two packages such a ref is a phantom: it
+    must not create a dependency row, a cycle, or hotspot fan-in — and the
+    drop is reported so the digest stays honest about its coverage."""
+    fa, fe = _file("app/core/a.py"), _file("enterprise/gh/view.py")
+    a, u = (_fn("core.alpha", "app/core/a.py"),
+            _fn("view.uuid", "enterprise/gh/view.py"))
+    store.upsert_nodes([fa, fe, a, u])
+    store.upsert_edges([
+        GraphEdge(a.id, u.id, EdgeKind.CALLS, REPO, path="app/core/a.py")])
+    m = build_repo_map(store, REPO)
+    assert m["dependencies"] == []
+    assert m["package_cycles"] == []
+    assert m["coverage"]["uncorroborated_dropped"] == 1
+    assert all(h["fan_in"] == 0 for h in m["hotspots"])
+    assert "name-collision refs dropped" in render_repo_map(m)
 
 
 def test_mutual_dependency_reported_as_cycle(seeded):

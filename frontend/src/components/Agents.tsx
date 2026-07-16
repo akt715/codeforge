@@ -17,12 +17,16 @@ function AgentCard({ agent, catalog, onSaved }: {
   const [model, setModel] = useState(p.model);
   const [maxTokens, setMaxTokens] = useState(p.max_tokens ? String(p.max_tokens) : "");
   const [extraFocus, setExtraFocus] = useState(p.extra_focus);
+  const [maxSteps, setMaxSteps] = useState(p.max_steps ? String(p.max_steps) : "");
   const [busy, setBusy] = useState<"" | "save" | "test">("");
   const [probe, setProbe] = useState<AgentProbe | null>(null);
+  // the test agent runs suites, not an investigation tool loop — no turns knob
+  const hasTurns = agent.role !== "test";
 
   const dirty = provider !== p.provider || model !== p.model
     || extraFocus !== p.extra_focus
-    || (maxTokens ? Number(maxTokens) : 0) !== p.max_tokens;
+    || (maxTokens ? Number(maxTokens) : 0) !== p.max_tokens
+    || (maxSteps ? Number(maxSteps) : 0) !== (p.max_steps || 0);
   const custom = p.provider || p.model;
 
   const save = async (changes?: Record<string, unknown>) => {
@@ -31,6 +35,7 @@ function AgentCard({ agent, catalog, onSaved }: {
       await api.put(`/api/agents/${agent.role}`, changes ?? {
         provider, model, max_tokens: maxTokens ? Number(maxTokens) : 0,
         extra_focus: extraFocus,
+        ...(hasTurns ? { max_steps: maxSteps ? Math.min(Number(maxSteps), 32) : 0 } : {}),
       });
       toast(`${agent.title} updated`, "success");
       onSaved();
@@ -82,6 +87,13 @@ function AgentCard({ agent, catalog, onSaved }: {
         <label>Max tokens</label>
         <input value={maxTokens} onChange={(e) => setMaxTokens(e.target.value.replace(/\D/g, ""))}
           placeholder="2000" />
+
+        {hasTurns && (<>
+          <label title="Tool calls the agent may spend investigating the repository before its final report. Raise it for deeper coverage of large repos; costs more LLM calls.">
+            Investigation turns</label>
+          <input value={maxSteps} onChange={(e) => setMaxSteps(e.target.value.replace(/\D/g, ""))}
+            placeholder="6 (max 32)" />
+        </>)}
 
         <label>Extra focus</label>
         <input value={extraFocus} onChange={(e) => setExtraFocus(e.target.value)}

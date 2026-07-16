@@ -241,6 +241,7 @@ class AgentProfileUpdate(BaseModel):
     temperature: float | None = Field(None, ge=0, le=2)
     enabled: bool | None = None
     extra_focus: str | None = None
+    max_steps: int | None = Field(None, ge=0, le=32)  # 0 = platform default
 
 
 class ApiKeyCreate(BaseModel):

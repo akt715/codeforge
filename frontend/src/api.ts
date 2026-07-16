@@ -273,6 +273,7 @@ export interface OrgOverviewData {
 export interface AgentProfile {
   role: string; provider: string; model: string; max_tokens: number;
   temperature: number | null; enabled: boolean; extra_focus: string;
+  max_steps: number;
 }
 
 export interface AgentInfo {

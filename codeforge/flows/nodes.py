@@ -894,6 +894,21 @@ def _make_specialist(role: str, title: str, focus: str):
                help="lets the agent investigate the code with its tools "
                     "(search/read/graph) — blank uses start.repo_id or the "
                     "repo in the flow's Context section"),
+         field("max_steps", "Investigation turns", "number", advanced=True,
+               help="tool calls the agent may spend investigating before its "
+                    "final report — raise for broader repo coverage; blank "
+                    "inherits the agent profile (default 6, max 32)"),
+         field("coverage", "Coverage", "select", default="focused",
+               options=["focused", "sweep"], advanced=True,
+               help="focused: one bounded pass — fast, samples the repo | "
+                    "sweep: partition EVERY indexed file into package units, "
+                    "assess each unit, merge with a verifiable coverage "
+                    "ledger; costs one pass per unit, unchanged units replay "
+                    "from cache on re-runs"),
+         field("max_units", "Sweep unit cap", "number", advanced=True,
+               show_when={"coverage": "sweep"},
+               help="assess at most this many units (production packages "
+                    "first, biggest first) — blank sweeps everything"),
          *_llm_override_fields()),
         agent=_agent_card(role, title, focus, ROLE_TOOLS.get(role, ()),
                           SPECIALIST_SYSTEM.format(
@@ -903,11 +918,20 @@ def _make_specialist(role: str, title: str, focus: str):
     @node(spec)
     def _specialist(config, ctx, svc, node_def, _role=role):
         repo_ref = _node_repo_ref_optional(config, ctx)
-        return svc.specialists.run(_role, str(config["subject"]),
-                                   context=str(config.get("context", "")),
-                                   instructions=str(config.get("instructions", "")),
-                                   llm_overrides=_overrides(config),
-                                   repo_id=_repo_id(svc, repo_ref) if repo_ref else "")
+        repo_id = _repo_id(svc, repo_ref) if repo_ref else ""
+        kwargs = dict(context=str(config.get("context", "")),
+                      instructions=str(config.get("instructions", "")),
+                      llm_overrides=_overrides(config), repo_id=repo_id,
+                      max_steps=int(config.get("max_steps") or 0))
+        if str(config.get("coverage") or "focused") == "sweep":
+            if not repo_id:
+                raise RuntimeError(
+                    "sweep coverage needs a repository — set the node's "
+                    "Repository field or add a repo to the flow's Context")
+            return svc.specialists.run_sweep(
+                _role, str(config["subject"]),
+                max_units=int(config.get("max_units") or 0), **kwargs)
+        return svc.specialists.run(_role, str(config["subject"]), **kwargs)
     return _specialist
 
 

@@ -215,7 +215,12 @@ findings and risks empty, and state in "summary" why it is out of scope."""
 
 # profile fields the API may set, with validators
 PROFILE_FIELDS = ("provider", "model", "max_tokens", "temperature",
-                  "enabled", "extra_focus")
+                  "enabled", "extra_focus", "max_steps")
+
+# investigation-turn budget: how many tool calls a specialist may spend before
+# its final report. 0 anywhere means "inherit" (node > profile > default).
+DEFAULT_MAX_STEPS = 6
+MAX_STEPS_CAP = 32
 
 _SEVERITIES = ("high", "medium", "low")
 _CONFIDENCES = ("high", "medium", "low")
@@ -255,6 +260,20 @@ def _report_markdown(report: dict) -> str:
     risks = [r for r in (report.get("risks") or []) if r]
     if risks:
         parts.append("## Risks\n" + "\n".join(f"- {r}" for r in risks))
+    cov = report.get("coverage")
+    if isinstance(cov, dict) and cov.get("mode") == "sweep":
+        lines = [f"Swept {cov['units']} of {cov['units_total']} units — "
+                 f"examined {cov['files_examined']} of {cov['files_total']} "
+                 f"files in scope"
+                 + (f" ({cov['units_cached']} units served from cache)"
+                    if cov.get("units_cached") else "")
+                 + (f"; {cov['units_failed']} unit(s) FAILED"
+                    if cov.get("units_failed") else "") + "."]
+        lines += [f"- `{d['unit']}` — {d['verdict']}, {d['findings']} findings, "
+                  f"{d['examined']}/{d['files']} files examined"
+                  + (" _(cached)_" if d.get("cached") else "")
+                  for d in cov.get("detail", [])[:20]]
+        parts.append("## Coverage\n" + "\n".join(lines))
     return "\n\n".join(parts)
 
 
@@ -363,7 +382,8 @@ class AgentProfiles:
                 "max_tokens": doc.get("max_tokens", 0),
                 "temperature": doc.get("temperature", None),
                 "enabled": doc.get("enabled", True),
-                "extra_focus": doc.get("extra_focus", "")}
+                "extra_focus": doc.get("extra_focus", ""),
+                "max_steps": doc.get("max_steps", 0)}
 
     def set(self, role: str, **changes) -> dict:
         unknown = set(changes) - set(PROFILE_FIELDS)
@@ -383,7 +403,7 @@ class AgentProfiles:
 class SpecialistAgent:
     def __init__(self, llm: LLMProvider, prompts=None, settings=None,
                  profiles=None, usage=None, retriever=None, graph=None,
-                 knowledge=None):
+                 knowledge=None, cache=None):
         self.llm = llm            # kept current by the container on hot-swap
         self.prompts = prompts    # optional PromptLibrary for per-role overrides
         self.settings = settings  # base Settings for per-agent provider builds
@@ -392,6 +412,7 @@ class SpecialistAgent:
         self.retriever = retriever  # code search + file reads for tool calls
         self.graph = graph          # code-graph traversal for tool calls
         self.knowledge = knowledge  # KB search for tool calls
+        self.cache = cache          # optional CacheStore — sweep unit reports
         self._provider_cache: dict[tuple, LLMProvider] = {}
 
     # ---------------- LLM routing ---------------------------------------
@@ -440,7 +461,11 @@ class SpecialistAgent:
                     tools.append(name)
         return tools
 
-    def _run_tool(self, repo_id: str, call: dict) -> str:
+    def _run_tool(self, repo_id: str, call: dict,
+                  examined: set[str] | None = None) -> str:
+        """Execute one tool call. `examined` (when given) collects the repo
+        files whose CONTENT the call actually surfaced — the coverage ledger
+        a sweep reports; structural tools (neighbors/repo_map) don't count."""
         import json as _json
         args = call.get("args") or {}
         try:
@@ -451,6 +476,8 @@ class SpecialistAgent:
                 return render_repo_map(m, max_chars=6000)
             if call["tool"] == "search_code":
                 ctx = self.retriever.retrieve(repo_id, str(args.get("query", "")), k=6)
+                if examined is not None:
+                    examined.update(ctx.file_list())
                 return ctx.as_prompt(max_chars=6000)
             if call["tool"] == "read_file":
                 from pathlib import Path
@@ -462,6 +489,8 @@ class SpecialistAgent:
                 if not path.is_relative_to(root):
                     return "error: path escapes the repository"
                 lines = path.read_text(errors="replace").splitlines()
+                if examined is not None:
+                    examined.add(str(args.get("path", "")))
                 start, end = int(args.get("start", 1)), int(args.get("end", 200))
                 return "\n".join(f"{i+1}: {l}" for i, l in
                                  enumerate(lines[start-1:end], start-1))
@@ -487,7 +516,7 @@ class SpecialistAgent:
     # ---------------- execution ------------------------------------------
     def run(self, role: str, subject: str, context: str = "",
             instructions: str = "", llm_overrides: dict | None = None,
-            repo_id: str = "") -> dict:
+            repo_id: str = "", max_steps: int = 0) -> dict:
         if role not in ROLES:
             raise ValueError(f"unknown specialist role {role!r}; known: {sorted(ROLES)}")
         profile = self.profiles.get(role) if self.profiles else {}
@@ -504,8 +533,12 @@ class SpecialistAgent:
 
         tools = self._available_tools(role, repo_id)
         tools_used: list[str] = []
+        examined: set[str] = set()   # repo files whose content the run saw
         if tools:
-            max_steps = 6
+            # turn budget: node config > agent profile > platform default
+            max_steps = int(max_steps or profile.get("max_steps")
+                            or DEFAULT_MAX_STEPS)
+            max_steps = max(1, min(max_steps, MAX_STEPS_CAP))
             system += SPECIALIST_TOOLS.format(
                 tools="\n".join(TOOL_HELP[t] for t in tools), max_steps=max_steps)
             messages = [{"role": "user", "content": user}]
@@ -521,7 +554,7 @@ class SpecialistAgent:
                 if isinstance(parsed, dict) and parsed.get("tool") in tools \
                         and "verdict" not in parsed:
                     tools_used.append(parsed["tool"])
-                    result = self._run_tool(repo_id, parsed)
+                    result = self._run_tool(repo_id, parsed, examined=examined)
                     messages = messages + [
                         {"role": "assistant", "content": text[:2000]},
                         {"role": "user",
@@ -561,12 +594,20 @@ class SpecialistAgent:
         report["result"] = report["verdict"]   # flows branch on edge `when` labels
         report["model_used"] = getattr(llm, "model", "") or getattr(llm, "name", "")
         report["tools_used"] = tools_used
+        report["examined_files"] = sorted(examined)
         # Preformatted markdown of the whole report. Transform/report templates
         # reference scalar fields ({{review.assessment}} is what chat-authored
         # flows reach for); without this the only renderable keys were summary
         # and verdict, and findings/risks (lists) stringified as Python reprs.
         report["assessment"] = _report_markdown(report)
         return report
+
+    def run_sweep(self, role: str, subject: str, **kwargs) -> dict:
+        """Whole-repo coverage: partition the repository into package units,
+        run this specialist over every unit, merge into one report with a
+        verifiable `coverage` block. See agents/sweep.py (ADR 0009)."""
+        from codeforge.agents.sweep import run_sweep
+        return run_sweep(self, role, subject, **kwargs)
 
     def _user_message(self, role: str, subject: str, context: str,
                       instructions: str) -> str:
