@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+*.egg-info/
+.pytest_cache/
+build/
+
+# Node
+node_modules/
+
+# Build artifacts — rebuilt by scripts/build_package.sh
+frontend/dist/
+codeforge/ui/
+dist/
+
+# Runtime data (local DB, approval secret, settings overrides)
+/data/
+
+# OS / editor
+.DS_Store
