@@ -67,11 +67,13 @@ export default function Chat({ repo, onOpenStudio }: {
   // Per-repo memory of the last conversation the user had open, so closing and
   // reopening the app (or switching repos and back) resumes where they left
   // off instead of starting blank. The full transcript lives in the DB; this
-  // only remembers *which* conversation to reload.
-  const lastKey = repo ? `cf-chat-last-${repo.id}` : "";
+  // only remembers *which* conversation to reload. Chat works without a repo
+  // too (general questions, knowledge base, connectors, flow authoring) — that
+  // mode gets its own slot.
+  const lastKey = repo ? `cf-chat-last-${repo.id}` : "cf-chat-last-global";
 
-  const refreshHistory = (rid: string) =>
-    api.get<ConvoMeta[]>(`/api/conversations?repo_id=${rid}`)
+  const refreshHistory = (rid?: string) =>
+    api.get<ConvoMeta[]>(rid ? `/api/conversations?repo_id=${rid}` : "/api/conversations")
       .then(setHistory).catch(() => setHistory([]));
 
   // Load a past conversation's transcript + its flow/pending cards so a resumed
@@ -88,7 +90,7 @@ export default function Chat({ repo, onOpenStudio }: {
       // A bogus/deleted id returns [] with HTTP 200 (not a 404), so treat an
       // empty auto-resume as a stale pointer and fall back to a fresh chat.
       if (shown.length === 0 && fromMemory) {
-        if (repo) localStorage.removeItem(lastKey);
+        localStorage.removeItem(lastKey);
         setConvoId(""); setMessages([]);
         return;
       }
@@ -96,12 +98,12 @@ export default function Chat({ repo, onOpenStudio }: {
       setConvoId(cid);
       setSaved(new Set());
       setFlowCards([]); setPendingCards([]);
-      if (repo) localStorage.setItem(lastKey, cid);
+      localStorage.setItem(lastKey, cid);
       // rebuild cards from the persisted event stream for this conversation
       await Promise.all([syncFlowCards(cid), syncPendingCards(cid)]);
     } catch {
       // network/other error on a remembered id — clear it and start fresh
-      if (repo && fromMemory) localStorage.removeItem(lastKey);
+      if (fromMemory) localStorage.removeItem(lastKey);
       setConvoId(""); setMessages([]);
     } finally {
       setLoadingConvo(false);
@@ -249,11 +251,10 @@ export default function Chat({ repo, onOpenStudio }: {
   // resume the last-open conversation from the DB if one is remembered. This is
   // what makes chats survive an app restart — nothing is kept only in memory.
   useEffect(() => {
-    if (!repo) return;
     setConvoId(""); setMessages([]); setSaved(new Set());
     setFlowCards([]); setPendingCards([]);
-    refreshHistory(repo.id);
-    const last = localStorage.getItem(`cf-chat-last-${repo.id}`);
+    refreshHistory(repo?.id);
+    const last = localStorage.getItem(lastKey);
     if (last) loadConversation(last, true);
   }, [repo?.id]);
 
@@ -275,7 +276,7 @@ export default function Chat({ repo, onOpenStudio }: {
   }, [busy, convoId]);
 
   const send = async () => {
-    if (!text.trim() || !repo) return;
+    if (!text.trim()) return;
     const userText = text;
     setText("");
     setMessages((m) => [...m, { role: "user", content: userText }]);
@@ -285,11 +286,11 @@ export default function Chat({ repo, onOpenStudio }: {
     try {
       if (!cid) {
         const convo = await api.post<{ id: string }>("/api/conversations",
-          { repo_id: repo.id, title: userText.slice(0, 60) });
+          { repo_id: repo?.id ?? null, title: userText.slice(0, 60) });
         cid = convo.id;
         setConvoId(cid);
         localStorage.setItem(lastKey, cid);   // resume this one next time
-        refreshHistory(repo.id);
+        refreshHistory(repo?.id);
       }
       let started = false;
       let error = "";
@@ -325,12 +326,10 @@ export default function Chat({ repo, onOpenStudio }: {
     }
   };
 
-  if (!repo) return <div className="muted">Add a repository first.</div>;
-
   return (
     <div>
       <div className="row spread" style={{ alignItems: "center" }}>
-        <h1 style={{ margin: 0 }}>Agent Chat — {repo.name}</h1>
+        <h1 style={{ margin: 0 }}>Agent Chat{repo ? ` — ${repo.name}` : ""}</h1>
         {history.length > 0 && (
           // Resume any past conversation for this repo. They persist in the DB,
           // so this list survives restarts; picking one reloads its transcript.
@@ -340,7 +339,7 @@ export default function Chat({ repo, onOpenStudio }: {
             onChange={(e) => e.target.value
               ? loadConversation(e.target.value)
               : (setConvoId(""), setMessages([]), setFlowCards([]),
-                 setPendingCards([]), repo && localStorage.removeItem(lastKey))}>
+                 setPendingCards([]), localStorage.removeItem(lastKey))}>
             <option value="">＋ New conversation</option>
             {history.map((h) => (
               <option key={h.id} value={h.id}>
@@ -355,8 +354,9 @@ export default function Chat({ repo, onOpenStudio }: {
         <div className="chat-messages">
           {loadingConvo && <div className="muted">Loading conversation…</div>}
           {!loadingConvo && messages.length === 0 && (
-            <div className="muted">Ask anything about the codebase — the agent retrieves
-              relevant code via vector + graph search before answering.</div>
+            <div className="muted">{repo
+              ? "Ask anything about the codebase — the agent retrieves relevant code via vector + graph search before answering."
+              : "Ask anything — knowledge base, connectors, workflow authoring. Select a repository above to also ground answers in its code."}</div>
           )}
           {messages.map((m, i) => (
             <div key={i}>

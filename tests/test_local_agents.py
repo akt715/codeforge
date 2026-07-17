@@ -86,7 +86,8 @@ def _fake_cli(tmp_path, monkeypatch, events: list[dict]) -> str:
         "prompt = sys.stdin.read()\n"
         "with open(os.environ['FAKE_CLI_RECORD'], 'w') as f:\n"
         "    json.dump({'argv': sys.argv[1:], 'cwd': os.getcwd(),"
-        " 'prompt': prompt}, f)\n"
+        " 'prompt': prompt,"
+        " 'oauth_token': os.environ.get('CLAUDE_CODE_OAUTH_TOKEN')}, f)\n"
         f"{lines}\n")
     script.chmod(script.stat().st_mode | stat.S_IEXEC)
     monkeypatch.setattr(llm_providers.ClaudeLocalProvider, "_find_binary",
@@ -145,6 +146,23 @@ def test_claude_local_respects_configured_model(tmp_path, monkeypatch):
     provider.complete("", [{"role": "user", "content": "hi"}])
     argv = json.loads(open(record_path).read())["argv"]
     assert argv[argv.index("--model") + 1] == "claude-sonnet-5"
+
+
+def test_claude_local_injects_oauth_token_from_settings(tmp_path, monkeypatch):
+    record_path = _fake_cli(tmp_path, monkeypatch, [
+        _delta("ok"), {"type": "result", "is_error": False, "result": "ok"},
+    ])
+    provider = llm_providers.ClaudeLocalProvider(settings=SimpleNamespace(
+        llm_model="", claude_oauth_token="sk-ant-oat01-SETTINGS"))
+    provider.complete("", [{"role": "user", "content": "hi"}])
+    rec = json.loads(open(record_path).read())
+    assert rec["oauth_token"] == "sk-ant-oat01-SETTINGS"
+
+    # and without a token, the variable is simply not set by us
+    provider = llm_providers.ClaudeLocalProvider(settings=None)
+    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+    provider.complete("", [{"role": "user", "content": "hi"}])
+    assert json.loads(open(record_path).read())["oauth_token"] is None
 
 
 def test_claude_local_missing_binary_raises_with_login_hint(monkeypatch):

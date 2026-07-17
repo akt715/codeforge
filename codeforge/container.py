@@ -77,6 +77,8 @@ class Container:
         self.embedder = create_embedder(self.settings)
         self.usage = UsageTracker()
         self.llm = TrackedLLM(create_llm(self.settings), self.usage)
+        from codeforge.integrations.cli_login import CliLoginManager
+        self.cli_login = CliLoginManager(on_claude_token=self._store_claude_token)
 
         self.pipeline = PipelineService(self.settings, self.db, self.graph,
                                         self.vectors, self.embedder, self.bus)
@@ -277,6 +279,17 @@ class Container:
     def branding(self) -> dict:
         return {"name": self.settings.brand_name or "CodeForge",
                 "accent": self.settings.brand_accent or ""}
+
+    def _store_claude_token(self, token: str) -> None:
+        """Persist the OAuth token minted by the in-product `claude
+        setup-token` sign-in and hot-apply it to the active provider, so the
+        very next claude_local turn authenticates with it."""
+        self.settings = self.settings.model_copy(
+            update={"claude_oauth_token": token})
+        self.storage.settings = self.settings
+        save_overrides(self.settings.data_dir, {"claude_oauth_token": token})
+        if self.settings.llm_provider == "claude_local":
+            self.reconfigure_llm(llm_provider="claude_local")
 
     def reconfigure_connectors(self, **changes) -> dict:
         """Apply connector credentials at runtime and persist them. Integrations

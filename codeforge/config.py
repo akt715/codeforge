@@ -40,6 +40,7 @@ EDITABLE_BACKEND_FIELDS = frozenset({
 # integrations are stateless REST adapters, rebuilt on change.
 EDITABLE_CONNECTOR_FIELDS = frozenset({
     "bridge_url",       # agent-CLI connectors (claude_code/codex/copilot)
+    "claude_oauth_token",  # minted by the in-product `claude setup-token` flow
     "github_token", "gitlab_token",
     "jira_base_url", "jira_email", "jira_api_token", "linear_api_key",
     "azure_boards_org_url", "azure_boards_project", "azure_boards_pat",
@@ -64,6 +65,7 @@ EDITABLE_FIELDS = (EDITABLE_LLM_FIELDS | EDITABLE_BACKEND_FIELDS
 
 # Never echoed back over the API — only their presence (a boolean) is exposed.
 SECRET_FIELDS = frozenset({
+    "claude_oauth_token",
     "anthropic_api_key", "openai_api_key", "gemini_api_key", "neo4j_password",
     "github_token", "gitlab_token", "jira_api_token", "linear_api_key",
     "azure_boards_pat", "servicenow_password", "jenkins_api_token",
@@ -113,6 +115,10 @@ class Settings(BaseSettings):
     anthropic_api_key: str = ""
     gemini_api_key: str = ""
     bridge_url: str = "http://localhost:3998"   # VS Code Claude Bridge (no API key)
+    # Long-lived Claude Code OAuth token minted by the in-product sign-in
+    # (`claude setup-token`); injected as CLAUDE_CODE_OAUTH_TOKEN into
+    # claude_local turns so agents work without a terminal-side `claude login`.
+    claude_oauth_token: str = ""
     ollama_url: str = "http://localhost:11434"  # local Ollama server (no API key)
 
     # --- ingestion -----------------------------------------------------

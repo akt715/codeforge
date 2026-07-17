@@ -319,7 +319,8 @@ _DISALLOWED_CLAUDE_TOOLS = ("Task,Bash,Glob,Grep,Read,Edit,MultiEdit,Write,"
 _CLI_TIMEOUT_S = 240
 
 
-def _run_cli_stream_json(binary: str, args: list[str], prompt: str) -> Iterator[str]:
+def _run_cli_stream_json(binary: str, args: list[str], prompt: str,
+                         env: dict[str, str] | None = None) -> Iterator[str]:
     """Spawn `binary args`, feed prompt on stdin, yield text deltas as the
     CLI's --output-format stream-json emits them. No server/port involved —
     this IS the local CLI turn, run in-process by the Python backend. cwd is
@@ -333,7 +334,7 @@ def _run_cli_stream_json(binary: str, args: list[str], prompt: str) -> Iterator[
     proc = subprocess.Popen(
         [binary, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         stderr=subprocess.PIPE, text=True, bufsize=1, cwd=sandbox_dir,
-        shell=_needs_shell(binary))
+        env=env, shell=_needs_shell(binary))
     assert proc.stdin and proc.stdout
     deadline = time.monotonic() + _CLI_TIMEOUT_S
     timed_out = threading.Event()
@@ -440,6 +441,9 @@ class ClaudeLocalProvider(_LocalCliProvider):
 
     def __init__(self, settings=None):
         self.model = (settings.llm_model if settings else None) or "claude-opus-4-8"
+        # Minted by the in-product OAuth sign-in (`claude setup-token`);
+        # lets turns authenticate without a terminal-side `claude login`.
+        self.oauth_token = getattr(settings, "claude_oauth_token", "") or ""
 
     def _find_binary(self) -> str | None:
         return find_claude_binary()
@@ -455,7 +459,10 @@ class ClaudeLocalProvider(_LocalCliProvider):
                 "--disallowed-tools", _DISALLOWED_CLAUDE_TOOLS]
         if system:
             args += ["--system-prompt", system]
-        yield from _run_cli_stream_json(binary, args, self._flatten(messages))
+        env = ({**os.environ, "CLAUDE_CODE_OAUTH_TOKEN": self.oauth_token}
+               if self.oauth_token else None)
+        yield from _run_cli_stream_json(binary, args, self._flatten(messages),
+                                        env=env)
 
 
 @register_llm("codex_local")

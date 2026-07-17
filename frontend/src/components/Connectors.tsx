@@ -17,6 +17,151 @@ interface ProbeResult {
   ok: boolean | null; detail: string; latency_ms: number; connector: string;
 }
 
+interface LoginState {
+  active: boolean; connector: string; status?: string; command?: string;
+  auth_url?: string; user_code?: string; needs_code?: boolean;
+  error?: string; transcript?: string;
+}
+
+// Connectors with an in-product OAuth 2.0 sign-in (the backend drives the
+// vendor CLI's own login flow; the browser leg happens in a new tab here).
+const LOGIN_CONNECTORS = new Set(["claude_code", "codex", "copilot"]);
+
+/* In-product OAuth sign-in: start the vendor CLI's login flow on the server,
+   surface the authorization URL / device code, accept a pasted authorization
+   code when the flow uses paste-back, and report completion. */
+function LoginFlow({ connectorId, onDone }: {
+  connectorId: string; onDone: () => void;
+}) {
+  const [state, setState] = useState<LoginState | null>(null);
+  const [code, setCode] = useState("");
+  const [showTranscript, setShowTranscript] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const live = state?.active && state.status === "waiting";
+
+  useEffect(() => {
+    if (!live) return;
+    const t = setInterval(async () => {
+      try {
+        const s = await api.get<LoginState>(`/api/connectors/${connectorId}/login`);
+        setState(s);
+        if (s.status === "completed") {
+          toast("Signed in — account session saved by the CLI", "success");
+          onDone();
+        } else if (s.status === "failed") {
+          toast(`Sign-in failed: ${s.error}`, "error");
+        }
+      } catch { /* poll again */ }
+    }, 1500);
+    return () => clearInterval(t);
+  }, [live, connectorId]);
+
+  const start = async () => {
+    setBusy(true);
+    try {
+      setState(await api.post<LoginState>(`/api/connectors/${connectorId}/login`));
+    } catch (e) { toast(e, "error"); }
+    finally { setBusy(false); }
+  };
+
+  const submitCode = async () => {
+    if (!code.trim()) return;
+    try {
+      setState(await api.post<LoginState>(
+        `/api/connectors/${connectorId}/login/code`, { code }));
+      setCode("");
+    } catch (e) { toast(e, "error"); }
+  };
+
+  const cancel = async () => {
+    try {
+      setState(await api.del<LoginState>(`/api/connectors/${connectorId}/login`));
+    } catch (e) { toast(e, "error"); }
+  };
+
+  if (!state?.active || state.status === "cancelled") {
+    return (
+      <button className="small primary" disabled={busy} onClick={start}>
+        <Icon name="log-in" size={12} /> Sign in
+      </button>
+    );
+  }
+
+  return (
+    <div style={{ marginTop: 8, width: "100%" }}>
+      {live && (
+        <div className="callout small" style={{ display: "grid", gap: 8 }}>
+          <div className="row" style={{ gap: 6 }}>
+            <Icon name="loader" spin size={12} />
+            <span>Waiting for you to finish signing in
+              (<span className="mono">{state.command}</span>)</span>
+          </div>
+          {state.auth_url && (
+            <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+              <button className="small primary"
+                onClick={() => window.open(state.auth_url, "_blank")}>
+                <Icon name="external-link" size={12} /> Open sign-in page
+              </button>
+              <button className="small" onClick={() =>
+                navigator.clipboard?.writeText(state.auth_url || "")}>
+                Copy link
+              </button>
+            </div>
+          )}
+          {state.user_code && (
+            <div className="row" style={{ gap: 8 }}>
+              <span>Enter this code on the sign-in page:</span>
+              <strong className="mono" style={{ fontSize: 16, letterSpacing: 1 }}>
+                {state.user_code}
+              </strong>
+              <button className="small" onClick={() =>
+                navigator.clipboard?.writeText(state.user_code || "")}>
+                Copy
+              </button>
+            </div>
+          )}
+          {state.needs_code && (
+            <div className="row" style={{ gap: 6 }}>
+              <input style={{ flex: 1 }} value={code} placeholder="paste the authorization code from the browser"
+                onChange={(e) => setCode(e.target.value)}
+                onKeyDown={(e) => e.key === "Enter" && submitCode()} />
+              <button className="small primary" onClick={submitCode}>Submit</button>
+            </div>
+          )}
+          <div className="row" style={{ gap: 6 }}>
+            <button className="small danger" onClick={cancel}>Cancel</button>
+            <button className="small" onClick={() => setShowTranscript(!showTranscript)}>
+              {showTranscript ? "Hide" : "Show"} CLI output
+            </button>
+          </div>
+        </div>
+      )}
+      {state.status === "completed" && (
+        <div className="callout small ok">✓ Signed in — the CLI saved your
+          account session; agents can use it now.</div>
+      )}
+      {state.status === "failed" && (
+        <div className="callout small err">
+          ✗ {state.error}
+          <div style={{ marginTop: 6 }}>
+            <button className="small" onClick={start}>Try again</button>
+            <button className="small" style={{ marginLeft: 6 }}
+              onClick={() => setShowTranscript(!showTranscript)}>
+              {showTranscript ? "Hide" : "Show"} CLI output
+            </button>
+          </div>
+        </div>
+      )}
+      {showTranscript && state.transcript && (
+        <pre className="small" style={{ marginTop: 6, maxHeight: 180, overflow: "auto",
+          whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
+          {state.transcript}
+        </pre>
+      )}
+    </div>
+  );
+}
+
 const KIND_META: Record<string, { label: string; icon: string; blurb: string }> = {
   agents: { label: "Coding agents", icon: "cpu",
             blurb: "account-login CLIs (Claude, ChatGPT, GitHub) — no API keys; assign per agent on the Agents page" },
@@ -111,15 +256,19 @@ function ConnectorCard({ c, onSaved }: { c: Connector; onSaved: () => void }) {
       )}
       {zeroConfig && !c.configured && (
         <div className="muted small">
-          not detected — sign in with the CLI, CodeForge picks it up automatically
+          CLI not detected — install it, then use Sign in below (OAuth in your
+          browser, no API key)
         </div>
       )}
 
-      <div className="row" style={{ marginTop: 8, gap: 6 }}>
+      <div className="row" style={{ marginTop: 8, gap: 6, flexWrap: "wrap" }}>
         {!c.sdk_only && !zeroConfig && (
           <button className="small" onClick={() => setOpen(!open)}>
             <Icon name="sliders" size={12} /> {open ? "Close" : "Configure"}
           </button>
+        )}
+        {LOGIN_CONNECTORS.has(c.id) && (
+          <LoginFlow connectorId={c.id} onDone={onSaved} />
         )}
         {(c.configured || zeroConfig) && (
           <button className="small" disabled={busy !== ""} onClick={test}>

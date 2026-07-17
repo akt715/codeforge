@@ -222,6 +222,10 @@ class ScheduleUpdate(BaseModel):
     deliver: bool | None = None
 
 
+class LoginCode(BaseModel):
+    code: str
+
+
 class BrandingUpdate(BaseModel):
     """White-label: product name in UI + reports, #rrggbb accent color."""
     brand_name: str | None = None
@@ -428,6 +432,38 @@ def create_app(container: Container | None = None) -> FastAPI:
         if get_manifest(connector_id) is None:
             raise HTTPException(404, f"unknown connector '{connector_id}'")
         return timed_probe(connector_id, c.settings)
+
+    @app.post("/api/connectors/{connector_id}/login", dependencies=dep)
+    def start_connector_login(connector_id: str) -> dict:
+        """Begin an in-product OAuth 2.0 sign-in for an agent-CLI connector:
+        spawns the vendor's own login command (authorization-code + PKCE for
+        Claude/Codex, GitHub's device-authorization grant for Copilot) and
+        surfaces the auth URL / device code for the browser leg."""
+        try:
+            return c.cli_login.start(connector_id)
+        except KeyError:
+            raise HTTPException(404, f"no sign-in flow for '{connector_id}'")
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc))
+
+    @app.get("/api/connectors/{connector_id}/login", dependencies=dep)
+    def connector_login_status(connector_id: str) -> dict:
+        """Poll the in-flight sign-in: status, auth URL, device code, whether
+        the CLI is waiting for a pasted authorization code, transcript tail."""
+        return c.cli_login.status(connector_id)
+
+    @app.post("/api/connectors/{connector_id}/login/code", dependencies=dep)
+    def submit_connector_login_code(connector_id: str, body: LoginCode) -> dict:
+        """Hand the authorization code the browser displayed back to the
+        waiting CLI (flows without a localhost callback use paste-back)."""
+        try:
+            return c.cli_login.submit_code(connector_id, body.code)
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc))
+
+    @app.delete("/api/connectors/{connector_id}/login", dependencies=dep)
+    def cancel_connector_login(connector_id: str) -> dict:
+        return c.cli_login.cancel(connector_id)
 
     @app.put("/api/settings/backends", dependencies=dep)
     def update_backends(body: BackendSettingsUpdate) -> dict:
