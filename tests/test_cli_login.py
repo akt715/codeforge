@@ -149,6 +149,58 @@ time.sleep(0.2)
     from codeforge.config import load_overrides
     assert load_overrides(container.settings.data_dir)[
         "claude_oauth_token"] == "sk-ant-oat01-API999xyz"
+    # completing sign-in also switches the platform provider onto it, so
+    # "Sign in" alone is enough — no separate trip to Settings required
+    assert container.settings.llm_provider == "claude_local"
+    client.delete("/api/connectors/claude_code/login")
+
+
+def test_signing_in_to_a_second_cli_does_not_steal_the_platform_slot(
+        client, container, tmp_path, monkeypatch):
+    claude_ok = _script(tmp_path, "fake-claude-first", """
+print("token: sk-ant-oat01-FIRST")
+time.sleep(0.2)
+""")
+    codex_ok = _script(tmp_path, "fake-codex-second", """
+print("Open https://auth.openai.com/oauth")
+time.sleep(0.2)
+""")
+    monkeypatch.setattr(cli_login, "LOGIN_SPECS", {
+        "claude_code": ((claude_ok,),), "codex": ((codex_ok,),)})
+
+    client.post("/api/connectors/claude_code/login")
+    assert _wait(lambda: client.get("/api/connectors/claude_code/login")
+                 .json()["status"] == "completed")
+    assert container.settings.llm_provider == "claude_local"
+
+    client.post("/api/connectors/codex/login")
+    assert _wait(lambda: client.get("/api/connectors/codex/login")
+                 .json()["status"] == "completed")
+    # claude signed in first and stays the platform provider; codex's session
+    # is still saved (available to pick per-agent in Settings/Agents) — it
+    # just didn't silently take over the platform default out from under you
+    assert container.settings.llm_provider == "claude_local"
+
+    client.delete("/api/connectors/claude_code/login")
+    client.delete("/api/connectors/codex/login")
+
+
+def test_sign_in_does_not_override_a_deliberate_api_key_provider(
+        client, container, tmp_path, monkeypatch):
+    container.reconfigure_llm(llm_provider="anthropic",
+                              anthropic_api_key="sk-ant-real-key")
+    fake = _script(tmp_path, "fake-claude-noop", """
+print("token: sk-ant-oat01-IGNOREDPLATFORM")
+time.sleep(0.2)
+""")
+    _specs(monkeypatch, "claude_code", fake)
+    client.post("/api/connectors/claude_code/login")
+    assert _wait(lambda: client.get("/api/connectors/claude_code/login")
+                 .json()["status"] == "completed")
+    # the token is still captured/persisted for later use...
+    assert container.settings.claude_oauth_token == "sk-ant-oat01-IGNOREDPLATFORM"
+    # ...but a deliberately chosen API-key provider is left alone
+    assert container.settings.llm_provider == "anthropic"
     client.delete("/api/connectors/claude_code/login")
 
 

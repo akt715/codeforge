@@ -76,7 +76,7 @@ _INSTALL_HINTS = {
 
 class _Session:
     def __init__(self, connector_id: str, candidates: list[list[str]],
-                 on_claude_token=None):
+                 on_claude_token=None, on_complete=None):
         self.connector_id = connector_id
         self.status = "waiting"       # waiting | completed | failed | cancelled
         self.error = ""
@@ -88,6 +88,7 @@ class _Session:
         self._transcript = ""
         self._candidates = candidates
         self._on_claude_token = on_claude_token
+        self._on_complete = on_complete
         self._lock = threading.Lock()
         self._proc: subprocess.Popen | None = None
         self._master_fd: int | None = None
@@ -156,11 +157,13 @@ class _Session:
                 if proc is self._proc and self.status == "waiting":
                     self.status, self.error = "failed", f"timed out after {_TIMEOUT_S}s"
             return
+        completed = False
         with self._lock:
             if proc is not self._proc or self.status != "waiting":
                 return
             if code == 0:
                 self.status = "completed"
+                completed = True
             elif (self._candidates
                   and time.time() - self._spawned_at < _FALLBACK_WINDOW_S):
                 # the preferred command isn't available in this install —
@@ -171,6 +174,11 @@ class _Session:
             else:
                 self.status = "failed"
                 self.error = f"`{self.command}` exited with code {code}"
+        if completed and self._on_complete:
+            try:
+                self._on_complete(self.connector_id)
+            except Exception:  # noqa: BLE001 — must never kill the wait thread
+                pass
 
     def submit_code(self, code: str) -> None:
         with self._lock:
@@ -213,8 +221,9 @@ class _Session:
 class CliLoginManager:
     """One in-flight login session per connector, driven over the REST API."""
 
-    def __init__(self, on_claude_token=None):
+    def __init__(self, on_claude_token=None, on_complete=None):
         self._on_claude_token = on_claude_token
+        self._on_complete = on_complete
         self._sessions: dict[str, _Session] = {}
         self._lock = threading.Lock()
 
@@ -235,7 +244,8 @@ class CliLoginManager:
             on_token = (self._on_claude_token
                         if connector_id == "claude_code" else None)
             self._sessions[connector_id] = _Session(
-                connector_id, candidates, on_claude_token=on_token)
+                connector_id, candidates, on_claude_token=on_token,
+                on_complete=self._on_complete)
             return self._sessions[connector_id].snapshot()
 
     def status(self, connector_id: str) -> dict:

@@ -31,7 +31,7 @@ const LOGIN_CONNECTORS = new Set(["claude_code", "codex", "copilot"]);
    surface the authorization URL / device code, accept a pasted authorization
    code when the flow uses paste-back, and report completion. */
 function LoginFlow({ connectorId, onDone }: {
-  connectorId: string; onDone: () => void;
+  connectorId: string; onDone: (connectorId: string) => void;
 }) {
   const [state, setState] = useState<LoginState | null>(null);
   const [code, setCode] = useState("");
@@ -46,8 +46,7 @@ function LoginFlow({ connectorId, onDone }: {
         const s = await api.get<LoginState>(`/api/connectors/${connectorId}/login`);
         setState(s);
         if (s.status === "completed") {
-          toast("Signed in — account session saved by the CLI", "success");
-          onDone();
+          onDone(connectorId);
         } else if (s.status === "failed") {
           toast(`Sign-in failed: ${s.error}`, "error");
         }
@@ -186,7 +185,9 @@ function StatusBadge({ c }: { c: Connector }) {
   return <span className="badge">not connected</span>;
 }
 
-function ConnectorCard({ c, onSaved }: { c: Connector; onSaved: () => void }) {
+function ConnectorCard({ c, onSaved, onSignedIn }: {
+  c: Connector; onSaved: () => void; onSignedIn: (connectorId: string) => void;
+}) {
   const [open, setOpen] = useState(false);
   const [values, setValues] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState<"" | "save" | "test" | "disconnect">("");
@@ -268,7 +269,7 @@ function ConnectorCard({ c, onSaved }: { c: Connector; onSaved: () => void }) {
           </button>
         )}
         {LOGIN_CONNECTORS.has(c.id) && (
-          <LoginFlow connectorId={c.id} onDone={onSaved} />
+          <LoginFlow connectorId={c.id} onDone={onSignedIn} />
         )}
         {(c.configured || zeroConfig) && (
           <button className="small" disabled={busy !== ""} onClick={test}>
@@ -331,6 +332,20 @@ export default function Connectors() {
       .catch((e) => setError(String(e)));
   useEffect(() => { load(); }, []);
 
+  // A sign-in just completed: tell the user whether it also became the
+  // active platform provider (auto-switches from the offline default only —
+  // an API key or another signed-in CLI stays in charge if one is already
+  // set, so the toast must reflect what the backend actually decided).
+  const handleSignedIn = async (connectorId: string) => {
+    const before = connectors.find((c) => c.id === connectorId)?.active;
+    const fresh = await api.get<Connector[]>("/api/connectors");
+    setConnectors(fresh);
+    const after = fresh.find((c) => c.id === connectorId)?.active;
+    toast(after && !before
+      ? "Signed in — now the active provider for Agent Chat and workflows"
+      : "Signed in — account session saved by the CLI", "success");
+  };
+
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     return connectors.filter((c) =>
@@ -385,7 +400,8 @@ export default function Connectors() {
               <span className="muted small">{KIND_META[kind].blurb}</span>
             </div>
             <div className="connector-grid">
-              {items.map((c) => <ConnectorCard key={c.id} c={c} onSaved={load} />)}
+              {items.map((c) => <ConnectorCard key={c.id} c={c} onSaved={load}
+                onSignedIn={handleSignedIn} />)}
             </div>
           </div>
         );

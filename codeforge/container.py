@@ -78,7 +78,8 @@ class Container:
         self.usage = UsageTracker()
         self.llm = TrackedLLM(create_llm(self.settings), self.usage)
         from codeforge.integrations.cli_login import CliLoginManager
-        self.cli_login = CliLoginManager(on_claude_token=self._store_claude_token)
+        self.cli_login = CliLoginManager(on_claude_token=self._store_claude_token,
+                                         on_complete=self._on_login_complete)
 
         self.pipeline = PipelineService(self.settings, self.db, self.graph,
                                         self.vectors, self.embedder, self.bus)
@@ -282,14 +283,37 @@ class Container:
 
     def _store_claude_token(self, token: str) -> None:
         """Persist the OAuth token minted by the in-product `claude
-        setup-token` sign-in and hot-apply it to the active provider, so the
-        very next claude_local turn authenticates with it."""
+        setup-token` sign-in, ahead of `_on_login_complete` switching the
+        platform provider onto it (or, if the platform is already
+        claude_local, hot-applying it to the live provider immediately)."""
         self.settings = self.settings.model_copy(
             update={"claude_oauth_token": token})
         self.storage.settings = self.settings
         save_overrides(self.settings.data_dir, {"claude_oauth_token": token})
         if self.settings.llm_provider == "claude_local":
             self.reconfigure_llm(llm_provider="claude_local")
+
+    # account-login CLI connector id -> the local provider it authenticates
+    _LOGIN_PROVIDERS = {"claude_code": "claude_local", "codex": "codex_local"}
+
+    def _on_login_complete(self, connector_id: str) -> None:
+        """A Sign in flow just finished successfully: make it useful without
+        a second trip to Settings by switching the platform LLM provider
+        onto it — but ONLY starting from the offline default (mock) or the
+        legacy bridge-routed equivalent. A deliberately chosen provider
+        (an API key, ollama, or another account-login CLI signed in first)
+        is never overridden — sign-in still saves the session either way,
+        just without silently taking over the platform default."""
+        target = self._LOGIN_PROVIDERS.get(connector_id)
+        if not target or self.settings.llm_provider == target:
+            return
+        bridge_equivalent = {"claude_code": "bridge", "codex": "codex"}.get(connector_id)
+        if self.settings.llm_provider not in ("mock", bridge_equivalent):
+            return
+        try:
+            self.reconfigure_llm(llm_provider=target)
+        except ValueError:
+            pass  # binary vanished between probe and switch — leave as-is
 
     def reconfigure_connectors(self, **changes) -> dict:
         """Apply connector credentials at runtime and persist them. Integrations
