@@ -128,11 +128,14 @@ def cmd_stop(args) -> int:
 def cmd_status(args) -> int:
     data_dir = _settings_data_dir(args)
     pid = _read_pid(data_dir)
-    if pid:
-        print(f"running (pid {pid}, data dir {data_dir})")
-        return 0
-    print("not running")
-    return 1
+    running = pid is not None
+    print(f"running (pid {pid}, data dir {data_dir})" if running else "not running")
+    from codeforge.integrations.local_agents import describe_local_agents
+    for name, info in describe_local_agents().items():
+        detail = info["path"] if info["installed"] else \
+            f"not found — install the CLI and run `{name} login`"
+        print(f"agent CLI {name}: {detail}")
+    return 0 if running else 1
 
 
 def cmd_bridge(args) -> int:

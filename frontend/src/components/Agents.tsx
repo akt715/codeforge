@@ -12,8 +12,10 @@ interface Catalog { llm_providers: string[]; llm_models: Record<string, string[]
 /* Account-login CLI backends get a friendly name; API-key providers keep
    their id. Keep in sync with integrations/agent_clis.py. */
 const PROVIDER_LABELS: Record<string, string> = {
-  bridge: "bridge — Claude Code (account login)",
-  codex: "codex — ChatGPT login",
+  claude_local: "claude_local — Claude Code CLI (account login)",
+  codex_local: "codex_local — Codex CLI (ChatGPT login)",
+  bridge: "bridge — Claude Code via bridge",
+  codex: "codex — ChatGPT login via bridge",
   copilot: "copilot — GitHub login",
 };
 
@@ -85,6 +87,12 @@ function AgentCard({ agent, catalog, onSaved }: {
             {(catalog?.llm_providers ?? []).map((x) =>
               <option key={x} value={x}>{PROVIDER_LABELS[x] ?? x}</option>)}
           </select>
+          {["claude_local", "codex_local"].includes(provider) && (
+            <div className="muted small" style={{ marginTop: 4 }}>
+              spawns your locally signed-in CLI directly — account login, no
+              API key, no bridge (see Connectors → Coding agents)
+            </div>
+          )}
           {["bridge", "codex", "copilot"].includes(provider) && (
             <div className="muted small" style={{ marginTop: 4 }}>
               runs your locally logged-in CLI through the bridge — account

@@ -322,13 +322,18 @@ _CLI_TIMEOUT_S = 240
 def _run_cli_stream_json(binary: str, args: list[str], prompt: str) -> Iterator[str]:
     """Spawn `binary args`, feed prompt on stdin, yield text deltas as the
     CLI's --output-format stream-json emits them. No server/port involved —
-    this IS the local CLI turn, run in-process by the Python backend."""
+    this IS the local CLI turn, run in-process by the Python backend. cwd is
+    an empty temp dir: even with every builtin tool disallowed, the CLI must
+    never see the server's own working directory as its project root."""
+    import shutil
     import threading
     import time
 
+    sandbox_dir = tempfile.mkdtemp(prefix="codeforge-claude-sandbox-")
     proc = subprocess.Popen(
         [binary, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE, text=True, bufsize=1, shell=_needs_shell(binary))
+        stderr=subprocess.PIPE, text=True, bufsize=1, cwd=sandbox_dir,
+        shell=_needs_shell(binary))
     assert proc.stdin and proc.stdout
     deadline = time.monotonic() + _CLI_TIMEOUT_S
     timed_out = threading.Event()
@@ -380,6 +385,7 @@ def _run_cli_stream_json(binary: str, args: list[str], prompt: str) -> Iterator[
         timed_out.set()  # release the watchdog if it's still waiting
         if proc.poll() is None:
             proc.kill()
+        shutil.rmtree(sandbox_dir, ignore_errors=True)
 
 
 class _LocalCliProvider(LLMProvider):

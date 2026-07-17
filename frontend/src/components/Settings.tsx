@@ -104,6 +104,7 @@ function LLMCard({ s, onSaved }: { s: SettingsSnapshot; onSaved: () => void }) {
   };
   const needsKey = provider in keyField;
   const viaBridge = provider === "bridge" || provider === "codex" || provider === "copilot";
+  const isLocalCli = provider === "claude_local" || provider === "codex_local";
   const isOllama = provider === "ollama";
   const keyAlreadySet =
     (provider === "anthropic" && s.anthropic_key_set) ||
@@ -204,6 +205,17 @@ function LLMCard({ s, onSaved }: { s: SettingsSnapshot; onSaved: () => void }) {
           Requires the local bridge (claude_bridge.js) running on that port with the
           {" "}{provider === "copilot" ? "GitHub Copilot CLI" : provider === "codex" ? "Codex extension" : "Claude Code extension"}
           {" "}signed in. No API key needed.
+        </div>
+      )}
+
+      {isLocalCli && (
+        <div className="muted small" style={{ marginTop: 8 }}>
+          Spawns your locally installed{" "}
+          <span className="mono">{provider === "codex_local" ? "codex" : "claude"}</span> CLI
+          directly — sign in once with{" "}
+          <span className="mono">{provider === "codex_local" ? "codex login" : "claude login"}</span>
+          {provider === "codex_local" ? " (ChatGPT account)" : ""}. No bridge server,
+          no port, no API key.
         </div>
       )}
 
