@@ -10,6 +10,7 @@ kind.
 
 from __future__ import annotations
 
+import json
 import time
 
 import httpx
@@ -41,8 +42,26 @@ def _http_probe(fn) -> dict:
         code = exc.response.status_code
         hint = " — check the credentials" if code in (401, 403) else ""
         return _fail(f"HTTP {code}{hint}")
+    except json.JSONDecodeError:
+        # A 2xx status with a non-JSON body — almost always the base URL
+        # pointing somewhere other than the API (a login/SSO page, a wiki
+        # front door, a reverse-proxy error page). raise_for_status() never
+        # catches this since the status code itself looks fine.
+        return _fail("got a non-JSON response — check the base URL points at "
+                     "the API root, not a browser/login page")
     except Exception as exc:  # noqa: BLE001 — DNS, refused, TLS, timeout
         return _fail(str(exc))
+
+
+def _json(resp: httpx.Response) -> dict:
+    """resp.json() with the content-type checked first, so a 2xx HTML/login
+    page raises the same json.JSONDecodeError _http_probe already handles
+    instead of a confusing raw parser error with no actionable message."""
+    ctype = resp.headers.get("content-type", "")
+    if "json" not in ctype:
+        raise json.JSONDecodeError(
+            f"response content-type is {ctype or 'unset'}, not JSON", "", 0)
+    return resp.json()
 
 
 def _github(token: str) -> dict:
@@ -50,7 +69,7 @@ def _github(token: str) -> dict:
         r = _get("https://api.github.com/user",
                  {"Authorization": f"Bearer {token}"})
         r.raise_for_status()
-        return _ok(f"authenticated as {r.json().get('login', '?')}")
+        return _ok(f"authenticated as {_json(r).get('login', '?')}")
     return _http_probe(call)
 
 
@@ -75,7 +94,7 @@ def probe_connector(connector_id: str, s) -> dict:
             r = _get("https://gitlab.com/api/v4/user",
                      {"PRIVATE-TOKEN": s.gitlab_token})
             r.raise_for_status()
-            return _ok(f"authenticated as {r.json().get('username', '?')}")
+            return _ok(f"authenticated as {_json(r).get('username', '?')}")
         return _http_probe(call)
 
     if connector_id == "jira":
@@ -86,7 +105,7 @@ def probe_connector(connector_id: str, s) -> dict:
             r = _get(f"{s.jira_base_url.rstrip('/')}/rest/api/2/myself",
                      auth=(s.jira_email, s.jira_api_token))
             r.raise_for_status()
-            return _ok(f"authenticated as {r.json().get('displayName', '?')}")
+            return _ok(f"authenticated as {_json(r).get('displayName', '?')}")
         return _http_probe(call)
 
     if connector_id == "linear":
@@ -97,7 +116,7 @@ def probe_connector(connector_id: str, s) -> dict:
                            headers={"Authorization": s.linear_api_key},
                            json={"query": "{ viewer { name } }"}, timeout=TIMEOUT)
             r.raise_for_status()
-            data = r.json()
+            data = _json(r)
             if data.get("errors"):
                 return _fail(str(data["errors"][0].get("message", "GraphQL error")))
             return _ok(f"authenticated as "
@@ -160,7 +179,7 @@ def probe_connector(connector_id: str, s) -> dict:
                      {"Authorization": f"Bearer {s.notion_api_key}",
                       "Notion-Version": "2022-06-28"})
             r.raise_for_status()
-            return _ok(f"authenticated as {r.json().get('name') or 'integration'}")
+            return _ok(f"authenticated as {_json(r).get('name') or 'integration'}")
         return _http_probe(call)
 
     if connector_id in ("slack", "teams", "google_chat"):

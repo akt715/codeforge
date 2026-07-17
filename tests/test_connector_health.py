@@ -50,3 +50,33 @@ def test_auth_failure_surfaces_credential_hint(client, container, monkeypatch):
     out = client.post("/api/connectors/github/test").json()
     assert out["ok"] is False and "401" in out["detail"] \
         and "credentials" in out["detail"]
+
+
+def test_non_json_2xx_response_reports_base_url_hint_not_raw_parser_error(
+        client, container, monkeypatch):
+    """Regression: a wrong jira_base_url (pointing at a login/SSO page
+    instead of the API root) returns HTTP 200 with an HTML body. That
+    previously slipped past raise_for_status() and hit r.json(), surfacing
+    the raw stdlib error 'Expecting value: line 1 column 1 (char 0)' with no
+    way to tell what was actually wrong. Applies to every probe that reads
+    a JSON body on success, not just Jira — exercised here via Jira and
+    GitHub since they cover both code paths (custom base URL vs. fixed
+    upstream)."""
+    container.reconfigure_connectors(
+        jira_base_url="https://mycompany.example.com", jira_email="me@x.com",
+        jira_api_token="tok")
+
+    def fake_get(url, headers=None, auth=None, timeout=None, follow_redirects=None):
+        return httpx.Response(200, text="<html><body>Please log in</body></html>",
+                              headers={"content-type": "text/html; charset=utf-8"},
+                              request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(health.httpx, "get", fake_get)
+    out = client.post("/api/connectors/jira/test").json()
+    assert out["ok"] is False
+    assert "Expecting value" not in out["detail"]
+    assert "base URL" in out["detail"] and "API root" in out["detail"]
+
+    container.reconfigure_connectors(github_token="ghp_test")
+    out = client.post("/api/connectors/github/test").json()
+    assert out["ok"] is False and "base URL" in out["detail"]
