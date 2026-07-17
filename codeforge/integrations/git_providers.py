@@ -221,16 +221,90 @@ class GitLabProvider(GitProvider):
     def repo_slug(self, repo_url: str) -> str:
         return _slug(repo_url)
 
+    def _headers(self) -> dict:
+        return {"PRIVATE-TOKEN": self.token}
+
+    def _project(self, repo_url: str) -> str:
+        return self.repo_slug(repo_url).replace("/", "%2F")
+
     def create_pull_request(self, repo_url, title, body, head_branch, base_branch) -> dict:
-        project = self.repo_slug(repo_url).replace("/", "%2F")
+        project = self._project(repo_url)
         resp = httpx.post(f"{self.api}/projects/{project}/merge_requests",
-                          headers={"PRIVATE-TOKEN": self.token},
+                          headers=self._headers(),
                           json={"title": title, "description": body,
                                 "source_branch": head_branch, "target_branch": base_branch},
                           timeout=30)
         resp.raise_for_status()
         data = resp.json()
         return {"url": data["web_url"], "number": data["iid"]}
+
+    def get_issue(self, repo_url: str, number: int) -> dict:
+        project = self._project(repo_url)
+        resp = httpx.get(f"{self.api}/projects/{project}/issues/{number}",
+                         headers=self._headers(), timeout=30)
+        resp.raise_for_status()
+        data = resp.json()
+        return {"key": f"#{number}", "title": data.get("title", ""),
+                "description": data.get("description") or "",
+                "status": data.get("state", ""), "url": data.get("web_url", "")}
+
+    def list_issues(self, repo_url: str, state: str = "open", labels: str = "",
+                    limit: int = 30) -> list[dict]:
+        project = self._project(repo_url)
+        # GitLab's own state vocabulary is opened/closed, not open/closed —
+        # normalize so callers can pass either without knowing the quirk.
+        gl_state = {"open": "opened"}.get(state, state)
+        params: dict = {"state": gl_state, "per_page": min(limit, 100)}
+        if labels:
+            params["labels"] = labels
+        resp = httpx.get(f"{self.api}/projects/{project}/issues",
+                         headers=self._headers(), params=params, timeout=30)
+        resp.raise_for_status()
+        return [{"number": i["iid"], "title": i.get("title", ""),
+                 "state": i.get("state", ""), "url": i.get("web_url", ""),
+                 "labels": i.get("labels", []),
+                 "author": (i.get("author") or {}).get("username", ""),
+                 "comments": i.get("user_notes_count", 0),
+                 "created_at": i.get("created_at", "")}
+                for i in resp.json()][:limit]
+
+    def list_pull_requests(self, repo_url: str, state: str = "open",
+                           limit: int = 30) -> list[dict]:
+        """GitLab calls these merge requests; the shape matches GitHub's
+        list_pull_requests so chat/flow callers don't need to know which."""
+        project = self._project(repo_url)
+        gl_state = {"open": "opened"}.get(state, state)
+        resp = httpx.get(f"{self.api}/projects/{project}/merge_requests",
+                         headers=self._headers(),
+                         params={"state": gl_state, "per_page": min(limit, 100)}, timeout=30)
+        resp.raise_for_status()
+        return [{"number": m["iid"], "title": m.get("title", ""),
+                 "state": m.get("state", ""), "url": m.get("web_url", ""),
+                 "author": (m.get("author") or {}).get("username", ""),
+                 "head": m.get("source_branch", ""), "base": m.get("target_branch", ""),
+                 "draft": m.get("draft", False),
+                 "created_at": m.get("created_at", "")} for m in resp.json()][:limit]
+
+    def comment_on_issue(self, repo_url: str, number: int, body: str) -> dict:
+        project = self._project(repo_url)
+        resp = httpx.post(f"{self.api}/projects/{project}/issues/{number}/notes",
+                          headers=self._headers(), json={"body": body}, timeout=30)
+        resp.raise_for_status()
+        data = resp.json()
+        return {"id": data.get("id"), "url": "", "number": number}
+
+    def create_issue(self, repo_url: str, title: str, body: str,
+                     labels: list[str] | None = None) -> dict:
+        project = self._project(repo_url)
+        payload: dict = {"title": title, "description": body}
+        if labels:
+            payload["labels"] = ",".join(labels)
+        resp = httpx.post(f"{self.api}/projects/{project}/issues",
+                          headers=self._headers(), json=payload, timeout=30)
+        resp.raise_for_status()
+        data = resp.json()
+        return {"number": data["iid"], "url": data.get("web_url", ""),
+                "title": data.get("title", "")}
 
 
 @register_git_provider("bitbucket")

@@ -32,7 +32,8 @@ from codeforge.ingestion.pipeline import PipelineService
 from codeforge.approvals import ApprovalTokens
 from codeforge.integrations.base import (create_cicd_provider, create_doc_connectors,
                                          create_git_provider, create_issue_tracker,
-                                         create_notifiers, github_provider_for)
+                                         create_notifiers, github_provider_for,
+                                         gitlab_provider_for)
 from codeforge.llm.base import available_llm_providers, create_llm, known_models_by_provider
 from codeforge.knowledge import KnowledgeService
 from codeforge.observability import setup_logging
@@ -91,6 +92,7 @@ class Container:
         self.executor = ExecutionEngine(self.settings.workspaces_dir)
         self.git_provider = create_git_provider(self.settings)
         self.github_browser = github_provider_for(self.settings)
+        self.gitlab_browser = gitlab_provider_for(self.settings)
         self.issue_tracker = create_issue_tracker(self.settings)
         self.notifiers = create_notifiers(self.settings)
         self.doc_connectors = create_doc_connectors(self.settings)
@@ -138,16 +140,23 @@ class Container:
             # engine uses: a reconfigure/policy change takes effect on the
             # next chat turn without restarting the process.
             get_github=lambda: self._allowed(self.github_browser),
+            get_gitlab=lambda: self._allowed(self.gitlab_browser),
             get_tracker=lambda: self._allowed(self.issue_tracker),
             get_doc_connectors=lambda: [d for d in self.doc_connectors
                                         if self.policies.connector_allowed(d.name)],
+            get_cicd=lambda: self._allowed(self.cicd),
+            get_notifiers=self._active_notifiers,
             resolver=self.resolver, get_repo=self.pipeline.get_repo,
             # flow authoring from chat — getters because flows/flow_runs are
             # constructed further down this __init__
             get_flows=lambda: self.flows, get_flow_runs=lambda: self.flow_runs,
             # rag_review (Part 3) — getter because SpecialistAgent is also
             # constructed further down this __init__
-            get_specialists=lambda: self.specialists)
+            get_specialists=lambda: self.specialists,
+            # connector_status meta-tool: the full catalog (same payload as
+            # GET /api/connectors), so the model can answer "is X connected"
+            # directly instead of only inferring it from its own tool list.
+            get_connector_catalog=lambda: self.connector_catalog())
         self.agent_profiles = AgentProfiles(self.storage.store("agents"))
         self.specialists = SpecialistAgent(self.llm, prompts=self.prompts,
                                            retriever=self.retriever, graph=self.graph,
@@ -329,6 +338,7 @@ class Container:
         self.storage.settings = self.settings
         self.git_provider = create_git_provider(self.settings)
         self.github_browser = github_provider_for(self.settings)
+        self.gitlab_browser = gitlab_provider_for(self.settings)
         self.issue_tracker = create_issue_tracker(self.settings)
         self.notifiers = create_notifiers(self.settings)
         self.doc_connectors = create_doc_connectors(self.settings)
@@ -354,7 +364,8 @@ class Container:
 
     def connector_catalog(self) -> list[dict]:
         from codeforge.integrations.manifest import describe_connectors
-        active = {p.name for p in [self.git_provider, self.issue_tracker,
+        active = {p.name for p in [self.git_provider, self.github_browser,
+                                   self.gitlab_browser, self.issue_tracker,
                                    self.cicd] if p}
         active |= {n.name for n in self.notifiers}
         active |= {d.name for d in self.doc_connectors}

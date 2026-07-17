@@ -30,11 +30,26 @@ to the user, never a mix.
 - search_code: {"query": "..."}          → semantic + keyword search
 - read_file:   {"path": "...", "start": 1, "end": 120}
 - neighbors:   {"node_id": "..."}         → graph adjacency of a symbol
+- connector_status: {}                    → live configured/active state of
+  EVERY connector (Jira, GitHub, Slack, CI/CD, all of them), not just the
+  ones with tools listed below
 {connected_tools}
 Questions about CURRENT state — open issues, PRs, tickets, pages, code as it
 is today — MUST go through a tool. Whatever you remember about a repository
 (even a famous public one) is stale; never present remembered issue numbers,
 titles, or counts as live data. No connector tool for it → say so.
+The tool list above is regenerated fresh from live settings on EVERY turn —
+it is the only trustworthy source for "is X connected". A connector can be
+configured, reconfigured, or disconnected between turns of this same
+conversation, so an earlier turn (yours or the user's) saying a tool was
+missing, broken, or unavailable is NOT evidence about right now — re-check
+against the current list above instead of repeating a stale claim. If a
+listed tool now covers something you previously said you couldn't do, use
+it and say so plainly rather than defaulting to the old answer. If the user
+directly asks whether something is connected/configured (e.g. "is Jira set
+up?"), call connector_status rather than answering from the tool list or
+memory — it is the ONLY way to also see connectors that are configured but
+have no chat tool of their own yet (e.g. CI/CD, Slack).
 WORKFLOWS — you can build and run automation workflows for the user:
 - list_node_types: {}                     → the step catalog (call before building)
 - list_flows: {}                          → the user's saved workflows
@@ -66,20 +81,22 @@ small tweaks to a saved flow.
 # option, or the model will "helpfully" call it and get a config-missing error.
 CONNECTOR_TOOL_HELP = {
     "github_issues": '- github_issues: {"repo": "...", "state": "open"}   '
-                     "→ list GitHub issues on a repo (id, name, or URL)\n",
+                     "→ list issues on a repo (GitHub or GitLab, whichever is "
+                     "configured and hosts it; id, name, or URL)\n",
     "github_issue": '- github_issue: {"repo": "...", "number": 42}        '
-                    "→ fetch one GitHub issue's title/description\n",
+                    "→ fetch one issue's title/description (GitHub or GitLab)\n",
     "github_prs": '- github_prs: {"repo": "...", "state": "open"}       '
-                  "→ list GitHub pull requests on a repo\n",
+                  "→ list pull/merge requests on a repo (GitHub or GitLab)\n",
     "ticket_fetch": '- ticket_fetch: {"key": "ABC-123"}                    '
                     "→ fetch an issue from Jira/Linear/the configured tracker\n",
     "confluence_search": '- confluence_search: {"query": "..."}               '
                          "→ search fetched Confluence/Notion pages by title/text\n",
     "github_comment": '- github_comment: {"repo": "...", "number": 42, "body": "..."} '
-                      "→ PROPOSE a comment on a GitHub issue/PR (stages for approval)\n",
+                      "→ PROPOSE a comment on an issue/PR (GitHub or GitLab; "
+                      "stages for approval)\n",
     "github_create_issue": '- github_create_issue: {"repo": "...", "title": "...", '
                            '"body": "...", "labels"?: [...]}  '
-                           "→ PROPOSE a new GitHub issue (stages for approval)\n",
+                           "→ PROPOSE a new issue (GitHub or GitLab; stages for approval)\n",
     "ticket_comment": '- ticket_comment: {"key": "ABC-123", "body": "..."}   '
                       "→ PROPOSE a comment on the configured tracker (stages for approval)\n",
     "ticket_transition": '- ticket_transition: {"key": "ABC-123", "to": "Done"} '
@@ -199,7 +216,8 @@ class ConversationManager:
                  bus=None, knowledge=None, get_github=None, get_tracker=None,
                  get_doc_connectors=None, resolver=None, get_repo=None,
                  get_flows=None, get_flow_runs=None, pending=None,
-                 get_specialists=None):
+                 get_specialists=None, get_connector_catalog=None,
+                 get_cicd=None, get_notifiers=None, get_gitlab=None):
         self.db = db
         self.llm = llm
         self.retriever = retriever
@@ -213,8 +231,15 @@ class ConversationManager:
         # SAME getters gate write tools, and are called again at approval time
         # so a policy change after propose still blocks execution.
         self.get_github = get_github or (lambda: None)
+        self.get_gitlab = get_gitlab or (lambda: None)
         self.get_tracker = get_tracker or (lambda: None)
         self.get_doc_connectors = get_doc_connectors or (lambda: [])
+        # confluence_publish is a Confluence-only capability — Notion has no
+        # publish support (read/search only, via get_doc_connectors above),
+        # so gating the tool on "any doc connector configured" advertised a
+        # write chat could not execute for a Notion-only setup.
+        self.get_confluence = lambda: next(
+            (c for c in self.get_doc_connectors() if c.name == "confluence"), None)
         self.resolver = resolver
         self.get_repo = get_repo
         # Flow authoring (FlowStore / FlowRunner): getters because the
@@ -224,6 +249,14 @@ class ConversationManager:
         # Specialist agents (rag_review from chat): getter for the same reason
         # — the container builds SpecialistAgent after ConversationManager.
         self.get_specialists = get_specialists or (lambda: None)
+        # CI/CD trigger + notifications (chat.trigger_ci / chat.notify).
+        self.get_cicd = get_cicd or (lambda: None)
+        self.get_notifiers = get_notifiers or (lambda: [])
+        # The full connector catalog (same payload as GET /api/connectors),
+        # for the connector_status meta-tool: lets the model actively
+        # re-check "is X connected" instead of only inferring it from
+        # whether a tool happens to be in its own system prompt this turn.
+        self.get_connector_catalog = get_connector_catalog or (lambda: [])
         # Propose-then-save: workflow drafts are staged here (kind="flow_draft")
         # until the user approves them in the chat card. Part 2/3 reuse it for
         # kind="connector_write" and kind="rag_fix". None on deployments
@@ -236,7 +269,7 @@ class ConversationManager:
         called, instead of the model calling it and hitting a config error."""
         help_lines = ""
         write_lines = ""
-        if self.get_github():
+        if self.get_github() or self.get_gitlab():
             help_lines += (CONNECTOR_TOOL_HELP["github_issues"]
                           + CONNECTOR_TOOL_HELP["github_issue"]
                           + CONNECTOR_TOOL_HELP["github_prs"])
@@ -248,6 +281,7 @@ class ConversationManager:
                             + CONNECTOR_TOOL_HELP["ticket_transition"])
         if self.get_doc_connectors():
             help_lines += CONNECTOR_TOOL_HELP["confluence_search"]
+        if self.get_confluence():
             write_lines += CONNECTOR_TOOL_HELP["confluence_publish"]
         if self.get_specialists() is not None:
             write_lines += RAG_TOOL_HELP
@@ -527,6 +561,17 @@ class ConversationManager:
             raise ValueError(f"repository {ref!r} has no remote URL")
         return repo, repo["url"]
 
+    def _git_browser_for(self, url: str):
+        """Resolve the configured git provider that can actually browse this
+        URL (issues/PRs/comments) — github.com repos need GitHub configured,
+        gitlab.com (or a self-hosted GitLab host) repos need GitLab. Neither
+        provider can browse a repo hosted on the other's service, no matter
+        which is configured, so this is a host match, not a fallback chain."""
+        host = url.lower()
+        if "gitlab" in host:
+            return self.get_gitlab()
+        return self.get_github()
+
     def _flow_action(self, conversation_id: str, action: str, flow: dict,
                      run_id: str = "", **extra) -> None:
         """Announce a chat-driven flow change on the bus — the chat UI renders
@@ -707,16 +752,18 @@ class ConversationManager:
         tool, args, connector = payload["tool"], payload["args"], payload["connector"]
         try:
             if tool == "github_comment":
-                gh = self.get_github()
-                if gh is None:
-                    raise RuntimeError("GitHub is not configured or is disabled by policy")
                 _, url = self._resolve_repo(args, None)
+                gh = self._git_browser_for(url)
+                if gh is None:
+                    raise RuntimeError("GitHub/GitLab is not configured for this repository's "
+                                       "host, or it is disabled by policy")
                 return gh.comment_on_issue(url, int(args["number"]), str(args["body"]))
             if tool == "github_create_issue":
-                gh = self.get_github()
-                if gh is None:
-                    raise RuntimeError("GitHub is not configured or is disabled by policy")
                 _, url = self._resolve_repo(args, None)
+                gh = self._git_browser_for(url)
+                if gh is None:
+                    raise RuntimeError("GitHub/GitLab is not configured for this repository's "
+                                       "host, or it is disabled by policy")
                 return gh.create_issue(url, str(args["title"]), str(args.get("body", "")),
                                        labels=args.get("labels") or None)
             if tool == "ticket_comment":
@@ -730,8 +777,7 @@ class ConversationManager:
                     raise RuntimeError("no issue tracker configured or it is disabled by policy")
                 return tracker.transition_issue(str(args["key"]), str(args["to"]))
             if tool == "confluence_publish":
-                connectors = self.get_doc_connectors()
-                confluence = next((c for c in connectors if c.name == "confluence"), None)
+                confluence = self.get_confluence()
                 if confluence is None:
                     raise RuntimeError("Confluence is not configured or is disabled by policy")
                 return confluence.publish_page(
@@ -757,9 +803,9 @@ class ConversationManager:
         """Build a human-readable preview and stage the write — never executes."""
         try:
             if tool in ("github_comment", "github_create_issue"):
-                if self.get_github() is None:
-                    return "error: GitHub is not configured (Settings → Connectors)"
                 repo, url = self._resolve_repo(args, repo_id)
+                if self._git_browser_for(url) is None:
+                    return "error: GitHub/GitLab is not configured for this repository's host (Settings → Connectors)"
                 args = {**args, "repo": url}
                 preview = self._github_write_preview(tool, args, repo.get("name") or url)
                 return self._stage_write(conversation_id, tool, args, "github", preview)
@@ -772,8 +818,9 @@ class ConversationManager:
                     preview = f"Transition {args.get('key')} → {args.get('to')}"
                 return self._stage_write(conversation_id, tool, args, "tracker", preview)
             if tool == "confluence_publish":
-                if not self.get_doc_connectors():
-                    return "error: no document connector configured (Settings → Connectors)"
+                if self.get_confluence() is None:
+                    return "error: Confluence is not configured (Settings → Connectors) " \
+                           "— Notion has no publish support, only search"
                 mode = "Update" if args.get("page_id") else "Create"
                 target = args.get("page_id") or args.get("space") or "(default space)"
                 preview = (f"{mode} Confluence page ({target}):\n"
@@ -1029,6 +1076,13 @@ class ConversationManager:
                 return self._run_write_tool(tool, args, repo_id, conversation_id)
             if tool == "rag_review":
                 return self._run_rag_review_tool(args, repo_id, conversation_id)
+            if tool == "connector_status":
+                catalog = self.get_connector_catalog()
+                return json.dumps([
+                    {"id": c["id"], "kind": c["kind"], "title": c["title"],
+                     "configured": c["configured"], "active": c["active"],
+                     "disabled_by_policy": c.get("disabled", False)}
+                    for c in catalog])
             if tool == "search_code":
                 if not repo_id:
                     return "error: no repository attached to this conversation"
@@ -1052,25 +1106,25 @@ class ConversationManager:
                 return json.dumps([{"name": a["node"].qualified_name, "kind": a["node"].kind,
                                     "edge": a["edge_kind"], "dir": a["direction"]} for a in adj])
             if tool == "github_issues":
-                gh = self.get_github()
-                if gh is None:
-                    return "error: GitHub is not configured (Settings → Connectors)"
                 _, url = self._resolve_repo(args, repo_id)
+                gh = self._git_browser_for(url)
+                if gh is None:
+                    return "error: GitHub/GitLab is not configured for this repository's host (Settings → Connectors)"
                 issues = gh.list_issues(url, state=str(args.get("state") or "open"),
                                         labels=str(args.get("labels") or ""),
                                         limit=int(args.get("limit") or 20))
                 return json.dumps(issues[:20])
             if tool == "github_issue":
-                gh = self.get_github()
-                if gh is None:
-                    return "error: GitHub is not configured (Settings → Connectors)"
                 _, url = self._resolve_repo(args, repo_id)
+                gh = self._git_browser_for(url)
+                if gh is None:
+                    return "error: GitHub/GitLab is not configured for this repository's host (Settings → Connectors)"
                 return json.dumps(gh.get_issue(url, int(args["number"])))
             if tool == "github_prs":
-                gh = self.get_github()
-                if gh is None:
-                    return "error: GitHub is not configured (Settings → Connectors)"
                 _, url = self._resolve_repo(args, repo_id)
+                gh = self._git_browser_for(url)
+                if gh is None:
+                    return "error: GitHub/GitLab is not configured for this repository's host (Settings → Connectors)"
                 prs = gh.list_pull_requests(url, state=str(args.get("state") or "open"),
                                             limit=int(args.get("limit") or 20))
                 return json.dumps(prs[:20])

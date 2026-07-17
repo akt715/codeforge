@@ -42,6 +42,26 @@ def test_write_tools_only_advertised_when_connector_configured(container):
     assert "confluence_publish" in prompt
 
 
+def test_confluence_publish_not_advertised_for_notion_only(container):
+    """Regression: confluence_publish used to be gated on 'any doc connector
+    configured', which includes Notion — but Notion has no publish support
+    (search/read only), so a Notion-only setup advertised a write it could
+    never execute, then failed at approval time with a confusing error."""
+    chat = container.chat
+
+    class FakeNotion:
+        name = "notion"
+
+    chat.get_doc_connectors = lambda: [FakeNotion()]
+    prompt = chat._system_prompt()
+    assert "confluence_search" in prompt      # Notion covers search
+    assert "confluence_publish" not in prompt  # but not publish
+
+    out = chat._run_tool(None, {"tool": "confluence_publish",
+                                "args": {"title": "t", "body": "b"}})
+    assert "Confluence is not configured" in out and "Notion" in out
+
+
 # ---------------- staging never executes -----------------------------------------
 
 def test_github_comment_tool_stages_and_never_executes(container, indexed_repo):
@@ -92,17 +112,18 @@ def test_write_tool_without_configured_connector_reports_clearly(container):
     chat = container.chat
     chat.get_github = lambda: None
     out = chat._run_tool(None, {"tool": "github_comment",
-                                "args": {"repo": "x", "number": 1, "body": "hi"}})
+                                "args": {"repo": "https://github.com/acme/demo",
+                                        "number": 1, "body": "hi"}})
     assert "not configured" in out
 
     chat.get_tracker = lambda: None
     out = chat._run_tool(None, {"tool": "ticket_comment", "args": {"key": "X-1", "body": "hi"}})
     assert "no issue tracker configured" in out
 
-    chat.get_doc_connectors = lambda: []
+    chat.get_confluence = lambda: None
     out = chat._run_tool(None, {"tool": "confluence_publish",
                                 "args": {"title": "t", "body": "b", "space": "ENG"}})
-    assert "no document connector configured" in out
+    assert "Confluence is not configured" in out
 
 
 # ---------------- approve executes exactly the staged args ----------------------

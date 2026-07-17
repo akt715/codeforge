@@ -94,11 +94,33 @@ def test_github_tools_resolve_repo_and_call_provider(container, indexed_repo):
     assert all(u == "https://github.com/acme/demo.git" for _, u, *_ in calls)
 
 
-def test_github_tool_without_configured_connector_reports_clearly(container):
+def test_github_tool_without_configured_connector_reports_clearly(container, indexed_repo):
     chat = container.chat
+    container.db.execute("UPDATE repos SET url=? WHERE id=?",
+                         ("https://github.com/acme/demo.git", indexed_repo))
     chat.get_github = lambda: None
-    out = chat._run_tool(None, {"tool": "github_issues", "args": {"repo": "x"}})
+    out = chat._run_tool(indexed_repo, {"tool": "github_issues", "args": {}})
     assert "not configured" in out or "is not configured" in out
+
+
+def test_connector_status_tool_reports_live_catalog(container):
+    """The connector_status meta-tool always runs — no getter gates it — and
+    reflects the SAME catalog GET /api/connectors returns, so the model can
+    actively re-check "is Jira connected" instead of only inferring it from
+    whether ticket_fetch happens to be in its own tool list this turn."""
+    chat = container.chat
+    out = json.loads(chat._run_tool(None, {"tool": "connector_status", "args": {}}))
+    by_id = {c["id"]: c for c in out}
+    assert "jira" in by_id and "github" in by_id and "slack" in by_id
+    assert by_id["jira"]["configured"] is False
+    assert set(by_id["jira"]) == {"id", "kind", "title", "configured",
+                                  "active", "disabled_by_policy"}
+
+    container.reconfigure_connectors(jira_base_url="https://acme.atlassian.net",
+                                     jira_email="me@acme.com", jira_api_token="tok")
+    out = json.loads(chat._run_tool(None, {"tool": "connector_status", "args": {}}))
+    by_id = {c["id"]: c for c in out}
+    assert by_id["jira"]["configured"] is True and by_id["jira"]["active"] is True
 
 
 def test_ticket_fetch_tool_uses_issue_tracker(container):

@@ -187,6 +187,17 @@ def github_provider_for(settings):
     return None
 
 
+def gitlab_provider_for(settings):
+    """GitLab counterpart to github_provider_for: lets a GitHub-primary
+    deployment (create_git_provider picks GitHub when both tokens are set)
+    still browse/comment on GitLab-hosted repos from chat, instead of GitLab
+    access silently disappearing whenever a GitHub token is also configured."""
+    _load_builtins()
+    if settings.gitlab_token:
+        return _GIT["gitlab"](settings=settings)
+    return None
+
+
 def create_issue_tracker(settings) -> IssueTracker | None:
     _load_builtins()
     if settings.jira_base_url and settings.jira_api_token:
