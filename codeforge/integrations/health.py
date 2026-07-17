@@ -185,27 +185,50 @@ def probe_connector(connector_id: str, s) -> dict:
     if connector_id == "local_docs":
         return _untestable("reads local files at sync time — nothing to probe")
 
-    if connector_id in ("claude_code", "codex", "copilot"):
+    if connector_id in ("claude_code", "codex"):
+        # No server involved: CodeForge spawns the CLI directly, so "health"
+        # is just "is the binary on PATH (or bundled in the matching VS Code
+        # extension) and does a trivial turn succeed" — which also proves
+        # the CLI's own login session (claude login / codex login) is valid.
+        from codeforge.integrations.local_agents import find_claude_binary, find_codex_binary
+        from codeforge.llm.providers import ClaudeLocalProvider, CodexLocalProvider
+
+        finder, provider_cls, cli_name, login_hint = {
+            "claude_code": (find_claude_binary, ClaudeLocalProvider, "claude",
+                             "run `claude login` (any account, incl. Google-linked "
+                             "Claude.ai accounts), or install the Claude Code VS Code "
+                             "extension"),
+            "codex": (find_codex_binary, CodexLocalProvider, "codex",
+                      "run `codex login` (ChatGPT account), or install the OpenAI "
+                      "Codex VS Code extension"),
+        }[connector_id]
+
+        binary = finder()
+        if not binary:
+            return _fail(f"`{cli_name}` CLI not found — {login_hint}")
+
+        def call():
+            try:
+                provider_cls(settings=s).probe()
+            except Exception as exc:  # noqa: BLE001 — surfaced as the probe detail
+                raise RuntimeError(str(exc)) from exc
+            return _ok(f"`{cli_name}` CLI found at {binary} — account-login "
+                       "session verified, no API key used")
+        try:
+            return call()
+        except Exception as exc:  # noqa: BLE001
+            return _fail(f"CLI found but the turn failed: {exc}")
+
+    if connector_id == "copilot":
         if not s.bridge_url:
-            return _fail("not configured: bridge_url is empty — run "
-                         "`codeforge bridge` (or the VS Code Claude Bridge)")
+            return _untestable("Copilot runs through the VS Code Claude Bridge "
+                               "extension, not a standalone CLI — no local probe "
+                               "available without it configured")
         def call():
             r = _get(s.bridge_url)
             r.raise_for_status()
             info = r.json() if "json" in r.headers.get(
                 "content-type", "application/json") else {}
-            if connector_id == "claude_code":
-                return _ok("bridge reachable — runs your local `claude` CLI "
-                           "session (account login, no API key)")
-            if connector_id == "codex":
-                if info.get("codex_available") is False:
-                    return _fail("bridge reachable but no codex CLI found — "
-                                 "sign in via the ChatGPT VS Code extension "
-                                 "or put `codex` on PATH")
-                return _ok("codex CLI available through the bridge "
-                           "(ChatGPT account login, no API key)")
-            # copilot: the standalone bridge delegates to the VS Code
-            # extension; only report ok when this bridge claims support.
             if info.get("copilot_available"):
                 return _ok("Copilot CLI available through the bridge "
                            "(GitHub account login)")

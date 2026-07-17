@@ -10,6 +10,7 @@ platform needs no other changes.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Callable
 
 
 @dataclass(frozen=True)
@@ -28,6 +29,11 @@ class ConnectorManifest:
     config: tuple[ConfigField, ...] = ()
     # connectors without Settings-backed config can only be wired up in code
     sdk_only: bool = False
+    # Zero-config connectors (account-login CLIs) detect their own
+    # "configured" state instead of checking Settings fields — e.g. is the
+    # binary on PATH and does it have a valid login session. Takes no args,
+    # returns True/False; exceptions are treated as not-configured.
+    detect: Callable[[], bool] | None = None
 
 
 _MANIFESTS: dict[str, ConnectorManifest] = {}
@@ -64,8 +70,14 @@ def describe_connectors(settings, active_ids: set[str] | None = None) -> list[di
     for m in sorted(_MANIFESTS.values(), key=lambda m: (m.kind, m.id)):
         fields = [{"setting": f.setting, "secret": f.secret, "required": f.required,
                    "set": bool(getattr(settings, f.setting, ""))} for f in m.config]
-        configured = (not m.sdk_only
-                      and all(f["set"] for f in fields if f["required"]))
+        if m.detect is not None:
+            try:
+                configured = m.detect()
+            except Exception:  # noqa: BLE001 — treat a failing detector as absent
+                configured = False
+        else:
+            configured = (not m.sdk_only
+                          and all(f["set"] for f in fields if f["required"]))
         out.append({"id": m.id, "kind": m.kind, "title": m.title,
                     "capabilities": list(m.capabilities), "config": fields,
                     "sdk_only": m.sdk_only, "configured": configured,

@@ -87,6 +87,10 @@ function ConnectorCard({ c, onSaved }: { c: Connector; onSaved: () => void }) {
 
   const requiredSet = c.config.filter((f) => f.required && f.set).length;
   const requiredTotal = c.config.filter((f) => f.required).length;
+  // Zero-config connectors (account-login CLIs) have nothing to fill in —
+  // their status comes from auto-detection (binary on PATH + login session),
+  // not from a form. No Configure/Disconnect affordance for these.
+  const zeroConfig = c.config.length === 0 && !c.sdk_only;
 
   return (
     <div className={`card connector-card ${c.disabled ? "dimmed" : ""}`}>
@@ -105,21 +109,26 @@ function ConnectorCard({ c, onSaved }: { c: Connector; onSaved: () => void }) {
           {requiredSet}/{requiredTotal} required credentials set
         </div>
       )}
+      {zeroConfig && !c.configured && (
+        <div className="muted small">
+          not detected — sign in with the CLI, CodeForge picks it up automatically
+        </div>
+      )}
 
       <div className="row" style={{ marginTop: 8, gap: 6 }}>
-        {!c.sdk_only && (
+        {!c.sdk_only && !zeroConfig && (
           <button className="small" onClick={() => setOpen(!open)}>
             <Icon name="sliders" size={12} /> {open ? "Close" : "Configure"}
           </button>
         )}
-        {c.configured && (
+        {(c.configured || zeroConfig) && (
           <button className="small" disabled={busy !== ""} onClick={test}>
             {busy === "test"
               ? <Icon name="loader" spin size={12} />
               : <Icon name="zap" size={12} />} Test
           </button>
         )}
-        {c.configured && !c.sdk_only && (
+        {c.configured && !c.sdk_only && !zeroConfig && (
           <button className="small danger" disabled={busy !== ""} onClick={disconnect}>
             Disconnect
           </button>

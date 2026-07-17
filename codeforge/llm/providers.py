@@ -1,14 +1,30 @@
 """Built-in LLM providers: Anthropic, OpenAI, Gemini, Ollama (local),
-Bridge/Codex (VS Code), Mock (offline)."""
+Bridge/Codex (VS Code), local_cli (direct subprocess), Mock (offline)."""
 
 from __future__ import annotations
 
 import json
+import os
+import platform
+import subprocess
+import tempfile
+import uuid
 from typing import Iterator
 
 import httpx
 
+from codeforge.integrations.local_agents import find_claude_binary, find_codex_binary
 from codeforge.llm.base import LLMError, LLMProvider, register_llm, with_retries
+
+_WINDOWS = platform.system() == "Windows"
+
+
+def _needs_shell(binary: str) -> bool:
+    """Windows can't CreateProcess a .cmd/.bat shim directly (no shebang
+    support) — those must go through the shell. .exe binaries and every
+    POSIX executable are spawned directly, which is both simpler and safer
+    (no shell-quoting surface)."""
+    return _WINDOWS and binary.lower().endswith((".cmd", ".bat"))
 
 
 def _raise_bridge_error(resp: httpx.Response) -> None:
@@ -292,6 +308,225 @@ class CopilotProvider(_CliBridgeProvider):
     name = "copilot"
     prefix = "copilot"
     known_models = ["copilot"]
+
+
+# Every built-in CLI tool disabled: the CLI must act as a pure completion
+# engine, never an independent agent exploring its own filesystem (that was
+# the root cause of the old bridge's "out_of_domain" mis-answers — see
+# claude_service.js's header comment for the full history).
+_DISALLOWED_CLAUDE_TOOLS = ("Task,Bash,Glob,Grep,Read,Edit,MultiEdit,Write,"
+                            "NotebookEdit,WebFetch,WebSearch,TodoWrite")
+_CLI_TIMEOUT_S = 240
+
+
+def _run_cli_stream_json(binary: str, args: list[str], prompt: str) -> Iterator[str]:
+    """Spawn `binary args`, feed prompt on stdin, yield text deltas as the
+    CLI's --output-format stream-json emits them. No server/port involved —
+    this IS the local CLI turn, run in-process by the Python backend."""
+    import threading
+    import time
+
+    proc = subprocess.Popen(
+        [binary, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, text=True, bufsize=1, shell=_needs_shell(binary))
+    assert proc.stdin and proc.stdout
+    deadline = time.monotonic() + _CLI_TIMEOUT_S
+    timed_out = threading.Event()
+
+    def _watchdog():
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            timed_out.wait(remaining)
+        if proc.poll() is None:
+            timed_out.set()
+            proc.kill()
+
+    watchdog = threading.Thread(target=_watchdog, daemon=True)
+    watchdog.start()
+    try:
+        proc.stdin.write(prompt)
+        proc.stdin.close()
+        saw_result, is_error, error_detail = False, False, ""
+        for line in proc.stdout:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if event.get("type") == "stream_event":
+                delta = (event.get("event") or {}).get("delta") or {}
+                if delta.get("type") == "text_delta" and delta.get("text"):
+                    yield delta["text"]
+            elif event.get("type") == "result":
+                saw_result = True
+                is_error = bool(event.get("is_error"))
+                result_text = event.get("result") or ""
+                error_detail = result_text or event.get("subtype") or "unknown error"
+        proc.wait(timeout=5)
+        if timed_out.is_set():
+            raise LLMError(f"CLI turn timed out after {_CLI_TIMEOUT_S}s")
+        if is_error:
+            raise LLMError(f"CLI turn failed: {error_detail}")
+        if not saw_result and proc.returncode != 0:
+            stderr = proc.stderr.read()[:300] if proc.stderr else ""
+            raise LLMError(f"CLI exited with code {proc.returncode} before "
+                            f"producing a result: {stderr}")
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        raise LLMError(f"CLI turn timed out after {_CLI_TIMEOUT_S}s")
+    finally:
+        timed_out.set()  # release the watchdog if it's still waiting
+        if proc.poll() is None:
+            proc.kill()
+
+
+class _LocalCliProvider(LLMProvider):
+    """Runs the coding-agent CLI as a direct child process — no bridge
+    server, no port, no `bridge_url`. Each call is an isolated one-shot CLI
+    turn in an empty sandbox dir, mirroring the (now retired) standalone
+    Node bridge's process-isolation approach, just invoked in-process.
+
+    Authentication is whatever `claude login` / `codex login` already set up
+    on this machine (Google account, ChatGPT account, API key, etc.) — this
+    provider never touches credentials itself, it only shells out.
+    """
+
+    @staticmethod
+    def _flatten(messages: list[dict[str, str]]) -> str:
+        if len(messages) <= 1:
+            return messages[0]["content"] if messages else ""
+        transcript = "\n\n".join(
+            f"[{m['role'].upper()}]\n{m['content']}" for m in messages[:-1])
+        return f"Conversation so far:\n\n{transcript}\n\n[USER]\n{messages[-1]['content']}"
+
+    def complete(self, system, messages, max_tokens=4096, temperature=0.2) -> str:
+        chunks = list(self.stream(system, messages, max_tokens=max_tokens,
+                                   temperature=temperature))
+        return "".join(chunks)
+
+    def probe(self) -> str:
+        binary = self._find_binary()
+        if not binary:
+            raise LLMError(f"{self.cli_name} CLI not found on PATH. Install it and run "
+                            f"`{self.cli_name} login`, or install the matching VS Code "
+                            f"extension.")
+        return self.complete(
+            "You are a health check. Reply with the single word: ok.",
+            [{"role": "user", "content": "ping"}], max_tokens=16)
+
+    def _find_binary(self) -> str | None:
+        raise NotImplementedError
+
+
+@register_llm("claude_local")
+class ClaudeLocalProvider(_LocalCliProvider):
+    """Claude Code CLI, spawned directly — the `claude login` session on
+    this machine (any auth method: Google, Anthropic Console, API key)."""
+
+    name = "claude_local"
+    cli_name = "claude"
+    known_models = [
+        "claude-opus-4-8", "claude-sonnet-5", "claude-haiku-4-5",
+        "claude-opus-4-7", "claude-sonnet-4-6", "claude-fable-5",
+    ]
+
+    def __init__(self, settings=None):
+        self.model = (settings.llm_model if settings else None) or "claude-opus-4-8"
+
+    def _find_binary(self) -> str | None:
+        return find_claude_binary()
+
+    def stream(self, system, messages, max_tokens=4096, temperature=0.2) -> Iterator[str]:
+        binary = self._find_binary()
+        if not binary:
+            raise LLMError("claude CLI not found on PATH. Install it "
+                            "(https://claude.com/claude-code) and run `claude login`, "
+                            "or install the Claude Code VS Code extension.")
+        args = ["-p", "--output-format", "stream-json", "--include-partial-messages",
+                "--verbose", "--model", self.model,
+                "--disallowed-tools", _DISALLOWED_CLAUDE_TOOLS]
+        if system:
+            args += ["--system-prompt", system]
+        yield from _run_cli_stream_json(binary, args, self._flatten(messages))
+
+
+@register_llm("codex_local")
+class CodexLocalProvider(_LocalCliProvider):
+    """OpenAI Codex CLI, spawned directly — the `codex login` (ChatGPT
+    account) session on this machine."""
+
+    name = "codex_local"
+    cli_name = "codex"
+    known_models = ["codex"]
+
+    def __init__(self, settings=None):
+        self.model = (settings.llm_model if settings else None) or ""
+        if self.model.startswith("claude-") or self.model in ("codex", ""):
+            self.model = ""  # let the CLI use its own default
+
+    def _find_binary(self) -> str | None:
+        return find_codex_binary()
+
+    def stream(self, system, messages, max_tokens=4096, temperature=0.2) -> Iterator[str]:
+        # codex exec has no usable token-streaming output mode here (see
+        # _run_codex_exec) — the whole reply lands as one chunk once the
+        # process exits, same as the old bridge's non-streaming codex path.
+        binary = self._find_binary()
+        if not binary:
+            raise LLMError("codex CLI not found on PATH. Install it and run "
+                            "`codex login`, or install the OpenAI Codex VS Code extension.")
+        prompt_parts = []
+        if system:
+            prompt_parts.append(f"System instructions:\n{system}")
+        prompt_parts.append(
+            "The System instructions describe CodeForge platform tools. They are real "
+            "tools available to the caller, even though this Codex process runs in an "
+            "empty sandbox. When they require a raw JSON tool call, return that object "
+            "exactly; do not claim a tool or catalog is unavailable based on this sandbox.")
+        prompt_parts.append("Answer the user request. Do not modify files unless the "
+                             "prompt explicitly asks for code changes.")
+        prompt_parts.append(f"User request:\n{self._flatten(messages)}")
+        yield _run_codex_exec(binary, self.model, "\n\n".join(prompt_parts))
+
+
+def _run_codex_exec(binary: str, model: str, prompt: str) -> str:
+    """One-shot `codex exec`, mirroring the VS Code bridge extension's proven
+    invocation: read-only sandbox, cwd = an empty temp dir (codex can still
+    read/search its cwd on its own initiative even under --sandbox read-only,
+    so an empty dir leaves it nothing to "helpfully" investigate), final
+    reply read back from --output-last-message rather than parsed off stdout."""
+    with tempfile.TemporaryDirectory(prefix="codeforge-codex-sandbox-") as sandbox_dir:
+        output_path = os.path.join(tempfile.gettempdir(), f"codex-{uuid.uuid4().hex}.txt")
+        args = [binary, "exec", "--color", "never", "--sandbox", "read-only",
+                "--skip-git-repo-check", "--cd", sandbox_dir,
+                "--output-last-message", output_path]
+        if model:
+            args += ["--model", model]
+        args.append(prompt)
+        try:
+            # stdin must be closed (not piped open) — codex exec blocks
+            # waiting on stdin otherwise and the turn never completes.
+            proc = subprocess.run(args, cwd=sandbox_dir, stdin=subprocess.DEVNULL,
+                                   capture_output=True, text=True, timeout=_CLI_TIMEOUT_S,
+                                   shell=_needs_shell(binary))
+        except subprocess.TimeoutExpired:
+            raise LLMError(f"codex CLI turn timed out after {_CLI_TIMEOUT_S}s")
+        if proc.returncode != 0:
+            raise LLMError(f"codex exited with code {proc.returncode}: "
+                            f"{(proc.stderr or proc.stdout).strip()[:500]}")
+        try:
+            with open(output_path, "r") as f:
+                text = f.read().strip()
+        except OSError:
+            text = proc.stdout.strip()
+        finally:
+            try:
+                os.unlink(output_path)
+            except OSError:
+                pass
+        return text
 
 
 @register_llm("mock")
