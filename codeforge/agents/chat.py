@@ -455,11 +455,15 @@ class ConversationManager:
         repo_id, messages = self._prepare(conversation_id, text, repo_id)
         system = self._system_prompt()
         reply = ""
-        # `codex exec` emits a completed response as artificial stream chunks.
-        # Buffer it so a prose-prefixed/fenced tool call can be recovered before
-        # anything is sent to the browser. Native streaming providers keep the
-        # existing low-latency path below.
-        buffer_for_tool_recovery = self.llm.name == "codex"
+        # CLI-backed providers are agentic CLIs prone to protocol drift — a
+        # turn can mix prose with the tool JSON ("I'll pull up your boards
+        # first. {\"tool\": ...}"), which the first-char peek classifies as
+        # prose and streams verbatim: raw JSON leaks into the chat AND the
+        # tool never runs (observed live with claude_local/Opus). Buffer
+        # their turns so an embedded call is recovered before anything
+        # reaches the browser; API-key providers keep low-latency streaming.
+        buffer_for_tool_recovery = self.llm.name in (
+            "codex", "claude_local", "codex_local", "bridge", "copilot")
         for step in range(9):  # 1 initial turn + up to 8 tool round-trips
             self._progress(conversation_id, "asking the model…")
             chunks: list[str] = []
@@ -898,15 +902,23 @@ class ConversationManager:
                 if not notifiers:
                     return "error: no notification channel configured (Settings → Connectors)"
                 channel = str(args.get("channel") or "").strip()
+                # State each channel's REAL destination in the preview (email
+                # recipients come from SMTP config, not from the model) — an
+                # ungrounded preview left the model to narrate a recipient,
+                # and it invented a plausible-looking wrong address.
+                def _target(n):
+                    to = ", ".join(getattr(n, "recipients", []) or [])
+                    return f"{n.name} → {to}" if to else n.name
                 if channel:
-                    if not any(n.name == channel for n in notifiers):
+                    matched = [n for n in notifiers if n.name == channel]
+                    if not matched:
                         available = ", ".join(sorted(n.name for n in notifiers))
                         return (f"error: {channel!r} is not connected — connected "
                                 f"channels: {available}")
-                    target_desc = channel
+                    target_desc = _target(matched[0])
                 else:
                     target_desc = "every connected channel (" + \
-                        ", ".join(sorted(n.name for n in notifiers)) + ")"
+                        ", ".join(sorted(_target(n) for n in notifiers)) + ")"
                 preview = (f"Notify {target_desc}:\n"
                           f"{args.get('title', '')}\n\n{args.get('message', '')}")
                 return self._stage_write(conversation_id, tool, args, "notify", preview)

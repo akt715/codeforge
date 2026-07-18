@@ -59,6 +59,47 @@ def test_tracked_stream_records_errors(container):
     assert usage.totals["errors"] == 1
 
 
+def test_cli_provider_mixed_prose_and_tool_json_is_recovered_not_leaked(container):
+    """Regression (observed live with claude_local/Opus during demo
+    recording): a CLI-backed provider emitted prose AND the tool JSON in one
+    turn — the first-char peek classified it as prose, streamed the raw
+    protocol JSON into the chat, and never ran the tool. CLI-backed
+    providers now buffer each turn so the embedded call is recovered."""
+    chat = container.chat
+
+    class MixedTurnProvider(LLMProvider):
+        name = "claude_local"     # any CLI-backed name triggers buffering
+        model = "claude-opus-4-8"
+
+        def __init__(self):
+            self.turn = 0
+
+        def complete(self, system, messages, max_tokens=4096, temperature=0.2):
+            return "unused"
+
+        def stream(self, system, messages, max_tokens=4096, temperature=0.2):
+            self.turn += 1
+            if self.turn == 1:    # prose + protocol JSON mixed in one turn
+                yield "I'll pull up your boards first."
+                yield '{"tool": "list_boards", "args": {}}'
+            else:
+                yield "You have one board: ABC."
+
+    class FakeTracker:
+        name = "jira"
+
+        def list_boards(self):
+            return [{"key": "ABC", "name": "Acme"}]
+
+    chat.llm = MixedTurnProvider()
+    chat.get_tracker = lambda: FakeTracker()
+    cid = chat.create(None, "t")["id"]
+    chunks = list(chat.send_stream(cid, "show my boards"))
+    joined = "".join(chunks)
+    assert '"tool"' not in joined          # protocol JSON never reaches the UI
+    assert "one board: ABC" in joined      # and the tool actually ran
+
+
 def test_chat_stream_endpoint_ndjson(client, indexed_repo):
     cid = client.post("/api/conversations",
                       json={"repo_id": indexed_repo, "title": "t"}).json()["id"]

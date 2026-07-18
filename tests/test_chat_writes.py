@@ -275,6 +275,31 @@ def test_send_notification_targets_one_channel_by_name(container, client):
     assert sent == ["email"]
 
 
+def test_send_notification_preview_states_real_email_recipients(container):
+    """Regression (caught on video, take 4 of the demo): the preview said
+    only 'Notify email:' with no destination, so the model narrated a
+    recipient itself — and hallucinated a plausible-looking WRONG address.
+    The preview must state each channel's real destination so the card and
+    the model's own narration are grounded in config, not guesses."""
+    chat = container.chat
+
+    class FakeEmail:
+        name = "email"
+        recipients = ["me@outlook.com"]
+
+    class FakeSlack:
+        name = "slack"   # webhook — no recipients attribute to show
+
+    chat.get_notifiers = lambda: [FakeEmail(), FakeSlack()]
+    out = json.loads(chat._run_tool(None, {"tool": "send_notification", "args": {
+        "title": "t", "message": "m", "channel": "email"}}, conversation_id="c1"))
+    assert "email → me@outlook.com" in out["preview"]
+
+    out = json.loads(chat._run_tool(None, {"tool": "send_notification", "args": {
+        "title": "t", "message": "m"}}, conversation_id="c1"))
+    assert "email → me@outlook.com" in out["preview"] and "slack" in out["preview"]
+
+
 def test_send_notification_unknown_channel_reports_available_ones(container):
     chat = container.chat
 
