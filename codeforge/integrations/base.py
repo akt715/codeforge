@@ -52,6 +52,13 @@ class IssueTracker(ABC):
         list_issues. Optional capability."""
         raise NotImplementedError(f"{self.name} does not support listing tickets yet")
 
+    def list_boards(self) -> list[dict]:
+        """Boards/projects/teams this token can see — [{key, name}]. Lets a
+        caller discover the right `project` value for list_issues instead of
+        guessing a key. Optional capability (e.g. ServiceNow has no board/
+        project grouping — incidents are flat)."""
+        raise NotImplementedError(f"{self.name} does not support listing boards")
+
     def add_comment(self, key: str, body: str) -> dict:
         """Write-back (optional capability)."""
         raise NotImplementedError(f"{self.name} does not support comments yet")

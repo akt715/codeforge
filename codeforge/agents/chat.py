@@ -18,7 +18,11 @@ CHAT_SYSTEM = """TASK:chat
 You are CodeForge, an engineering assistant with deep knowledge of the
 user's repository, retrieved for you below. Answer precisely, cite files as
 path:line, and say so when the context is insufficient. When KNOWLEDGE
-entries are provided, use them and cite them as [KB:scope:title].
+entries are provided, use them and cite them as [KB:scope:title]. A tool
+result with a `url` field (tickets, issues, PRs, pages, CI runs) MUST be
+presented as a Markdown link — [ABC-123](https://.../browse/ABC-123), not
+the bare key or the raw URL as plain text — so the user can click straight
+through instead of copy-pasting.
 
 You may request ONE tool call per turn by replying with ONLY:
 {"tool": "<name>", "args": {...}}
@@ -92,7 +96,14 @@ CONNECTOR_TOOL_HELP = {
     "list_tickets": '- list_tickets: {"project"?: "...", "assignee"?: "...", '
                     '"status"?: "...", "limit"?: 30}  '
                     "→ list tickets on a board/project and/or assigned to a "
-                    "person, from the configured tracker (all filters optional)\n",
+                    "person, from the configured tracker (all filters optional). "
+                    "If the user asks for tickets on \"a board\"/\"a project\" "
+                    "without naming which one, call list_boards first and ask "
+                    "them to pick — don't guess a project key.\n",
+    "list_boards": '- list_boards: {}                                     '
+                   "→ list the boards/projects/teams visible to the configured "
+                   "tracker, so you can ask the user which one before "
+                   "list_tickets (not every tracker supports this)\n",
     "confluence_search": '- confluence_search: {"query": "..."}               '
                          "→ search fetched Confluence/Notion pages by title/text\n",
     "github_comment": '- github_comment: {"repo": "...", "number": 42, "body": "..."} '
@@ -293,7 +304,8 @@ class ConversationManager:
                             + CONNECTOR_TOOL_HELP["github_create_issue"])
         if self.get_tracker():
             help_lines += (CONNECTOR_TOOL_HELP["ticket_fetch"]
-                          + CONNECTOR_TOOL_HELP["list_tickets"])
+                          + CONNECTOR_TOOL_HELP["list_tickets"]
+                          + CONNECTOR_TOOL_HELP["list_boards"])
             write_lines += (CONNECTOR_TOOL_HELP["ticket_comment"]
                             + CONNECTOR_TOOL_HELP["ticket_transition"])
         if self.get_doc_connectors():
@@ -1216,6 +1228,16 @@ class ConversationManager:
                     status=str(args.get("status") or ""),
                     limit=int(args.get("limit") or 30))
                 return json.dumps(tickets) if tickets else "no matching tickets found"
+            if tool == "list_boards":
+                tracker = self.get_tracker()
+                if tracker is None:
+                    return "error: no issue tracker configured (Settings → Connectors)"
+                try:
+                    boards = tracker.list_boards()
+                except NotImplementedError:
+                    return (f"error: {tracker.name} has no boards/projects — "
+                            "call list_tickets without a project filter instead")
+                return json.dumps(boards) if boards else "no boards/projects found"
             if tool == "confluence_search":
                 connectors = self.get_doc_connectors()
                 if not connectors:

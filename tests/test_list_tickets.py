@@ -37,18 +37,20 @@ def _jira(tmp_path):
 def test_jira_list_issues_builds_jql_from_filters(tmp_path, monkeypatch):
     seen = {}
 
-    def fake_get(url, auth=None, params=None, timeout=None):
-        seen["url"], seen["params"] = url, params
+    def fake_post(url, auth=None, json=None, timeout=None):
+        seen["url"], seen["json"] = url, json
         return FakeResponse({"issues": [
             {"key": "ABC-1", "fields": {"summary": "Fix login",
              "status": {"name": "In Progress"},
              "assignee": {"displayName": "Alice", "emailAddress": "a@x.com"}}},
         ]})
 
-    monkeypatch.setattr(httpx, "get", fake_get)
+    monkeypatch.setattr(httpx, "post", fake_post)
     out = _jira(tmp_path).list_issues(project="ABC", assignee="a@x.com", status="In Progress")
-    assert seen["url"].endswith("/rest/api/2/search")
-    assert seen["params"]["jql"] == (
+    # POST /rest/api/3/search/jql — the retired GET /rest/api/2/search (410
+    # Gone as of 2026-07-18) must never be hit again.
+    assert seen["url"].endswith("/rest/api/3/search/jql")
+    assert seen["json"]["jql"] == (
         'project = "ABC" AND assignee = "a@x.com" AND status = "In Progress" '
         "ORDER BY updated DESC")
     assert out == [{"key": "ABC-1", "title": "Fix login", "status": "In Progress",
@@ -58,14 +60,28 @@ def test_jira_list_issues_builds_jql_from_filters(tmp_path, monkeypatch):
 def test_jira_list_issues_no_filters_lists_recent(tmp_path, monkeypatch):
     seen = {}
 
-    def fake_get(url, auth=None, params=None, timeout=None):
-        seen["params"] = params
+    def fake_post(url, auth=None, json=None, timeout=None):
+        seen["json"] = json
         return FakeResponse({"issues": []})
 
-    monkeypatch.setattr(httpx, "get", fake_get)
+    monkeypatch.setattr(httpx, "post", fake_post)
     out = _jira(tmp_path).list_issues()
-    assert seen["params"]["jql"] == "ORDER BY updated DESC"
+    assert seen["json"]["jql"] == "ORDER BY updated DESC"
     assert out == []
+
+
+def test_jira_list_issues_never_uses_the_retired_v2_search_endpoint(tmp_path, monkeypatch):
+    """Regression: GET /rest/api/2/search now returns 410 Gone on real Jira
+    Cloud sites (confirmed live 2026-07-18) — any code path that still
+    calls it must fail loudly in tests, not silently in production."""
+    def fail_get(url, **kw):
+        if "search" in url:
+            raise AssertionError(f"must not call the retired v2 search endpoint: {url}")
+        return FakeResponse({})
+    monkeypatch.setattr(httpx, "get", fail_get)
+    monkeypatch.setattr(httpx, "post",
+                        lambda url, **kw: FakeResponse({"issues": []}))
+    _jira(tmp_path).list_issues()
 
 
 # ---------------- Azure Boards -----------------------------------------------
@@ -181,6 +197,83 @@ def test_linear_list_issues_graphql_error_raises(tmp_path, monkeypatch):
         {"errors": [{"message": "bad filter"}]}))
     with pytest.raises(ValueError, match="bad filter"):
         tracker.list_issues()
+
+
+# ---------------- list_boards (discovery) --------------------------------------
+
+def test_jira_list_boards(tmp_path, monkeypatch):
+    monkeypatch.setattr(httpx, "get", lambda url, **kw: FakeResponse(
+        {"values": [{"key": "ABC", "name": "Acme Backend"},
+                    {"key": "ENG", "name": "Engineering"}]}))
+    out = _jira(tmp_path).list_boards()
+    assert out == [{"key": "ABC", "name": "Acme Backend"},
+                   {"key": "ENG", "name": "Engineering"}]
+
+
+def test_azure_boards_list_boards(tmp_path, monkeypatch):
+    tracker = create_issue_tracker(Settings(
+        _env_file=None, data_dir=tmp_path,
+        azure_boards_org_url="https://dev.azure.com/acme",
+        azure_boards_project="Web", azure_boards_pat="pat"))
+    monkeypatch.setattr(httpx, "get", lambda url, **kw: FakeResponse(
+        {"value": [{"name": "Web"}, {"name": "Mobile"}]}))
+    assert tracker.list_boards() == [{"key": "Web", "name": "Web"},
+                                     {"key": "Mobile", "name": "Mobile"}]
+
+
+def test_linear_list_boards(tmp_path, monkeypatch):
+    tracker = create_issue_tracker(Settings(
+        _env_file=None, data_dir=tmp_path, linear_api_key="lin_key"))
+    monkeypatch.setattr(httpx, "post", lambda *a, **kw: FakeResponse(
+        {"data": {"teams": {"nodes": [{"key": "ENG", "name": "Engineering"}]}}}))
+    assert tracker.list_boards() == [{"key": "ENG", "name": "Engineering"}]
+
+
+def test_servicenow_has_no_boards(tmp_path):
+    tracker = create_issue_tracker(Settings(
+        _env_file=None, data_dir=tmp_path,
+        servicenow_instance_url="https://acme.service-now.com",
+        servicenow_username="u", servicenow_password="p"))
+    with pytest.raises(NotImplementedError):
+        tracker.list_boards()
+
+
+def test_chat_list_boards_tool(container):
+    chat = container.chat
+    prompt = chat._system_prompt()
+    assert "list_boards" not in prompt
+
+    class FakeTracker:
+        name = "jira"
+        def list_boards(self):
+            return [{"key": "ABC", "name": "Acme Backend"}]
+
+    chat.get_tracker = lambda: FakeTracker()
+    prompt = chat._system_prompt()
+    assert "list_boards" in prompt
+
+    out = json.loads(chat._run_tool(None, {"tool": "list_boards", "args": {}}))
+    assert out == [{"key": "ABC", "name": "Acme Backend"}]
+
+
+def test_chat_list_boards_unsupported_tracker_reports_clearly(container):
+    chat = container.chat
+
+    class FakeTracker:
+        name = "servicenow"
+        def list_boards(self):
+            raise NotImplementedError
+
+    chat.get_tracker = lambda: FakeTracker()
+    out = chat._run_tool(None, {"tool": "list_boards", "args": {}})
+    assert "servicenow has no boards" in out and "list_tickets" in out
+
+
+def test_chat_list_boards_no_tracker_reports_clearly(container):
+    chat = container.chat
+    chat.get_tracker = lambda: None
+    out = chat._run_tool(None, {"tool": "list_boards", "args": {}})
+    assert "no issue tracker configured" in out
 
 
 # ---------------- chat tool ----------------------------------------------------

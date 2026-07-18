@@ -14,8 +14,8 @@ from codeforge.integrations.manifest import ConfigField, ConnectorManifest, conn
 @register_issue_tracker("jira")
 @connector(ConnectorManifest(
     id="jira", kind="issues", title="Jira",
-    capabilities=("get_issue", "list_issues", "add_comment", "update_issue",
-                  "list_transitions", "transition_issue"),
+    capabilities=("get_issue", "list_issues", "list_boards", "add_comment",
+                  "update_issue", "list_transitions", "transition_issue"),
     config=(ConfigField("jira_base_url"), ConfigField("jira_email"),
             ConfigField("jira_api_token", secret=True))))
 class JiraTracker(IssueTracker):
@@ -38,8 +38,20 @@ class JiraTracker(IssueTracker):
                 "status": (fields.get("status") or {}).get("name", ""),
                 "url": f"{self.base}/browse/{key}"}
 
+    def list_boards(self) -> list[dict]:
+        resp = httpx.get(f"{self.base}/rest/api/3/project/search",
+                         auth=self.auth, params={"maxResults": 100}, timeout=30)
+        resp.raise_for_status()
+        return [{"key": p["key"], "name": p.get("name", p["key"])}
+                for p in resp.json().get("values", [])]
+
     def list_issues(self, project: str = "", assignee: str = "",
                     status: str = "", limit: int = 30) -> list[dict]:
+        # Atlassian retired GET /rest/api/2/search (410 Gone, confirmed
+        # live 2026-07-18) in favor of POST /rest/api/3/search/jql —
+        # different HTTP method, versioned path, and response is
+        # cursor-paginated (nextPageToken) rather than startAt/total, though
+        # a single page covers our limit (<=100) so pagination isn't needed.
         clauses = []
         if project:
             clauses.append(f'project = "{project}"')
@@ -49,9 +61,9 @@ class JiraTracker(IssueTracker):
             clauses.append(f'status = "{status}"')
         jql = " AND ".join(clauses) + " ORDER BY updated DESC" if clauses \
             else "ORDER BY updated DESC"
-        resp = httpx.get(f"{self.base}/rest/api/2/search", auth=self.auth,
-                         params={"jql": jql, "maxResults": min(limit, 100),
-                                 "fields": "summary,status,assignee"}, timeout=30)
+        resp = httpx.post(f"{self.base}/rest/api/3/search/jql", auth=self.auth,
+                          json={"jql": jql, "maxResults": min(limit, 100),
+                                "fields": ["summary", "status", "assignee"]}, timeout=30)
         resp.raise_for_status()
         out = []
         for issue in resp.json().get("issues", []):
@@ -104,8 +116,8 @@ class JiraTracker(IssueTracker):
 @register_issue_tracker("azure_boards")
 @connector(ConnectorManifest(
     id="azure_boards", kind="issues", title="Azure Boards",
-    capabilities=("get_issue", "list_issues", "add_comment", "update_issue",
-                  "list_transitions", "transition_issue"),
+    capabilities=("get_issue", "list_issues", "list_boards", "add_comment",
+                  "update_issue", "list_transitions", "transition_issue"),
     config=(ConfigField("azure_boards_org_url"),
             ConfigField("azure_boards_project"),
             ConfigField("azure_boards_pat", secret=True))))
@@ -124,6 +136,13 @@ class AzureBoardsTracker(IssueTracker):
 
     def _item_url(self, key: str) -> str:
         return f"{self.base}/{self.project}/_apis/wit/workitems/{key}"
+
+    def list_boards(self) -> list[dict]:
+        resp = httpx.get(f"{self.base}/_apis/projects?{self.API}",
+                         auth=self.auth, timeout=30)
+        resp.raise_for_status()
+        return [{"key": p["name"], "name": p.get("name", "")}
+                for p in resp.json().get("value", [])]
 
     def get_issue(self, key: str) -> dict:
         resp = httpx.get(f"{self._item_url(key)}?{self.API}", auth=self.auth, timeout=30)
@@ -298,13 +317,25 @@ class ServiceNowTracker(IssueTracker):
 @register_issue_tracker("linear")
 @connector(ConnectorManifest(
     id="linear", kind="issues", title="Linear",
-    capabilities=("get_issue", "list_issues"),
+    capabilities=("get_issue", "list_issues", "list_boards"),
     config=(ConfigField("linear_api_key", secret=True),)))
 class LinearTracker(IssueTracker):
     name = "linear"
 
     def __init__(self, settings=None):
         self.api_key = settings.linear_api_key
+
+    def list_boards(self) -> list[dict]:
+        query = "query { teams(first: 100) { nodes { key name } } }"
+        resp = httpx.post("https://api.linear.app/graphql",
+                          headers={"Authorization": self.api_key},
+                          json={"query": query}, timeout=30)
+        resp.raise_for_status()
+        body = resp.json()
+        if body.get("errors"):
+            raise ValueError(body["errors"][0].get("message", "Linear query error"))
+        return [{"key": t["key"], "name": t.get("name", t["key"])}
+                for t in body["data"]["teams"]["nodes"]]
 
     def get_issue(self, key: str) -> dict:
         query = """query($id: String!) { issue(id: $id) {
