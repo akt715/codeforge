@@ -31,9 +31,12 @@ class ConnectorManifest:
     sdk_only: bool = False
     # Zero-config connectors (account-login CLIs) detect their own
     # "configured" state instead of checking Settings fields — e.g. is the
-    # binary on PATH and does it have a valid login session. Takes no args,
-    # returns True/False; exceptions are treated as not-configured.
-    detect: Callable[[], bool] | None = None
+    # binary on PATH and does it have a valid login session, or (for a
+    # connector whose only field has a non-empty default, like Copilot's
+    # bridge_url) a live reachability probe. Takes the current Settings
+    # (ignored by detectors that need no runtime config) and returns
+    # True/False; exceptions are treated as not-configured.
+    detect: Callable[[object], bool] | None = None
 
 
 _MANIFESTS: dict[str, ConnectorManifest] = {}
@@ -72,12 +75,20 @@ def describe_connectors(settings, active_ids: set[str] | None = None) -> list[di
                    "set": bool(getattr(settings, f.setting, ""))} for f in m.config]
         if m.detect is not None:
             try:
-                configured = m.detect()
+                configured = m.detect(settings)
             except Exception:  # noqa: BLE001 — treat a failing detector as absent
                 configured = False
-        else:
+        elif fields:
+            required = [f for f in fields if f["required"]]
+            # A connector with only optional fields (e.g. Copilot's bridge_url)
+            # has an empty `required` list — all([]) is vacuously True, which
+            # would call it "configured" with every field left blank. Fall
+            # back to "at least one optional field is set" in that case.
             configured = (not m.sdk_only
-                          and all(f["set"] for f in fields if f["required"]))
+                          and (all(f["set"] for f in required) if required
+                               else any(f["set"] for f in fields)))
+        else:
+            configured = not m.sdk_only
         out.append({"id": m.id, "kind": m.kind, "title": m.title,
                     "capabilities": list(m.capabilities), "config": fields,
                     "sdk_only": m.sdk_only, "configured": configured,

@@ -6,12 +6,31 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
 from codeforge.api.app import create_app
 from codeforge.config import Settings
 from codeforge.container import Container
+from codeforge.integrations import health
+
+
+@pytest.fixture(autouse=True)
+def _no_real_network_calls(monkeypatch):
+    """Nothing in this suite may reach the real network. Every connector
+    health probe AND the Copilot connector's live-reachability detect() (it
+    has no other way to tell "configured" apart from Settings.bridge_url's
+    non-empty default) go through health.httpx — refuse connections here so
+    a test that forgets to mock a specific response gets a clean, fast,
+    deterministic ConnectError instead of a real multi-second call out to
+    whatever happens to be listening on localhost:3998 on the machine
+    running the suite. Tests that need a specific bridge response set their
+    own monkeypatch.setattr(health.httpx, "get", ...) afterward, which wins."""
+    def refuse(url, *a, **kw):
+        raise httpx.ConnectError("network disabled in tests", request=httpx.Request("GET", url))
+    monkeypatch.setattr(health.httpx, "get", refuse)
+    monkeypatch.setattr(health.httpx, "post", refuse)
 
 
 @pytest.fixture

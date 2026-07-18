@@ -25,8 +25,17 @@ def _install(monkeypatch, claude: str | None = None, codex: str | None = None):
     monkeypatch.setattr(local_agents, "find_codex_binary", lambda: codex)
 
 
+def _fake_bridge(monkeypatch, payload: dict):
+    def fake_get(url, headers=None, auth=None, timeout=None, follow_redirects=None):
+        return httpx.Response(200, json=payload,
+                              headers={"content-type": "application/json"},
+                              request=httpx.Request("GET", url))
+    monkeypatch.setattr(health.httpx, "get", fake_get)
+
+
 def test_agent_clis_appear_in_catalog_as_agents_kind(client, monkeypatch):
     _install(monkeypatch, claude="/usr/local/bin/claude", codex=None)
+    _fake_bridge(monkeypatch, {"copilot_available": False})
     cat = _catalog(client)
     assert AGENT_IDS <= set(cat)
     for cid in AGENT_IDS:
@@ -42,12 +51,35 @@ def test_agent_clis_appear_in_catalog_as_agents_kind(client, monkeypatch):
                for f in cat["copilot"]["config"])
 
 
-def test_no_agent_cli_active_on_mock_platform(client):
+def test_copilot_not_configured_by_default_despite_bridge_url_default(client, monkeypatch):
+    """Regression: bridge_url defaults to http://localhost:3998 (never an
+    empty string), and Copilot's only config field is `required=False` — the
+    old field-based `all(f.set for f in required_fields)` is vacuously True
+    over an empty required-fields list, so Copilot reported "configured"
+    with nothing actually running at that URL. Copilot now uses a live
+    detect() like Claude/Codex, so a bridge that doesn't report
+    copilot_available (or isn't reachable at all) must NOT count."""
+    _fake_bridge(monkeypatch, {"status": "claude-service running"})  # no copilot_available key
+    cat = _catalog(client)
+    assert cat["copilot"]["configured"] is False
+
+    def unreachable(url, headers=None, auth=None, timeout=None, follow_redirects=None):
+        raise httpx.ConnectError("connection refused", request=httpx.Request("GET", url))
+    monkeypatch.setattr(health.httpx, "get", unreachable)
+    assert _catalog(client)["copilot"]["configured"] is False
+
+    _fake_bridge(monkeypatch, {"copilot_available": True})
+    assert _catalog(client)["copilot"]["configured"] is True
+
+
+def test_no_agent_cli_active_on_mock_platform(client, monkeypatch):
+    _fake_bridge(monkeypatch, {"copilot_available": False})
     cat = _catalog(client)
     assert not any(cat[cid]["active"] for cid in AGENT_IDS)
 
 
-def test_platform_provider_marks_claude_code_active(client, container):
+def test_platform_provider_marks_claude_code_active(client, container, monkeypatch):
+    _fake_bridge(monkeypatch, {"copilot_available": False})
     container.reconfigure_llm(llm_provider="claude_local")
     cat = _catalog(client)
     assert cat["claude_code"]["active"] is True
@@ -57,7 +89,8 @@ def test_platform_provider_marks_claude_code_active(client, container):
     assert _catalog(client)["claude_code"]["active"] is True
 
 
-def test_agent_profile_provider_marks_connector_active(client, container):
+def test_agent_profile_provider_marks_connector_active(client, container, monkeypatch):
+    _fake_bridge(monkeypatch, {"copilot_available": False})
     container.agent_profiles.set("security", provider="codex_local")
     cat = _catalog(client)
     assert cat["codex"]["active"] is True

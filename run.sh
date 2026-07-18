@@ -4,7 +4,9 @@ set -euo pipefail
 
 cd "$(dirname "$0")"
 
-PYTHON="${CODEFORGE_PYTHON:-../backend/.venv/bin/python}"
+# Use this project's virtual environment by default. Override when needed with
+# CODEFORGE_PYTHON=/path/to/python ./run.sh.
+PYTHON="${CODEFORGE_PYTHON:-.venv/bin/python}"
 PORT="${CODEFORGE_PORT:-8100}"
 
 if [ ! -x "$PYTHON" ]; then
