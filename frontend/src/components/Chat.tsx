@@ -40,10 +40,12 @@ interface PendingCard {
 
 const CONNECTOR_ICON: Record<string, string> = {
   github: "github", tracker: "tag", confluence: "book",
+  cicd: "zap", notify: "bell",
 };
 
 const CONNECTOR_LABEL: Record<string, string> = {
   github: "GitHub", tracker: "Tracker", confluence: "Confluence",
+  cicd: "CI/CD", notify: "Notification",
 };
 
 export default function Chat({ repo, onOpenStudio }: {

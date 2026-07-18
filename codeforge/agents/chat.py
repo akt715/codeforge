@@ -105,6 +105,18 @@ CONNECTOR_TOOL_HELP = {
                           '"space"?: "...", "page_id"?: "..."}  '
                           "→ PROPOSE creating (space) or updating (page_id) a "
                           "Confluence page (stages for approval)\n",
+    "ci_status": '- ci_status: {"run_id": "...", "repo"?: "..."}       '
+                "→ check a CI/CD run's status/result (read-only, runs immediately)\n",
+    "trigger_ci": '- trigger_ci: {"pipeline": "...", "repo"?: "...", "ref"?: "main", '
+                  '"inputs"?: {...}}  '
+                  "→ PROPOSE starting a CI/CD pipeline run (stages for approval; "
+                  "does not wait — check back with ci_status using the returned "
+                  "run_id)\n",
+    "send_notification": '- send_notification: {"title": "...", "message": "...", '
+                         '"channel"?: "slack|teams|google_chat|email"}  '
+                         "→ PROPOSE sending a message to a connected notification "
+                         "channel (stages for approval; omit channel to send to "
+                         "every connected channel)\n",
 }
 
 RAG_TOOL_HELP = (
@@ -283,6 +295,11 @@ class ConversationManager:
             help_lines += CONNECTOR_TOOL_HELP["confluence_search"]
         if self.get_confluence():
             write_lines += CONNECTOR_TOOL_HELP["confluence_publish"]
+        if self.get_cicd():
+            help_lines += CONNECTOR_TOOL_HELP["ci_status"]
+            write_lines += CONNECTOR_TOOL_HELP["trigger_ci"]
+        if self.get_notifiers():
+            write_lines += CONNECTOR_TOOL_HELP["send_notification"]
         if self.get_specialists() is not None:
             write_lines += RAG_TOOL_HELP
         system = CHAT_SYSTEM.replace("{connected_tools}", help_lines)
@@ -290,10 +307,11 @@ class ConversationManager:
             f"CONNECTOR WRITES (always staged, never immediate):\n{write_lines}"
             "WRITES ARE PROPOSALS, NEVER IMMEDIATE — every tool above only "
             "STAGES a pending action and shows the user a card with a preview; "
-            "it does not touch GitHub/Jira/Confluence/the knowledge base. The "
-            "user clicks Approve or Discard on the card — that is the only "
-            "path that executes anything. When you call one of these tools, "
-            "tell the user what you proposed and that it is awaiting their "
+            "it does not touch GitHub/Jira/Confluence/CI-CD/notification "
+            "channels/the knowledge base. The user clicks Approve or Discard on "
+            "the card — that is the only path that executes anything. When you "
+            "call one of these tools, tell the user what you proposed and "
+            "that it is awaiting their "
             "approval, then STOP — never say the action was done, and never "
             "retry the same write hoping it executes; approval happens in the "
             "UI, not by you calling the tool again.\n"
@@ -783,6 +801,31 @@ class ConversationManager:
                 return confluence.publish_page(
                     str(args["title"]), str(args["body"]),
                     space=str(args.get("space") or ""), page_id=str(args.get("page_id") or ""))
+            if tool == "trigger_ci":
+                cicd = self.get_cicd()
+                if cicd is None:
+                    raise RuntimeError("no CI/CD provider configured or it is disabled by policy")
+                repo_url = ""
+                if args.get("repo"):
+                    _, repo_url = self._resolve_repo(args, None)
+                return cicd.trigger(str(args["pipeline"]), ref=str(args.get("ref") or ""),
+                                    inputs=args.get("inputs") or {}, repo_url=repo_url)
+            if tool == "send_notification":
+                notifiers = self.get_notifiers()
+                if not notifiers:
+                    raise RuntimeError("no notification channel configured or it "
+                                       "is disabled by policy")
+                channel = str(args.get("channel") or "").strip()
+                targets = ([n for n in notifiers if n.name == channel] if channel
+                          else notifiers)
+                if channel and not targets:
+                    raise RuntimeError(f"{channel!r} is not connected or was "
+                                       "disabled by policy since this was proposed")
+                title, message = str(args.get("title", "")), str(args.get("message", ""))
+                results = {n.name: n.notify(title, message) for n in targets}
+                if not any(results.values()):
+                    raise RuntimeError(f"send failed on every channel: {results}")
+                return {"sent": results}
         except RuntimeError:
             raise
         except Exception as exc:  # noqa: BLE001 — surfaced to the caller as a 502
@@ -826,12 +869,37 @@ class ConversationManager:
                 preview = (f"{mode} Confluence page ({target}):\n"
                           f"Title: {args.get('title', '')}\n\n{args.get('body', '')}")
                 return self._stage_write(conversation_id, tool, args, "confluence", preview)
+            if tool == "trigger_ci":
+                if self.get_cicd() is None:
+                    return "error: no CI/CD provider configured (Settings → Connectors)"
+                where = f" on {args.get('repo')}" if args.get("repo") else ""
+                ref = f" @ {args.get('ref')}" if args.get("ref") else ""
+                preview = f"Trigger CI pipeline {args.get('pipeline')!r}{where}{ref}"
+                return self._stage_write(conversation_id, tool, args, "cicd", preview)
+            if tool == "send_notification":
+                notifiers = self.get_notifiers()
+                if not notifiers:
+                    return "error: no notification channel configured (Settings → Connectors)"
+                channel = str(args.get("channel") or "").strip()
+                if channel:
+                    if not any(n.name == channel for n in notifiers):
+                        available = ", ".join(sorted(n.name for n in notifiers))
+                        return (f"error: {channel!r} is not connected — connected "
+                                f"channels: {available}")
+                    target_desc = channel
+                else:
+                    target_desc = "every connected channel (" + \
+                        ", ".join(sorted(n.name for n in notifiers)) + ")"
+                preview = (f"Notify {target_desc}:\n"
+                          f"{args.get('title', '')}\n\n{args.get('message', '')}")
+                return self._stage_write(conversation_id, tool, args, "notify", preview)
         except ValueError as exc:
             return f"tool error: {exc}"
         return "unknown tool"
 
     WRITE_TOOLS = ("github_comment", "github_create_issue",
-                   "ticket_comment", "ticket_transition", "confluence_publish")
+                   "ticket_comment", "ticket_transition", "confluence_publish",
+                   "trigger_ci", "send_notification")
 
     # ---------------- RAG review + fixes (Part 3) --------------------------
     def _rag_fix_preview(self, finding: dict) -> str:
@@ -1147,6 +1215,14 @@ class ConversationManager:
                         if len(hits) >= 8:
                             break
                 return json.dumps(hits) if hits else "no matching pages found"
+            if tool == "ci_status":
+                cicd = self.get_cicd()
+                if cicd is None:
+                    return "error: no CI/CD provider configured (Settings → Connectors)"
+                repo_url = ""
+                if args.get("repo"):
+                    _, repo_url = self._resolve_repo(args, repo_id)
+                return json.dumps(cicd.run_status(str(args["run_id"]), repo_url=repo_url))
         except Exception as exc:  # noqa: BLE001 — tool errors go back to the model
             return f"tool error: {exc}"
         return "unknown tool"

@@ -1,8 +1,9 @@
 """Part 2: connector WRITE actions from chat — github_comment,
-github_create_issue, ticket_comment, ticket_transition, confluence_publish.
-Every write tool call only STAGES a pending action (kind="connector_write");
-nothing touches GitHub/Jira/Confluence until the user approves the card via
-POST .../pending/{id}/approve (or the /writes/... alias)."""
+github_create_issue, ticket_comment, ticket_transition, confluence_publish,
+trigger_ci. Every write tool call only STAGES a pending action
+(kind="connector_write"); nothing touches GitHub/Jira/Confluence/CI until the
+user approves the card via POST .../pending/{id}/approve (or the
+/writes/... alias)."""
 
 from __future__ import annotations
 
@@ -62,6 +63,19 @@ def test_confluence_publish_not_advertised_for_notion_only(container):
     assert "Confluence is not configured" in out and "Notion" in out
 
 
+def test_trigger_ci_only_advertised_when_cicd_configured(container):
+    chat = container.chat
+    prompt = chat._system_prompt()
+    assert "trigger_ci" not in prompt and "ci_status" not in prompt
+
+    class FakeCICD:
+        pass
+
+    chat.get_cicd = lambda: FakeCICD()
+    prompt = chat._system_prompt()
+    assert "trigger_ci" in prompt and "ci_status" in prompt
+
+
 # ---------------- staging never executes -----------------------------------------
 
 def test_github_comment_tool_stages_and_never_executes(container, indexed_repo):
@@ -106,6 +120,179 @@ def test_github_create_issue_tool_stages_with_labels_preview(container, indexed_
         conversation_id="c1"))
     assert out["proposed"]
     assert "bug" in out["preview"] and "Bug found" in out["preview"]
+
+
+def test_trigger_ci_stages_and_never_executes(container):
+    chat = container.chat
+
+    class FakeCICD:
+        def trigger(self, pipeline, ref="", inputs=None, repo_url=""):
+            raise AssertionError("staging must never call trigger()")
+
+    chat.get_cicd = lambda: FakeCICD()
+    out = json.loads(chat._run_tool(None, {"tool": "trigger_ci", "args": {
+        "pipeline": "ci.yml", "ref": "main"}}, conversation_id="c1"))
+    assert out["proposed"]
+    assert "ci.yml" in out["preview"] and "main" in out["preview"]
+
+    pending = chat.list_pending("c1")
+    assert pending[0]["kind"] == "connector_write"
+    assert pending[0]["payload"]["tool"] == "trigger_ci"
+
+
+def test_trigger_ci_approve_executes_and_returns_run_id(container, client):
+    chat = container.chat
+    cid = chat.create(None, "t")["id"]
+    calls = []
+
+    class FakeCICD:
+        def trigger(self, pipeline, ref="", inputs=None, repo_url=""):
+            calls.append((pipeline, ref, inputs, repo_url))
+            return {"run_id": "42", "url": "https://ci.example/runs/42", "status": "queued"}
+
+    chat.get_cicd = lambda: FakeCICD()
+    out = json.loads(chat._run_tool(None, {"tool": "trigger_ci",
+                                            "args": {"pipeline": "ci.yml"}},
+                                     conversation_id=cid))
+    pending_id = out["pending_id"]
+    assert calls == []
+
+    r = client.post(f"/api/conversations/{cid}/pending/{pending_id}/approve")
+    assert r.status_code == 200, r.text
+    assert calls == [("ci.yml", "", {}, "")]
+    assert r.json()["outcome"]["run_id"] == "42"
+
+
+def test_ci_status_is_read_only_and_runs_immediately_no_staging(container):
+    """Unlike trigger_ci, ci_status is a read (like ticket_fetch/github_issues)
+    — it must NOT go through the propose/approve flow."""
+    chat = container.chat
+
+    class FakeCICD:
+        def run_status(self, run_id, repo_url=""):
+            return {"run_id": run_id, "status": "completed", "url": "",
+                    "result": "success"}
+
+    chat.get_cicd = lambda: FakeCICD()
+    out = json.loads(chat._run_tool(None, {"tool": "ci_status", "args": {"run_id": "42"}}))
+    assert out == {"run_id": "42", "status": "completed", "url": "", "result": "success"}
+    assert "trigger_ci" not in str(out)  # sanity: this is the direct result, not a staging envelope
+    assert chat.list_pending("c1") == []
+
+
+def test_ci_tools_without_configured_connector_report_clearly(container):
+    chat = container.chat
+    chat.get_cicd = lambda: None
+    out = chat._run_tool(None, {"tool": "ci_status", "args": {"run_id": "1"}})
+    assert "no CI/CD provider configured" in out
+    out = chat._run_tool(None, {"tool": "trigger_ci", "args": {"pipeline": "ci.yml"}},
+                         conversation_id="c1")
+    assert "no CI/CD provider configured" in out
+
+
+def test_send_notification_only_advertised_when_notifier_configured(container):
+    chat = container.chat
+    prompt = chat._system_prompt()
+    assert "send_notification" not in prompt
+
+    class FakeSlack:
+        name = "slack"
+
+    chat.get_notifiers = lambda: [FakeSlack()]
+    prompt = chat._system_prompt()
+    assert "send_notification" in prompt
+
+
+def test_send_notification_stages_and_never_executes(container):
+    chat = container.chat
+
+    class FakeSlack:
+        name = "slack"
+        def notify(self, title, message, url=""):
+            raise AssertionError("staging must never call notify()")
+
+    chat.get_notifiers = lambda: [FakeSlack()]
+    out = json.loads(chat._run_tool(None, {"tool": "send_notification", "args": {
+        "title": "Heads up", "message": "deploy starting"}}, conversation_id="c1"))
+    assert out["proposed"]
+    assert "Heads up" in out["preview"] and "slack" in out["preview"]
+    pending = chat.list_pending("c1")
+    assert pending[0]["payload"]["tool"] == "send_notification"
+
+
+def test_send_notification_approve_sends_to_all_connected_channels(container, client):
+    chat = container.chat
+    cid = chat.create(None, "t")["id"]
+    sent = []
+
+    class FakeSlack:
+        name = "slack"
+        def notify(self, title, message, url=""):
+            sent.append(("slack", title, message))
+            return True
+
+    class FakeEmail:
+        name = "email"
+        def notify(self, title, message, url=""):
+            sent.append(("email", title, message))
+            return True
+
+    chat.get_notifiers = lambda: [FakeSlack(), FakeEmail()]
+    out = json.loads(chat._run_tool(None, {"tool": "send_notification", "args": {
+        "title": "Heads up", "message": "deploy starting"}}, conversation_id=cid))
+    pending_id = out["pending_id"]
+    assert sent == []
+
+    r = client.post(f"/api/conversations/{cid}/pending/{pending_id}/approve")
+    assert r.status_code == 200, r.text
+    assert sorted(sent) == [("email", "Heads up", "deploy starting"),
+                           ("slack", "Heads up", "deploy starting")]
+    assert r.json()["outcome"]["sent"] == {"slack": True, "email": True}
+
+
+def test_send_notification_targets_one_channel_by_name(container, client):
+    chat = container.chat
+    cid = chat.create(None, "t")["id"]
+    sent = []
+
+    class FakeSlack:
+        name = "slack"
+        def notify(self, title, message, url=""):
+            sent.append("slack")
+            return True
+
+    class FakeEmail:
+        name = "email"
+        def notify(self, title, message, url=""):
+            sent.append("email")
+            return True
+
+    chat.get_notifiers = lambda: [FakeSlack(), FakeEmail()]
+    out = json.loads(chat._run_tool(None, {"tool": "send_notification", "args": {
+        "title": "t", "message": "m", "channel": "email"}}, conversation_id=cid))
+    assert "email" in out["preview"] and "slack" not in out["preview"]
+    client.post(f"/api/conversations/{cid}/pending/{out['pending_id']}/approve")
+    assert sent == ["email"]
+
+
+def test_send_notification_unknown_channel_reports_available_ones(container):
+    chat = container.chat
+
+    class FakeSlack:
+        name = "slack"
+
+    chat.get_notifiers = lambda: [FakeSlack()]
+    out = chat._run_tool(None, {"tool": "send_notification", "args": {
+        "title": "t", "message": "m", "channel": "teams"}})
+    assert "'teams' is not connected" in out and "slack" in out
+
+
+def test_send_notification_without_configured_channel_reports_clearly(container):
+    chat = container.chat
+    chat.get_notifiers = lambda: []
+    out = chat._run_tool(None, {"tool": "send_notification",
+                                "args": {"title": "t", "message": "m"}})
+    assert "no notification channel configured" in out
 
 
 def test_write_tool_without_configured_connector_reports_clearly(container):
