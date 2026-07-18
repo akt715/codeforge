@@ -89,6 +89,10 @@ CONNECTOR_TOOL_HELP = {
                   "→ list pull/merge requests on a repo (GitHub or GitLab)\n",
     "ticket_fetch": '- ticket_fetch: {"key": "ABC-123"}                    '
                     "→ fetch an issue from Jira/Linear/the configured tracker\n",
+    "list_tickets": '- list_tickets: {"project"?: "...", "assignee"?: "...", '
+                    '"status"?: "...", "limit"?: 30}  '
+                    "→ list tickets on a board/project and/or assigned to a "
+                    "person, from the configured tracker (all filters optional)\n",
     "confluence_search": '- confluence_search: {"query": "..."}               '
                          "→ search fetched Confluence/Notion pages by title/text\n",
     "github_comment": '- github_comment: {"repo": "...", "number": 42, "body": "..."} '
@@ -288,7 +292,8 @@ class ConversationManager:
             write_lines += (CONNECTOR_TOOL_HELP["github_comment"]
                             + CONNECTOR_TOOL_HELP["github_create_issue"])
         if self.get_tracker():
-            help_lines += CONNECTOR_TOOL_HELP["ticket_fetch"]
+            help_lines += (CONNECTOR_TOOL_HELP["ticket_fetch"]
+                          + CONNECTOR_TOOL_HELP["list_tickets"])
             write_lines += (CONNECTOR_TOOL_HELP["ticket_comment"]
                             + CONNECTOR_TOOL_HELP["ticket_transition"])
         if self.get_doc_connectors():
@@ -1201,6 +1206,16 @@ class ConversationManager:
                 if tracker is None:
                     return "error: no issue tracker configured (Settings → Connectors)"
                 return json.dumps(tracker.get_issue(str(args["key"])))
+            if tool == "list_tickets":
+                tracker = self.get_tracker()
+                if tracker is None:
+                    return "error: no issue tracker configured (Settings → Connectors)"
+                tickets = tracker.list_issues(
+                    project=str(args.get("project") or ""),
+                    assignee=str(args.get("assignee") or ""),
+                    status=str(args.get("status") or ""),
+                    limit=int(args.get("limit") or 30))
+                return json.dumps(tickets) if tickets else "no matching tickets found"
             if tool == "confluence_search":
                 connectors = self.get_doc_connectors()
                 if not connectors:

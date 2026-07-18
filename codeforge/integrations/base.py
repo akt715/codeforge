@@ -40,6 +40,18 @@ class IssueTracker(ABC):
     def get_issue(self, key: str) -> dict:
         """Returns {key, title, description, status, url}."""
 
+    def list_issues(self, project: str = "", assignee: str = "",
+                    status: str = "", limit: int = 30) -> list[dict]:
+        """Lists tickets on a board/project and/or assigned to a person —
+        [{key, title, status, url, assignee}]. `project` is a board/project
+        key (Jira project key, Azure Boards project, Linear team key);
+        `assignee` is whatever identifier the tracker's API takes (Jira/
+        ServiceNow: email or username; Linear: display name substring).
+        Every filter is optional — no filters at all means "recent tickets
+        across everything visible to this token", same shape as GitHub's
+        list_issues. Optional capability."""
+        raise NotImplementedError(f"{self.name} does not support listing tickets yet")
+
     def add_comment(self, key: str, body: str) -> dict:
         """Write-back (optional capability)."""
         raise NotImplementedError(f"{self.name} does not support comments yet")

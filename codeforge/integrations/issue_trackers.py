@@ -14,7 +14,7 @@ from codeforge.integrations.manifest import ConfigField, ConnectorManifest, conn
 @register_issue_tracker("jira")
 @connector(ConnectorManifest(
     id="jira", kind="issues", title="Jira",
-    capabilities=("get_issue", "add_comment", "update_issue",
+    capabilities=("get_issue", "list_issues", "add_comment", "update_issue",
                   "list_transitions", "transition_issue"),
     config=(ConfigField("jira_base_url"), ConfigField("jira_email"),
             ConfigField("jira_api_token", secret=True))))
@@ -37,6 +37,32 @@ class JiraTracker(IssueTracker):
                 "description": fields.get("description") or "",
                 "status": (fields.get("status") or {}).get("name", ""),
                 "url": f"{self.base}/browse/{key}"}
+
+    def list_issues(self, project: str = "", assignee: str = "",
+                    status: str = "", limit: int = 30) -> list[dict]:
+        clauses = []
+        if project:
+            clauses.append(f'project = "{project}"')
+        if assignee:
+            clauses.append(f'assignee = "{assignee}"')
+        if status:
+            clauses.append(f'status = "{status}"')
+        jql = " AND ".join(clauses) + " ORDER BY updated DESC" if clauses \
+            else "ORDER BY updated DESC"
+        resp = httpx.get(f"{self.base}/rest/api/2/search", auth=self.auth,
+                         params={"jql": jql, "maxResults": min(limit, 100),
+                                 "fields": "summary,status,assignee"}, timeout=30)
+        resp.raise_for_status()
+        out = []
+        for issue in resp.json().get("issues", []):
+            fields = issue.get("fields", {})
+            out.append({"key": issue["key"], "title": fields.get("summary", ""),
+                        "status": (fields.get("status") or {}).get("name", ""),
+                        "url": f"{self.base}/browse/{issue['key']}",
+                        "assignee": (fields.get("assignee") or {}).get(
+                            "displayName", "") or (fields.get("assignee") or {}).get(
+                            "emailAddress", "")})
+        return out[:limit]
 
     def add_comment(self, key: str, body: str) -> dict:
         resp = httpx.post(f"{self.base}/rest/api/2/issue/{key}/comment",
@@ -78,7 +104,7 @@ class JiraTracker(IssueTracker):
 @register_issue_tracker("azure_boards")
 @connector(ConnectorManifest(
     id="azure_boards", kind="issues", title="Azure Boards",
-    capabilities=("get_issue", "add_comment", "update_issue",
+    capabilities=("get_issue", "list_issues", "add_comment", "update_issue",
                   "list_transitions", "transition_issue"),
     config=(ConfigField("azure_boards_org_url"),
             ConfigField("azure_boards_project"),
@@ -107,6 +133,35 @@ class AzureBoardsTracker(IssueTracker):
                 "description": fields.get("System.Description") or "",
                 "status": fields.get("System.State", ""),
                 "url": f"{self.base}/{self.project}/_workitems/edit/{key}"}
+
+    def list_issues(self, project: str = "", assignee: str = "",
+                    status: str = "", limit: int = 30) -> list[dict]:
+        proj = project or self.project
+        clauses = [f"[System.TeamProject] = '{proj}'"]
+        if assignee:
+            clauses.append(f"[System.AssignedTo] = '{assignee}'")
+        if status:
+            clauses.append(f"[System.State] = '{status}'")
+        wiql = ("SELECT [System.Id] FROM WorkItems WHERE "
+                + " AND ".join(clauses) + " ORDER BY [System.ChangedDate] DESC")
+        resp = httpx.post(f"{self.base}/{proj}/_apis/wit/wiql?{self.API}",
+                          auth=self.auth, json={"query": wiql}, timeout=30)
+        resp.raise_for_status()
+        ids = [str(r["id"]) for r in resp.json().get("workItems", [])[:limit]]
+        if not ids:
+            return []
+        resp = httpx.get(f"{self.base}/_apis/wit/workitems?{self.API}",
+                         auth=self.auth, params={"ids": ",".join(ids)}, timeout=30)
+        resp.raise_for_status()
+        out = []
+        for item in resp.json().get("value", []):
+            fields = item.get("fields", {})
+            out.append({"key": str(item["id"]), "title": fields.get("System.Title", ""),
+                       "status": fields.get("System.State", ""),
+                       "url": f"{self.base}/{proj}/_workitems/edit/{item['id']}",
+                       "assignee": (fields.get("System.AssignedTo") or {}).get(
+                           "displayName", "")})
+        return out[:limit]
 
     def add_comment(self, key: str, body: str) -> dict:
         resp = httpx.post(
@@ -149,7 +204,7 @@ class AzureBoardsTracker(IssueTracker):
 @register_issue_tracker("servicenow")
 @connector(ConnectorManifest(
     id="servicenow", kind="issues", title="ServiceNow",
-    capabilities=("get_issue", "add_comment", "update_issue",
+    capabilities=("get_issue", "list_issues", "add_comment", "update_issue",
                   "transition_issue"),
     config=(ConfigField("servicenow_instance_url"),
             ConfigField("servicenow_username"),
@@ -193,6 +248,35 @@ class ServiceNowTracker(IssueTracker):
         resp.raise_for_status()
         return resp.json().get("result", {})
 
+    def list_issues(self, project: str = "", assignee: str = "",
+                    status: str = "", limit: int = 30) -> list[dict]:
+        # ServiceNow incidents have no "project/board" grouping — `project`
+        # is accepted for interface parity but has nothing to filter on here.
+        query_parts = []
+        if assignee:
+            query_parts.append(f"assigned_toLIKE{assignee}")
+        if status:
+            state = self.STATES.get(status.strip().lower(), status)
+            query_parts.append(f"state={state}")
+        params = {"sysparm_limit": min(limit, 100),
+                  "sysparm_order_by": "sys_updated_on", "sysparm_order": "desc"}
+        if query_parts:
+            params["sysparm_query"] = "^".join(query_parts)
+        resp = httpx.get(self.table, auth=self.auth, params=params, timeout=30)
+        resp.raise_for_status()
+        out = []
+        for rec in resp.json().get("result", [])[:limit]:
+            assigned = rec.get("assigned_to")
+            assigned_name = (assigned.get("display_value", "")
+                             if isinstance(assigned, dict) else assigned) or ""
+            out.append({"key": rec.get("number", ""),
+                       "title": rec.get("short_description", ""),
+                       "status": rec.get("state", ""),
+                       "url": f"{self.base}/nav_to.do?uri=incident.do%3Fsys_id%3D"
+                              f"{rec.get('sys_id', '')}",
+                       "assignee": assigned_name})
+        return out
+
     def add_comment(self, key: str, body: str) -> dict:
         self._patch(key, {"work_notes": body})
         return {"id": "", "key": key}
@@ -214,7 +298,7 @@ class ServiceNowTracker(IssueTracker):
 @register_issue_tracker("linear")
 @connector(ConnectorManifest(
     id="linear", kind="issues", title="Linear",
-    capabilities=("get_issue",),
+    capabilities=("get_issue", "list_issues"),
     config=(ConfigField("linear_api_key", secret=True),)))
 class LinearTracker(IssueTracker):
     name = "linear"
@@ -233,3 +317,36 @@ class LinearTracker(IssueTracker):
         return {"key": issue["identifier"], "title": issue["title"],
                 "description": issue.get("description") or "",
                 "status": issue["state"]["name"], "url": issue["url"]}
+
+    def list_issues(self, project: str = "", assignee: str = "",
+                    status: str = "", limit: int = 30) -> list[dict]:
+        # `project` = team key (e.g. "ENG"); `assignee` matches the
+        # assignee's display name (Linear's filter API has no email lookup
+        # without an extra user-search round trip).
+        filters = []
+        if project:
+            filters.append('team: { key: { eq: $project } }')
+        if assignee:
+            filters.append('assignee: { name: { eqIgnoreCase: $assignee } }')
+        if status:
+            filters.append('state: { name: { eqIgnoreCase: $status } }')
+        filter_block = f"filter: {{ {', '.join(filters)} }}" if filters else ""
+        query = f"""query($project: String, $assignee: String, $status: String) {{
+                     issues(first: {min(limit, 100)}, {filter_block}
+                            orderBy: updatedAt) {{
+                       nodes {{ identifier title url state {{ name }}
+                                assignee {{ name }} }} }} }}"""
+        resp = httpx.post("https://api.linear.app/graphql",
+                          headers={"Authorization": self.api_key},
+                          json={"query": query, "variables": {
+                              "project": project or None, "assignee": assignee or None,
+                              "status": status or None}}, timeout=30)
+        resp.raise_for_status()
+        body = resp.json()
+        if body.get("errors"):
+            raise ValueError(body["errors"][0].get("message", "Linear query error"))
+        nodes = body["data"]["issues"]["nodes"]
+        return [{"key": n["identifier"], "title": n["title"],
+                 "status": n["state"]["name"], "url": n["url"],
+                 "assignee": (n.get("assignee") or {}).get("name", "")}
+                for n in nodes]
