@@ -23,7 +23,7 @@ class ConfigField:
 @dataclass(frozen=True)
 class ConnectorManifest:
     id: str
-    kind: str             # git | issues | notify | docs | cicd (cloud arrives later)
+    kind: str             # git | issues | notify | docs | cicd | agents | cloud
     title: str
     capabilities: tuple[str, ...]
     config: tuple[ConfigField, ...] = ()

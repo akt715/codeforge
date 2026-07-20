@@ -204,6 +204,28 @@ def probe_connector(connector_id: str, s) -> dict:
     if connector_id == "local_docs":
         return _untestable("reads local files at sync time — nothing to probe")
 
+    if connector_id == "gcp":
+        from codeforge.integrations.gcp import GCPProvider, gcp_detected
+        if not gcp_detected(s):
+            return _fail("not configured: paste a service-account key, or "
+                         "install the gcloud CLI and run `gcloud auth login`")
+        def call():
+            provider = GCPProvider(settings=s)
+            mode = provider.auth_mode
+            try:
+                token = provider.access_token()
+            except RuntimeError as exc:
+                return _fail(str(exc))
+            r = _get("https://www.googleapis.com/oauth2/v3/tokeninfo",
+                     {"Authorization": f"Bearer {token}"})
+            r.raise_for_status()
+            info = _json(r)
+            who = info.get("email") or info.get("aud", "?")
+            project = provider.project_id
+            return _ok(f"authenticated via {mode.replace('_', ' ')} as {who}"
+                       + (f" · project {project}" if project else ""))
+        return _http_probe(call)
+
     if connector_id in ("claude_code", "codex"):
         # No server involved: CodeForge spawns the CLI directly, so "health"
         # is just "is the binary on PATH (or bundled in the matching VS Code

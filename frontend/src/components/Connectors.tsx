@@ -174,8 +174,10 @@ const KIND_META: Record<string, { label: string; icon: string; blurb: string }> 
           blurb: "sync pages into the knowledge base" },
   notify: { label: "Notifications", icon: "bell",
             blurb: "approval requests and run updates" },
+  cloud: { label: "Cloud platforms", icon: "cloud",
+           blurb: "service-account or CLI-session access to cloud resources" },
 };
-const KIND_ORDER = ["agents", "git", "issues", "cicd", "docs", "notify"];
+const KIND_ORDER = ["agents", "git", "issues", "cicd", "cloud", "docs", "notify"];
 
 function StatusBadge({ c }: { c: Connector }) {
   if (c.disabled) return <span className="badge red">disabled by policy</span>;

@@ -181,6 +181,7 @@ def _load_builtins() -> None:
     import codeforge.integrations.agent_clis       # noqa: F401
     import codeforge.integrations.cicd             # noqa: F401
     import codeforge.integrations.doc_connectors   # noqa: F401
+    import codeforge.integrations.gcp              # noqa: F401
     import codeforge.integrations.git_providers    # noqa: F401
     import codeforge.integrations.issue_trackers   # noqa: F401
     import codeforge.integrations.notifiers        # noqa: F401

@@ -122,11 +122,32 @@ CONNECTOR_TOOL_HELP = {
                           "Confluence page (stages for approval)\n",
     "ci_status": '- ci_status: {"run_id": "...", "repo"?: "..."}       '
                 "→ check a CI/CD run's status/result (read-only, runs immediately)\n",
+    "gcp_projects": '- gcp_projects: {"limit"?: 30}                       '
+                    "→ list GCP projects visible to the configured credentials "
+                    "(read-only, runs immediately)\n",
+    "gcp_resources": '- gcp_resources: {"service": "...", "project"?: "...", '
+                     '"region"?: "-", "bucket"?: "...", "prefix"?: "...", '
+                     '"limit"?: 50}  '
+                     "→ list GCP resources (read-only, runs immediately). "
+                     "service is one of: buckets, objects (requires bucket), "
+                     "run, compute, gke, functions, sql, pubsub, secrets "
+                     "(metadata only — never payloads/versions), "
+                     "service_accounts, builds, build_triggers, bq_datasets\n",
+    "gcp_logs": '- gcp_logs: {"project"?: "...", "filter"?: "...", '
+                '"severity"?: "ERROR", "hours"?: 1, "limit"?: 30}  '
+                "→ tail Cloud Logging entries (read-only, runs immediately)\n",
     "trigger_ci": '- trigger_ci: {"pipeline": "...", "repo"?: "...", "ref"?: "main", '
                   '"inputs"?: {...}}  '
                   "→ PROPOSE starting a CI/CD pipeline run (stages for approval; "
                   "does not wait — check back with ci_status using the returned "
                   "run_id)\n",
+    "gcp_build_run": '- gcp_build_run: {"trigger": "<id or name>", "project"?: "...", '
+                     '"branch"?: "main"}  '
+                     "→ PROPOSE running a Cloud Build trigger (stages for approval)\n",
+    "gcp_instance_power": '- gcp_instance_power: {"instance": "...", "zone": "...", '
+                          '"action": "start|stop", "project"?: "..."}  '
+                          "→ PROPOSE starting/stopping a Compute Engine instance "
+                          "(stages for approval)\n",
     "send_notification": '- send_notification: {"title": "...", "message": "...", '
                          '"channel"?: "slack|teams|google_chat|email"}  '
                          "→ PROPOSE sending a message to a connected notification "
@@ -244,7 +265,8 @@ class ConversationManager:
                  get_doc_connectors=None, resolver=None, get_repo=None,
                  get_flows=None, get_flow_runs=None, pending=None,
                  get_specialists=None, get_connector_catalog=None,
-                 get_cicd=None, get_notifiers=None, get_gitlab=None):
+                 get_cicd=None, get_notifiers=None, get_gitlab=None,
+                 get_gcp=None):
         self.db = db
         self.llm = llm
         self.retriever = retriever
@@ -278,6 +300,8 @@ class ConversationManager:
         self.get_specialists = get_specialists or (lambda: None)
         # CI/CD trigger + notifications (chat.trigger_ci / chat.notify).
         self.get_cicd = get_cicd or (lambda: None)
+        # Google Cloud (read-only inventory tools): same getter pattern.
+        self.get_gcp = get_gcp or (lambda: None)
         self.get_notifiers = get_notifiers or (lambda: [])
         # The full connector catalog (same payload as GET /api/connectors),
         # for the connector_status meta-tool: lets the model actively
@@ -315,6 +339,12 @@ class ConversationManager:
         if self.get_cicd():
             help_lines += CONNECTOR_TOOL_HELP["ci_status"]
             write_lines += CONNECTOR_TOOL_HELP["trigger_ci"]
+        if self.get_gcp():
+            help_lines += (CONNECTOR_TOOL_HELP["gcp_projects"]
+                           + CONNECTOR_TOOL_HELP["gcp_resources"]
+                           + CONNECTOR_TOOL_HELP["gcp_logs"])
+            write_lines += (CONNECTOR_TOOL_HELP["gcp_build_run"]
+                            + CONNECTOR_TOOL_HELP["gcp_instance_power"])
         if self.get_notifiers():
             write_lines += CONNECTOR_TOOL_HELP["send_notification"]
         if self.get_specialists() is not None:
@@ -831,6 +861,32 @@ class ConversationManager:
                     _, repo_url = self._resolve_repo(args, None)
                 return cicd.trigger(str(args["pipeline"]), ref=str(args.get("ref") or ""),
                                     inputs=args.get("inputs") or {}, repo_url=repo_url)
+            if tool == "gcp_build_run":
+                gcp = self.get_gcp()
+                if gcp is None:
+                    raise RuntimeError("Google Cloud is not configured or is disabled by policy")
+                trigger = str(args["trigger"])
+                project = str(args.get("project") or "")
+                if not re.fullmatch(r"[0-9a-f-]{8,}", trigger):
+                    # not id-shaped — resolve a name to an id via list_build_triggers
+                    matches = [t for t in gcp.list_build_triggers(project=project)
+                              if t.get("name") == trigger]
+                    if not matches:
+                        raise RuntimeError(f"no build trigger named {trigger!r}")
+                    if len(matches) > 1:
+                        raise RuntimeError(f"multiple build triggers named {trigger!r} — "
+                                           "use its id instead")
+                    trigger = matches[0]["id"]
+                return gcp.run_build_trigger(trigger, project=project,
+                                             branch=str(args.get("branch") or ""))
+            if tool == "gcp_instance_power":
+                gcp = self.get_gcp()
+                if gcp is None:
+                    raise RuntimeError("Google Cloud is not configured or is disabled by policy")
+                return gcp.set_instance_power(
+                    str(args["instance"]), str(args["zone"]),
+                    str(args.get("action") or "").lower() == "start",
+                    project=str(args.get("project") or ""))
             if tool == "send_notification":
                 notifiers = self.get_notifiers()
                 if not notifiers:
@@ -897,6 +953,24 @@ class ConversationManager:
                 ref = f" @ {args.get('ref')}" if args.get("ref") else ""
                 preview = f"Trigger CI pipeline {args.get('pipeline')!r}{where}{ref}"
                 return self._stage_write(conversation_id, tool, args, "cicd", preview)
+            if tool == "gcp_build_run":
+                if self.get_gcp() is None:
+                    return "error: Google Cloud is not configured (Settings → Connectors)"
+                project = f" in project {args.get('project')}" if args.get("project") else ""
+                branch = args.get("branch") or "main"
+                preview = (f"Run Cloud Build trigger {args.get('trigger')!r}{project} "
+                          f"on branch {branch!r}")
+                return self._stage_write(conversation_id, tool, args, "gcp", preview)
+            if tool == "gcp_instance_power":
+                if self.get_gcp() is None:
+                    return "error: Google Cloud is not configured (Settings → Connectors)"
+                action = str(args.get("action") or "").lower()
+                if action not in ("start", "stop"):
+                    return "error: action must be 'start' or 'stop'"
+                project = f" (project {args.get('project')})" if args.get("project") else ""
+                preview = (f"{action.capitalize()} Compute Engine instance "
+                          f"{args.get('instance')!r} in zone {args.get('zone')!r}{project}")
+                return self._stage_write(conversation_id, tool, args, "gcp", preview)
             if tool == "send_notification":
                 notifiers = self.get_notifiers()
                 if not notifiers:
@@ -928,7 +1002,8 @@ class ConversationManager:
 
     WRITE_TOOLS = ("github_comment", "github_create_issue",
                    "ticket_comment", "ticket_transition", "confluence_publish",
-                   "trigger_ci", "send_notification")
+                   "trigger_ci", "send_notification",
+                   "gcp_build_run", "gcp_instance_power")
 
     # ---------------- RAG review + fixes (Part 3) --------------------------
     def _rag_fix_preview(self, finding: dict) -> str:
@@ -1162,6 +1237,50 @@ class ConversationManager:
     FLOW_TOOLS = ("list_node_types", "list_flows", "get_flow", "propose_flow",
                   "create_flow", "update_flow", "run_flow")
 
+    GCP_SERVICES = ("buckets", "objects", "run", "compute", "gke", "functions",
+                    "sql", "pubsub", "secrets", "service_accounts", "builds",
+                    "build_triggers", "bq_datasets")
+
+    def _run_gcp_resources(self, gcp, args: dict) -> str:
+        """Dispatch gcp_resources to the matching provider method — one
+        compact chat tool instead of one tool per GCP service."""
+        service = str(args.get("service") or "").strip().lower()
+        if service not in self.GCP_SERVICES:
+            return (f"error: unknown service {service!r} — valid values: "
+                    f"{', '.join(self.GCP_SERVICES)}")
+        project = str(args.get("project", ""))
+        limit = int(args.get("limit", 50))
+        if service == "buckets":
+            return json.dumps(gcp.list_buckets(project=project, limit=limit))
+        if service == "objects":
+            bucket = str(args.get("bucket") or "")
+            if not bucket:
+                return "error: service=objects requires args.bucket"
+            return json.dumps(gcp.list_bucket_objects(
+                bucket, prefix=str(args.get("prefix", "")), limit=limit))
+        if service == "run":
+            return json.dumps(gcp.list_run_services(
+                project=project, region=str(args.get("region", "") or "-"), limit=limit))
+        if service == "compute":
+            return json.dumps(gcp.list_compute_instances(project=project, limit=limit))
+        if service == "gke":
+            return json.dumps(gcp.list_gke_clusters(project=project))
+        if service == "functions":
+            return json.dumps(gcp.list_functions(project=project, limit=limit))
+        if service == "sql":
+            return json.dumps(gcp.list_sql_instances(project=project))
+        if service == "pubsub":
+            return json.dumps(gcp.list_pubsub_topics(project=project, limit=limit))
+        if service == "secrets":
+            return json.dumps(gcp.list_secrets(project=project, limit=limit))
+        if service == "service_accounts":
+            return json.dumps(gcp.list_service_accounts(project=project))
+        if service == "builds":
+            return json.dumps(gcp.list_builds(project=project, limit=limit))
+        if service == "build_triggers":
+            return json.dumps(gcp.list_build_triggers(project=project))
+        return json.dumps(gcp.list_bq_datasets(project=project))
+
     def _run_tool(self, repo_id: str | None, call: dict,
                   conversation_id: str = "") -> str:
         args = call.get("args", {})
@@ -1272,6 +1391,31 @@ class ConversationManager:
                 if args.get("repo"):
                     _, repo_url = self._resolve_repo(args, repo_id)
                 return json.dumps(cicd.run_status(str(args["run_id"]), repo_url=repo_url))
+            if tool in ("gcp_projects", "gcp_buckets", "gcp_run_services",
+                       "gcp_resources", "gcp_logs"):
+                gcp = self.get_gcp()
+                if gcp is None:
+                    return ("error: Google Cloud is not configured (Settings → "
+                            "Connectors → Google Cloud: paste a service-account "
+                            "key or sign in with `gcloud auth login`)")
+                if tool == "gcp_projects":
+                    return json.dumps(gcp.list_projects(
+                        limit=int(args.get("limit", 30))))
+                if tool == "gcp_buckets":  # back-compat; no longer advertised
+                    return json.dumps(gcp.list_buckets(
+                        project=str(args.get("project", ""))))
+                if tool == "gcp_run_services":  # back-compat; no longer advertised
+                    return json.dumps(gcp.list_run_services(
+                        project=str(args.get("project", "")),
+                        region=str(args.get("region", "") or "-")))
+                if tool == "gcp_logs":
+                    return json.dumps(gcp.read_logs(
+                        project=str(args.get("project", "")),
+                        filter=str(args.get("filter", "")),
+                        severity=str(args.get("severity", "")),
+                        hours=int(args.get("hours", 1)),
+                        limit=int(args.get("limit", 30))))
+                return self._run_gcp_resources(gcp, args)
         except Exception as exc:  # noqa: BLE001 — tool errors go back to the model
             return f"tool error: {exc}"
         return "unknown tool"

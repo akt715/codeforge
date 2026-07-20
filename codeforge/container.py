@@ -34,6 +34,7 @@ from codeforge.integrations.base import (create_cicd_provider, create_doc_connec
                                          create_git_provider, create_issue_tracker,
                                          create_notifiers, github_provider_for,
                                          gitlab_provider_for)
+from codeforge.integrations.gcp import create_gcp_provider
 from codeforge.llm.base import available_llm_providers, create_llm, known_models_by_provider
 from codeforge.knowledge import KnowledgeService
 from codeforge.observability import setup_logging
@@ -97,6 +98,7 @@ class Container:
         self.notifiers = create_notifiers(self.settings)
         self.doc_connectors = create_doc_connectors(self.settings)
         self.cicd = create_cicd_provider(self.settings)
+        self.gcp = create_gcp_provider(self.settings)
         self.approval_tokens = ApprovalTokens(self.settings.approval_secret,
                                               self.settings.data_dir)
         self.api_keys = ApiKeyService(self.storage.store("auth"))
@@ -145,6 +147,7 @@ class Container:
             get_doc_connectors=lambda: [d for d in self.doc_connectors
                                         if self.policies.connector_allowed(d.name)],
             get_cicd=lambda: self._allowed(self.cicd),
+            get_gcp=lambda: self._allowed(self.gcp),
             get_notifiers=self._active_notifiers,
             resolver=self.resolver, get_repo=self.pipeline.get_repo,
             # flow authoring from chat — getters because flows/flow_runs are
@@ -348,6 +351,7 @@ class Container:
             # agent-CLI connectors point where the user just said
             self.reconfigure_llm(bridge_url=self.settings.bridge_url)
         self.cicd = create_cicd_provider(self.settings)
+        self.gcp = create_gcp_provider(self.settings)
         self.workflows.pr_manager.git_provider = self.git_provider
         save_overrides(self.settings.data_dir, changes)
         return self.connector_catalog()
@@ -366,7 +370,7 @@ class Container:
         from codeforge.integrations.manifest import describe_connectors
         active = {p.name for p in [self.git_provider, self.github_browser,
                                    self.gitlab_browser, self.issue_tracker,
-                                   self.cicd] if p}
+                                   self.cicd, self.gcp] if p}
         active |= {n.name for n in self.notifiers}
         active |= {d.name for d in self.doc_connectors}
         active |= self._active_agent_clis()

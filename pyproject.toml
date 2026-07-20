@@ -24,6 +24,7 @@ codeforge-server = "codeforge.api.app:main"
 [project.optional-dependencies]
 neo4j = ["neo4j>=5.15"]
 metrics = ["psutil>=5.9"]
+gcp = ["google-auth>=2.20"]
 dev = ["pytest>=8.0", "pytest-asyncio>=0.23", "ruff>=0.3"]
 
 [tool.setuptools.packages.find]

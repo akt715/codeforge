@@ -51,6 +51,7 @@ EDITABLE_CONNECTOR_FIELDS = frozenset({
     "smtp_from", "smtp_to",
     "confluence_base_url", "confluence_email", "confluence_api_token",
     "confluence_space_key", "notion_api_key",
+    "gcp_auth_mode", "gcp_service_account_json", "gcp_project_id",
 })
 # Pipeline/validation knobs, hot-applied: their consumers read settings at
 # use time, so swapping the settings object on them takes effect immediately.
@@ -72,6 +73,7 @@ SECRET_FIELDS = frozenset({
     "slack_webhook_url", "teams_webhook_url", "google_chat_webhook_url",
     "smtp_password", "approval_secret",
     "confluence_api_token", "notion_api_key",
+    "gcp_service_account_json",
 })
 
 # Allowed values for the selectable backends, used to validate runtime edits.
@@ -170,6 +172,9 @@ class Settings(BaseSettings):
     smtp_starttls: bool = True
     confluence_space_key: str = ""         # default space for knowledge sync
     notion_api_key: str = ""
+    gcp_auth_mode: str = ""                # "" (auto) | service_account | gcloud
+    gcp_service_account_json: str = ""     # key JSON (or path to the key file)
+    gcp_project_id: str = ""               # "" = key's project / gcloud config
     webhook_secret: str = ""               # shared secret for /webhooks/github
     approval_secret: str = ""              # HMAC key for one-click approval links
                                            # ("" = auto-generated, persisted in data_dir)
