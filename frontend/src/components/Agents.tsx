@@ -38,6 +38,12 @@ function AgentCard({ agent, catalog, onSaved }: {
     || (maxTokens ? Number(maxTokens) : 0) !== p.max_tokens
     || (maxSteps ? Number(maxSteps) : 0) !== (p.max_steps || 0);
   const custom = p.provider || p.model;
+  // Progressive disclosure: an untouched, enabled agent is the common case
+  // (12 of these render at once) — collapse it to a one-line summary. Open
+  // by default only the ones that already need a look: customized routing
+  // or disabled. Once a user opens a card by hand, respect that instead of
+  // re-collapsing it on save.
+  const [open, setOpen] = useState(Boolean(custom) || !p.enabled);
 
   const save = async (changes?: Record<string, unknown>) => {
     setBusy("save");
@@ -61,21 +67,29 @@ function AgentCard({ agent, catalog, onSaved }: {
   };
 
   return (
-    <div className="card" style={{ opacity: p.enabled ? 1 : 0.55 }}>
-      <div className="row spread">
-        <div>
-          <strong>{agent.title}</strong>{" "}
-          <span className="badge purple">{agent.node_type}</span>{" "}
-          {custom ? <span className="badge blue">custom LLM</span>
-            : <span className="badge">platform default</span>}
-          {!p.enabled && <span className="badge red"> disabled</span>}
+    <div className="card agent-card" style={{ opacity: p.enabled ? 1 : 0.55 }}>
+      <div className="row spread agent-card-head" onClick={() => setOpen((o) => !o)}>
+        <div className="row" style={{ gap: 8, minWidth: 0 }}>
+          <Icon name="chevron-right" size={13}
+            className={`agent-caret ${open ? "open" : ""}`} />
+          <div style={{ minWidth: 0 }}>
+            <strong>{agent.title}</strong>{" "}
+            <span className="badge purple">{agent.node_type}</span>{" "}
+            {custom ? <span className="badge blue">custom LLM</span>
+              : <span className="badge">platform default</span>}
+            {!p.enabled && <span className="badge red"> disabled</span>}
+            {!open && <div className="muted small agent-focus-collapsed">{agent.focus}</div>}
+          </div>
         </div>
-        <label className="row small" style={{ cursor: "pointer", gap: 6 }}>
+        <label className="row small" style={{ cursor: "pointer", gap: 6, flexShrink: 0 }}
+          onClick={(e) => e.stopPropagation()}>
           <input type="checkbox" checked={p.enabled}
             onChange={(e) => save({ enabled: e.target.checked })} />
           enabled
         </label>
       </div>
+
+      {open && (<>
       <div className="muted small" style={{ margin: "4px 0 10px" }}>{agent.focus}</div>
 
       <div className="form-grid">
@@ -143,6 +157,7 @@ function AgentCard({ agent, catalog, onSaved }: {
             : `✗ ${probe.provider} failed: ${probe.error}`}
         </div>
       )}
+      </>)}
     </div>
   );
 }

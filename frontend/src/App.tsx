@@ -16,7 +16,7 @@ import Admin from "./components/Admin";
 import Logs from "./components/Logs";
 import Guide from "./components/Guide";
 import Settings from "./components/Settings";
-import { Toaster } from "./components/ui";
+import { Icon, Toaster } from "./components/ui";
 
 const PAGES = [
   ["dashboard", "Dashboard"],
@@ -38,6 +38,64 @@ const PAGES = [
 ] as const;
 
 export type PageId = (typeof PAGES)[number][0];
+
+// Grouped + icon-led sidebar: same 16 destinations, chunked into zones so
+// the eye can jump to a section instead of scanning one flat 16-row list.
+const NAV_GROUPS: { label: string; items: { id: PageId; icon: string }[] }[] = [
+  { label: "Workspace", items: [
+    { id: "dashboard", icon: "layout" },
+    { id: "inbox", icon: "inbox" },
+    { id: "pipeline", icon: "box" },
+  ] },
+  { label: "Build", items: [
+    { id: "chat", icon: "message" },
+    { id: "flows", icon: "zap" },
+    { id: "agents", icon: "users" },
+    { id: "graph", icon: "graph" },
+    { id: "files", icon: "file" },
+    { id: "search", icon: "search" },
+  ] },
+  { label: "Library", items: [
+    { id: "knowledge", icon: "book" },
+    { id: "prompts", icon: "bookmark" },
+  ] },
+  { label: "System", items: [
+    { id: "connectors", icon: "link" },
+    { id: "admin", icon: "sliders" },
+    { id: "logs", icon: "terminal" },
+    { id: "settings", icon: "cpu" },
+    { id: "guide", icon: "globe" },
+  ] },
+];
+const PAGE_LABEL = Object.fromEntries(PAGES) as Record<PageId, string>;
+
+type ThemeMode = "system" | "light" | "dark";
+const THEME_CYCLE: Record<ThemeMode, ThemeMode> = {
+  system: "light", light: "dark", dark: "system",
+};
+const THEME_ICON: Record<ThemeMode, string> = {
+  system: "monitor", light: "sun", dark: "moon",
+};
+
+function ThemeToggle() {
+  const [mode, setMode] = useState<ThemeMode>(
+    () => (localStorage.getItem("cf-theme") as ThemeMode) || "system");
+
+  useEffect(() => {
+    const root = document.documentElement;
+    if (mode === "system") root.removeAttribute("data-theme");
+    else root.setAttribute("data-theme", mode);
+    localStorage.setItem("cf-theme", mode);
+  }, [mode]);
+
+  return (
+    <button className="ghost theme-toggle" title={`Theme: ${mode} (click to change)`}
+      onClick={() => setMode(THEME_CYCLE[mode])}>
+      <Icon name={THEME_ICON[mode]} size={14} />
+      <span className="small muted" style={{ textTransform: "capitalize" }}>{mode}</span>
+    </button>
+  );
+}
 
 export default function App() {
   const [page, setPage] = useState<PageId>("dashboard");
@@ -107,15 +165,26 @@ export default function App() {
             </select>
           </div>
         )}
-        {PAGES.map(([id, label]) => (
-          <div key={id} className={`nav-item ${page === id ? "active" : ""}`}
-            onClick={() => { setStudioTarget(null); setPage(id); }}>{label}
-            {id === "inbox" && needsReview > 0 &&
-              <span className="nav-badge">{needsReview}</span>}
-          </div>
-        ))}
-        <div style={{ flex: 1 }} />
-        <div className="nav-item small muted">v0.1.0</div>
+        <div className="nav-scroll">
+          {NAV_GROUPS.map((group) => (
+            <div className="nav-group" key={group.label}>
+              <div className="nav-group-label">{group.label}</div>
+              {group.items.map(({ id, icon }) => (
+                <div key={id} className={`nav-item ${page === id ? "active" : ""}`}
+                  onClick={() => { setStudioTarget(null); setPage(id); }}>
+                  <Icon name={icon} size={15} />
+                  <span className="nav-label">{PAGE_LABEL[id]}</span>
+                  {id === "inbox" && needsReview > 0 &&
+                    <span className="nav-badge">{needsReview}</span>}
+                </div>
+              ))}
+            </div>
+          ))}
+        </div>
+        <div className="sidebar-foot">
+          <ThemeToggle />
+          <div className="nav-item small muted version-row">v0.1.0</div>
+        </div>
       </div>
       <div className="main">
         {page === "dashboard" && <Dashboard repos={repos} onChanged={refreshRepos}

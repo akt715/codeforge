@@ -356,9 +356,25 @@ export default function Chat({ repo, onOpenStudio }: {
         <div className="chat-messages">
           {loadingConvo && <div className="muted">Loading conversation…</div>}
           {!loadingConvo && messages.length === 0 && (
-            <div className="muted">{repo
-              ? "Ask anything about the codebase — the agent retrieves relevant code via vector + graph search before answering."
-              : "Ask anything — knowledge base, connectors, workflow authoring. Select a repository above to also ground answers in its code."}</div>
+            <div className="chat-empty">
+              <div className="chat-empty-icon"><Icon name="message" size={22} /></div>
+              <h3>{repo ? `Ask about ${repo.name}` : "Start a conversation"}</h3>
+              <p className="muted">{repo
+                ? "The agent retrieves relevant code via vector + graph search before answering."
+                : "Knowledge base, connectors, workflow authoring — select a repository above to also ground answers in its code."}</p>
+              <div className="chat-empty-suggest">
+                {(repo
+                  ? ["How does authentication work?", "Where is payment refund logic?",
+                     "Summarize recent changes to this repo"]
+                  : ["What connectors are configured?", "List my Jira boards",
+                     "Build a code-review workflow"]
+                ).map((s) => (
+                  <button key={s} className="chat-suggest-chip" onClick={() => setText(s)}>
+                    {s}
+                  </button>
+                ))}
+              </div>
+            </div>
           )}
           {messages.map((m, i) => (
             <div key={i}>
