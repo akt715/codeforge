@@ -2,7 +2,7 @@
 // Mermaid diagrams. Mermaid is heavy, so it is lazy-loaded only when a message
 // actually contains a ```mermaid block — the main bundle stays lean.
 
-import React, { useEffect, useState } from "react";
+import React, { memo, useEffect, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import type { Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -206,7 +206,12 @@ const components: Components = {
   ),
 };
 
-export default function Markdown({ children }: { children: string }) {
+// Parsing markdown + running rehype-highlight is expensive. In a streaming
+// chat the whole message list re-renders on every token, so without memoizing
+// every *completed* message would re-parse on each tick of the active reply.
+// memo keys on the `children` string, so only messages whose text actually
+// changed (the one being streamed) do the work.
+function Markdown({ children }: { children: string }) {
   return (
     <div className="md">
       <ReactMarkdown
@@ -224,3 +229,5 @@ export default function Markdown({ children }: { children: string }) {
     </div>
   );
 }
+
+export default memo(Markdown);

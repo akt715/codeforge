@@ -63,8 +63,19 @@ export default function Chat({ repo, onOpenStudio }: {
   const [history, setHistory] = useState<ConvoMeta[]>([]);
   const [loadingConvo, setLoadingConvo] = useState(false);
   const bottom = useRef<HTMLDivElement>(null);
+  const scroller = useRef<HTMLDivElement>(null);
+  // Whether the user is parked at the bottom. Auto-scroll only when they are,
+  // so scrolling up to re-read an earlier turn isn't yanked back mid-stream.
+  const pinned = useRef(true);
+  const prevLen = useRef(0);
   const msgCount = useRef(0);
   msgCount.current = messages.length;
+
+  const onScroll = () => {
+    const el = scroller.current;
+    if (!el) return;
+    pinned.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+  };
 
   // Per-repo memory of the last conversation the user had open, so closing and
   // reopening the app (or switching repos and back) resumes where they left
@@ -102,7 +113,7 @@ export default function Chat({ repo, onOpenStudio }: {
       setFlowCards([]); setPendingCards([]);
       localStorage.setItem(lastKey, cid);
       // rebuild cards from the persisted event stream for this conversation
-      await Promise.all([syncFlowCards(cid), syncPendingCards(cid)]);
+      await syncCards(cid);
     } catch {
       // network/other error on a remembered id — clear it and start fresh
       if (fromMemory) localStorage.removeItem(lastKey);
@@ -112,8 +123,9 @@ export default function Chat({ repo, onOpenStudio }: {
     }
   };
 
-  const syncFlowCards = (cid: string) =>
-    api.get<BusEvent[]>("/api/events?topic=chat.flow_action&limit=50").then((evs) => {
+  const syncFlowCards = (cid: string, prefetched?: BusEvent[]) =>
+    (prefetched ? Promise.resolve(prefetched)
+      : api.get<BusEvent[]>("/api/events?topic=chat.flow_action&limit=50")).then((evs) => {
       const mine = evs.filter((e) => e.conversation_id === cid);
       setFlowCards((cards) => {
         let next = cards;
@@ -153,8 +165,9 @@ export default function Chat({ repo, onOpenStudio }: {
       });
     }).catch(() => {});
 
-  const syncPendingCards = (cid: string) =>
-    api.get<BusEvent[]>("/api/events?topic=chat.flow_action&limit=50").then((evs) => {
+  const syncPendingCards = (cid: string, prefetched?: BusEvent[]) =>
+    (prefetched ? Promise.resolve(prefetched)
+      : api.get<BusEvent[]>("/api/events?topic=chat.flow_action&limit=50")).then((evs) => {
       const mine = evs.filter((e) => e.conversation_id === cid);
       setPendingCards((cards) => {
         let next = cards;
@@ -206,6 +219,14 @@ export default function Chat({ repo, onOpenStudio }: {
       });
     }).catch(() => {});
 
+  // Flow cards and pending-action cards are both reconstructed from the same
+  // chat.flow_action event stream, so fetch it once and feed both updaters
+  // instead of hitting /api/events twice per tick.
+  const syncCards = (cid: string) =>
+    api.get<BusEvent[]>("/api/events?topic=chat.flow_action&limit=50")
+      .then((evs) => { syncFlowCards(cid, evs); syncPendingCards(cid, evs); })
+      .catch(() => {});
+
   const approvePending = async (card: PendingCard) => {
     try {
       const r = await api.post<{ outcome: Record<string, unknown> }>(
@@ -248,7 +269,15 @@ export default function Chat({ repo, onOpenStudio }: {
     } catch (e) { alert(e); }
   };
 
-  useEffect(() => { bottom.current?.scrollIntoView({ behavior: "smooth" }); }, [messages, stage]);
+  // Smooth-scroll only when a *new* message is appended; during token streaming
+  // jump instantly so we don't queue a smooth animation on every delta (jank).
+  useEffect(() => {
+    const grew = messages.length > prevLen.current;
+    prevLen.current = messages.length;
+    if (pinned.current) {
+      bottom.current?.scrollIntoView({ behavior: grew ? "smooth" : "auto" });
+    }
+  }, [messages, stage]);
   // On repo change (and first mount): load this repo's conversation list and
   // resume the last-open conversation from the DB if one is remembered. This is
   // what makes chats survive an app restart — nothing is kept only in memory.
@@ -271,8 +300,7 @@ export default function Chat({ repo, onOpenStudio }: {
         const mine = evs.filter((e) => e.conversation_id === convoId);
         if (mine.length) setStage(mine[mine.length - 1].detail || "");
       }).catch(() => {});
-      syncFlowCards(convoId);
-      syncPendingCards(convoId);
+      syncCards(convoId);
     }, 500);
     return () => clearInterval(t);
   }, [busy, convoId]);
@@ -324,7 +352,7 @@ export default function Chat({ repo, onOpenStudio }: {
     } finally {
       setBusy(false); setStreaming(false); setStage("");
       // catch a flow action / write proposal that landed after the poll's last tick
-      if (cid) { syncFlowCards(cid); syncPendingCards(cid); }
+      if (cid) syncCards(cid);
     }
   };
 
@@ -353,7 +381,7 @@ export default function Chat({ repo, onOpenStudio }: {
         )}
       </div>
       <div className="chat-box">
-        <div className="chat-messages">
+        <div className="chat-messages" ref={scroller} onScroll={onScroll}>
           {loadingConvo && <div className="muted">Loading conversation…</div>}
           {!loadingConvo && messages.length === 0 && (
             <div className="chat-empty">

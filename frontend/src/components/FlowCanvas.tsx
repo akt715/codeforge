@@ -1,4 +1,4 @@
-import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from "react";
+import { forwardRef, memo, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { FlowEdge, FlowNode } from "../api";
 import { Icon } from "./ui";
 
@@ -55,6 +55,51 @@ function edgePath(a: FlowNode, b: FlowNode): string {
   return `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
 }
 
+/* One node, memoized. During a drag the parent's setNodes preserves object
+   identity for every node that didn't move, and all other props here are
+   primitives or stable callbacks — so React skips re-rendering the (often
+   dozens of) unmoved nodes and only reconciles the one being dragged. */
+interface FcNodeProps {
+  node: FlowNode;
+  selected: boolean;
+  status: string;
+  icon: string;
+  title: string;
+  isTarget: boolean;      // a connectable target while a connection is in progress
+  isConnecting: boolean;  // this node is the connection source
+  showPort: boolean;
+  onDown: (n: FlowNode, e: React.PointerEvent) => void;
+  onMenu: (n: FlowNode, e: React.MouseEvent) => void;
+  onPort: (n: FlowNode, e: React.MouseEvent) => void;
+}
+
+const FcNode = memo(function FcNode({
+  node, selected, status, icon, title, isTarget, isConnecting, showPort,
+  onDown, onMenu, onPort,
+}: FcNodeProps) {
+  return (
+    <div
+      className={`fc-node ${selected ? "selected" : ""} ${status ? `st-${status}` : ""} ${isTarget ? "target" : ""}`}
+      style={{ left: node.x, top: node.y, width: NODE_W, height: NODE_H }}
+      onPointerDown={(e) => onDown(node, e)}
+      onContextMenu={(e) => onMenu(node, e)}>
+      <span className="fc-node-icon"><Icon name={icon} size={14} /></span>
+      <span className="fc-node-text">
+        <span className="nt">{title}{status && <em> · {status}</em>}</span>
+        <span className="nl">{node.label || node.id}</span>
+      </span>
+      {showPort && (
+        <span className={`fc-port ${isConnecting ? "connecting" : ""}`}
+          title="drag to connect"
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={(e) => onPort(node, e)}>
+          <Icon name="plus" size={10} />
+        </span>
+      )}
+    </div>
+  );
+});
+
 const FlowCanvas = forwardRef<CanvasHandle, Props>(function FlowCanvas(props, ref) {
   const { nodes, edges, selected, states, connecting, readOnly, hint, nodeMeta,
     onSelect, onMove, onMoveEnd, onPortClick, onConnect, onCancelConnect,
@@ -64,6 +109,11 @@ const FlowCanvas = forwardRef<CanvasHandle, Props>(function FlowCanvas(props, re
   const [vp, setVp] = useState({ x: 60, y: 60, z: 1 });
   const vpRef = useRef(vp); vpRef.current = vp;
   const nodesRef = useRef(nodes); nodesRef.current = nodes;
+  // Latest props/callbacks, read by the always-on global pointer listeners so
+  // their effect can mount once instead of tearing down and re-subscribing on
+  // every parent render — which, during a drag, happens on every frame because
+  // onMove triggers the parent's setNodes and it passes fresh inline closures.
+  const cb = useRef(props); cb.current = props;
   const mode = useRef<Mode>(null);
   const space = useRef(false);
   const [marquee, setMarquee] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
@@ -73,11 +123,13 @@ const FlowCanvas = forwardRef<CanvasHandle, Props>(function FlowCanvas(props, re
   const [connectPos, setConnectPos] = useState<{ x: number; y: number } | null>(null);
   const fitted = useRef(false);
 
-  const toWorld = (cx: number, cy: number) => {
+  // Stable (reads only refs) so the [] pointer-listener effect and the per-node
+  // callbacks below can close over one instance for the component's lifetime.
+  const toWorld = useCallback((cx: number, cy: number) => {
     const r = wrapRef.current!.getBoundingClientRect();
     const { x, y, z } = vpRef.current;
     return { x: (cx - r.left - x) / z, y: (cy - r.top - y) / z };
-  };
+  }, []);
 
   const fit = () => {
     const el = wrapRef.current;
@@ -153,10 +205,13 @@ const FlowCanvas = forwardRef<CanvasHandle, Props>(function FlowCanvas(props, re
     return () => { window.removeEventListener("keydown", down); window.removeEventListener("keyup", up); };
   }, []);
 
-  // global move/up so drags survive leaving the canvas
+  // global move/up so drags survive leaving the canvas. Deps are [] — the
+  // handlers read live props/callbacks through `cb.current`, so the window
+  // listeners are attached once for the component's lifetime.
   useEffect(() => {
     const move = (e: PointerEvent) => {
       const m = mode.current;
+      const { connecting, onMove } = cb.current;
       if (connecting) setConnectPos(toWorld(e.clientX, e.clientY));
       if (!m) return;
       if (m.kind === "pan") {
@@ -191,6 +246,7 @@ const FlowCanvas = forwardRef<CanvasHandle, Props>(function FlowCanvas(props, re
       const m = mode.current;
       mode.current = null;
       setGuides({});
+      const { connecting, onCancelConnect, onSelect, onMoveEnd } = cb.current;
       if (m?.kind === "marquee") {
         const mq = marqueeRef.current;
         if (mq && (mq.w > 4 || mq.h > 4)) {
@@ -209,11 +265,15 @@ const FlowCanvas = forwardRef<CanvasHandle, Props>(function FlowCanvas(props, re
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", up);
     return () => { window.removeEventListener("pointermove", move); window.removeEventListener("pointerup", up); };
-  }, [connecting, onMove, onMoveEnd, onSelect, onCancelConnect]);
+  }, []);
 
-  const wrapDown = (e: React.PointerEvent) => {
+  // All interaction handlers are stable ([] deps, reading live props via
+  // cb.current and nodes via nodesRef) so they can be passed to memoized FcNodes
+  // without defeating the memo.
+  const wrapDown = useCallback((e: React.PointerEvent) => {
     if (e.button === 1 || (e.button === 0 && space.current)) {
-      mode.current = { kind: "pan", sx: e.clientX, sy: e.clientY, ox: vp.x, oy: vp.y };
+      const v = vpRef.current;
+      mode.current = { kind: "pan", sx: e.clientX, sy: e.clientY, ox: v.x, oy: v.y };
       e.preventDefault();
       return;
     }
@@ -221,11 +281,12 @@ const FlowCanvas = forwardRef<CanvasHandle, Props>(function FlowCanvas(props, re
       const p = toWorld(e.clientX, e.clientY);
       mode.current = { kind: "marquee", wx: p.x, wy: p.y };
     }
-  };
+  }, [toWorld]);
 
-  const nodeDown = (n: FlowNode) => (e: React.PointerEvent) => {
+  const handleNodeDown = useCallback((n: FlowNode, e: React.PointerEvent) => {
     e.stopPropagation();
     if (e.button !== 0 || space.current) { wrapDown(e); return; }
+    const { connecting, onConnect, selected, readOnly, onMove, onSelect } = cb.current;
     if (connecting && onConnect) {
       if (connecting !== n.id) onConnect(connecting, n.id);
       return;
@@ -239,19 +300,47 @@ const FlowCanvas = forwardRef<CanvasHandle, Props>(function FlowCanvas(props, re
     onSelect(ids);
     if (readOnly || !onMove || !ids.includes(n.id)) return;
     const orig: Record<string, { x: number; y: number }> = {};
-    nodes.forEach((x) => { if (ids.includes(x.id)) orig[x.id] = { x: x.x, y: x.y }; });
+    nodesRef.current.forEach((x) => { if (ids.includes(x.id)) orig[x.id] = { x: x.x, y: x.y }; });
     mode.current = { kind: "drag", sx: e.clientX, sy: e.clientY, orig, primary: n.id, moved: false };
-  };
+  }, [wrapDown]);
 
-  const src = connecting ? nodes.find((n) => n.id === connecting) : null;
+  const handleNodeMenu = useCallback((n: FlowNode, e: React.MouseEvent) => {
+    const { onNodeMenu, selected, onSelect } = cb.current;
+    if (!onNodeMenu) return;
+    e.preventDefault(); e.stopPropagation();
+    if (!selected.includes(n.id)) onSelect([n.id]);
+    onNodeMenu(n.id, { x: e.clientX, y: e.clientY });
+  }, []);
+
+  const handlePort = useCallback((n: FlowNode, e: React.MouseEvent) => {
+    e.stopPropagation();
+    cb.current.onPortClick?.(n.id);
+  }, []);
+
+  // One id→node map per node-set instead of nodes.find() inside every edge and
+  // the connect-source lookup: the edge pass drops from O(edges × nodes) to
+  // O(edges), and pan/zoom/hover re-renders (nodes unchanged) reuse the map.
+  const byId = useMemo(() => {
+    const m = new Map<string, FlowNode>();
+    for (const n of nodes) m.set(n.id, n);
+    return m;
+  }, [nodes]);
+
+  const src = connecting ? byId.get(connecting) ?? null : null;
   const pct = Math.round(vp.z * 100);
 
-  // minimap geometry
-  const bounds = nodes.length ? {
-    x: Math.min(...nodes.map((n) => n.x)) - 60, y: Math.min(...nodes.map((n) => n.y)) - 60,
-    w: Math.max(...nodes.map((n) => n.x + NODE_W)) - Math.min(...nodes.map((n) => n.x)) + 120,
-    h: Math.max(...nodes.map((n) => n.y + NODE_H)) - Math.min(...nodes.map((n) => n.y)) + 120,
-  } : { x: 0, y: 0, w: 1000, h: 700 };
+  // minimap geometry — one pass over nodes rather than four spread scans
+  const bounds = useMemo(() => {
+    if (!nodes.length) return { x: 0, y: 0, w: 1000, h: 700 };
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const n of nodes) {
+      if (n.x < minX) minX = n.x;
+      if (n.y < minY) minY = n.y;
+      if (n.x + NODE_W > maxX) maxX = n.x + NODE_W;
+      if (n.y + NODE_H > maxY) maxY = n.y + NODE_H;
+    }
+    return { x: minX - 60, y: minY - 60, w: maxX - minX + 120, h: maxY - minY + 120 };
+  }, [nodes]);
   const mScale = Math.min(MINI_W / bounds.w, MINI_H / bounds.h);
   const el = wrapRef.current;
   const view = el ? { x: -vp.x / vp.z, y: -vp.y / vp.z,
@@ -295,8 +384,8 @@ const FlowCanvas = forwardRef<CanvasHandle, Props>(function FlowCanvas(props, re
             </marker>
           </defs>
           {edges.map((e, i) => {
-            const a = nodes.find((n) => n.id === e.source);
-            const b = nodes.find((n) => n.id === e.target);
+            const a = byId.get(e.source);
+            const b = byId.get(e.target);
             if (!a || !b) return null;
             const d = edgePath(a, b);
             const color = e.when === "true" ? "var(--green)"
@@ -335,33 +424,17 @@ const FlowCanvas = forwardRef<CanvasHandle, Props>(function FlowCanvas(props, re
           )}
         </svg>
         {nodes.map((n) => {
-          const st = states?.[n.id]?.status ?? "";
           const meta = nodeMeta?.(n.type);
           return (
-            <div key={n.id}
-              className={`fc-node ${selected.includes(n.id) ? "selected" : ""} ${st ? `st-${st}` : ""} ${connecting && connecting !== n.id ? "target" : ""}`}
-              style={{ left: n.x, top: n.y, width: NODE_W, height: NODE_H }}
-              onPointerDown={nodeDown(n)}
-              onContextMenu={(e) => {
-                if (!onNodeMenu) return;
-                e.preventDefault(); e.stopPropagation();
-                if (!selected.includes(n.id)) onSelect([n.id]);
-                onNodeMenu(n.id, { x: e.clientX, y: e.clientY });
-              }}>
-              <span className="fc-node-icon"><Icon name={meta?.icon ?? "box"} size={14} /></span>
-              <span className="fc-node-text">
-                <span className="nt">{meta?.title ?? n.type}{st && <em> · {st}</em>}</span>
-                <span className="nl">{n.label || n.id}</span>
-              </span>
-              {onPortClick && n.type !== "end" && (
-                <span className={`fc-port ${connecting === n.id ? "connecting" : ""}`}
-                  title="drag to connect"
-                  onPointerDown={(e) => e.stopPropagation()}
-                  onClick={(e) => { e.stopPropagation(); onPortClick(n.id); }}>
-                  <Icon name="plus" size={10} />
-                </span>
-              )}
-            </div>
+            <FcNode key={n.id} node={n}
+              selected={selected.includes(n.id)}
+              status={states?.[n.id]?.status ?? ""}
+              icon={meta?.icon ?? "box"}
+              title={meta?.title ?? n.type}
+              isTarget={Boolean(connecting) && connecting !== n.id}
+              isConnecting={connecting === n.id}
+              showPort={Boolean(onPortClick) && n.type !== "end"}
+              onDown={handleNodeDown} onMenu={handleNodeMenu} onPort={handlePort} />
           );
         })}
         {marquee && (
