@@ -85,12 +85,52 @@ class CodingAgent:
         return self._c.knowledge.save_message(scope, content, title=title, tags=tags)
 
     def recall(self, query: str, scopes: list[str] | None = None, k: int = 6) -> list[dict]:
-        """Semantic search over the personal/team/org knowledge stores."""
+        """Semantic search over the personal/team/org knowledge stores.
+
+        One result per entry. Use `recall_chunks` when you want the specific
+        passages and the reason each was retrieved.
+        """
         return self._c.knowledge.search(query, scopes=scopes, k=k)
 
-    def ingest_docs(self, folder: str, scope: str = "org") -> dict:
-        """Index a folder of Markdown/RST/TXT/PDF documents into a scope."""
-        return self._c.knowledge.ingest_folder(scope, folder)
+    def recall_chunks(self, query: str, scopes: list[str] | None = None, k: int = 8,
+                      rerank: bool | None = None) -> list[dict]:
+        """Chunk-level hybrid search: passages plus retrieval provenance.
+
+        Each hit carries `citation`, `section`, `matched` (dense/lexical/both)
+        and the per-leg ranks, so a disappointing result can be diagnosed rather
+        than guessed at.
+        """
+        return self._c.knowledge.search_chunks(query, scopes=scopes, k=k, rerank=rerank)
+
+    def retrieval_config(self) -> dict:
+        """The retrieval stack actually in use (embedder, hybrid, reranker)."""
+        return self._c.knowledge.describe_retrieval()
+
+    def reindex_knowledge(self, scope: str = "") -> dict:
+        """Re-chunk and re-embed stored documents with the current settings.
+
+        Run after changing the embedding model or chunking: existing chunks keep
+        whatever they were built with.
+        """
+        return self._c.knowledge.reindex(scope)
+
+    def ingest_docs(self, folder: str, scope: str = "org",
+                    include_code: bool = False) -> dict:
+        """Index a folder of documents into a scope.
+
+        `include_code=True` also indexes source files, chunked on definition
+        boundaries rather than as flat text.
+        """
+        return self._c.knowledge.ingest_folder(scope, folder, include_code=include_code)
+
+    def ingest_curriculum(self, root: str, scope: str = "org", **options) -> dict:
+        """Ingest a cloned *AI Engineering from Scratch* checkout.
+
+        Attaches phase/lesson/type/language structure to every chunk, which is
+        what makes "the Rust tokenizer code in phase 10" a findable query.
+        """
+        from codeforge.ingestion.curriculum import ingest_curriculum
+        return ingest_curriculum(self._c.knowledge, root, scope=scope, **options).as_dict()
 
     def sync_docs(self, connector: str, scope: str = "org", **options) -> dict:
         """Pull pages from a configured doc connector (confluence/notion)."""
@@ -208,9 +248,23 @@ class CodingAgentClient:
         return self._req("POST", "/api/knowledge/search",
                          json={"query": query, "scopes": scopes, "k": k})
 
-    def ingest_docs(self, folder: str, scope: str = "org") -> dict:
+    def recall_chunks(self, query: str, scopes: list[str] | None = None, k: int = 8,
+                      rerank: bool | None = None) -> list[dict]:
+        return self._req("POST", "/api/knowledge/search-chunks",
+                         json={"query": query, "scopes": scopes, "k": k,
+                               "rerank": rerank})["hits"]
+
+    def retrieval_config(self) -> dict:
+        return self._req("GET", "/api/knowledge/retrieval")
+
+    def reindex_knowledge(self, scope: str = "") -> dict:
+        return self._req("POST", "/api/knowledge/reindex", json={"scope": scope})
+
+    def ingest_docs(self, folder: str, scope: str = "org",
+                    include_code: bool = False) -> dict:
         return self._req("POST", "/api/knowledge/ingest-folder",
-                         json={"scope": scope, "folder": folder})
+                         json={"scope": scope, "folder": folder,
+                               "include_code": include_code})
 
     def sync_docs(self, connector: str, scope: str = "org", **options) -> dict:
         return self._req("POST", f"/api/knowledge/sync/{connector}",

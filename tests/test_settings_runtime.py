@@ -22,7 +22,19 @@ def test_settings_exposes_catalog_and_editable_fields(client):
     assert body["llm_provider"] == "mock"
     assert "bridge" in body["catalog"]["llm_providers"]
     assert "sqlite" in body["catalog"]["graph_backends"]
-    assert body["catalog"]["embedding_providers"] == ["local", "openai"]
+    # Membership, not equality: pinning the exact list means every new backend
+    # breaks this test for no reason. What matters is that the catalog is
+    # populated and the offline default is offerable.
+    assert {"local", "openai"} <= set(body["catalog"]["embedding_providers"])
+    assert "sqlite-hybrid" in body["catalog"]["vector_backends"]
+    assert "llm" in body["catalog"]["rerank_providers"]
+    # Each embedding provider advertises its models with the facts needed to
+    # choose between them (dimension, and whether it costs money).
+    for provider, models in body["catalog"]["embedding_models"].items():
+        assert provider in body["catalog"]["embedding_providers"]
+        assert models, f"{provider} advertises no models"
+        for m in models:
+            assert {"id", "dim", "free", "note"} <= set(m)
     assert body["pending_restart"] == {}
 
 

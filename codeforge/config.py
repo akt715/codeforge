@@ -33,8 +33,22 @@ EDITABLE_LLM_FIELDS = frozenset({
 })
 EDITABLE_BACKEND_FIELDS = frozenset({
     "graph_backend", "vector_backend", "embedding_provider", "embedding_model",
+    "embedding_dim", "embedding_cache", "openai_base_url", "gemini_base_url",
+    "embedding_rpm", "embedding_tpm", "ollama_url",
     "document_backend", "cache_backend", "storage_purposes",
     "neo4j_uri", "neo4j_user", "neo4j_password",
+})
+# Retrieval tuning. Hot-applied: the knowledge service and retriever read these
+# at query time, so a change takes effect on the next search. Chunking knobs are
+# here too, but note they only affect *newly ingested* documents — existing
+# chunks keep the sizing they were built with until reindexed.
+EDITABLE_RETRIEVAL_FIELDS = frozenset({
+    "retrieval_hybrid", "retrieval_candidates", "retrieval_neighbor_expansion",
+    "hybrid_rrf_k", "hybrid_dense_weight", "hybrid_lexical_weight",
+    "rerank_provider", "rerank_model", "rerank_candidates", "rerank_min_score",
+    "rerank_max_chars",
+    "chunk_target_tokens", "chunk_max_tokens", "chunk_min_tokens",
+    "chunk_overlap_tokens", "chunk_contextualize",
 })
 # Connector credentials editable from the settings/connectors UI. Hot-applied:
 # integrations are stateless REST adapters, rebuilt on change.
@@ -62,7 +76,8 @@ EDITABLE_RUNTIME_FIELDS = frozenset({
     "brand_name", "brand_accent",
 })
 EDITABLE_FIELDS = (EDITABLE_LLM_FIELDS | EDITABLE_BACKEND_FIELDS
-                   | EDITABLE_CONNECTOR_FIELDS | EDITABLE_RUNTIME_FIELDS)
+                   | EDITABLE_CONNECTOR_FIELDS | EDITABLE_RUNTIME_FIELDS
+                   | EDITABLE_RETRIEVAL_FIELDS)
 
 # Never echoed back over the API — only their presence (a boolean) is exposed.
 SECRET_FIELDS = frozenset({
@@ -82,10 +97,11 @@ SECRET_FIELDS = frozenset({
 # next restart. (Qdrant/Postgres/Redis register here when they land.)
 BACKEND_CHOICES = {
     "graph_backend": ("sqlite", "neo4j", "memgraph"),
-    "vector_backend": ("sqlite",),
-    "embedding_provider": ("local", "openai"),
+    "vector_backend": ("sqlite", "sqlite-hybrid"),
+    "embedding_provider": ("local", "ollama", "openai", "gemini"),
     "document_backend": ("sqlite",),
     "cache_backend": ("memory", "sqlite"),
+    "rerank_provider": ("none", "llm"),
 }
 
 
@@ -104,10 +120,56 @@ class Settings(BaseSettings):
     neo4j_password: str = ""
 
     # --- embeddings ----------------------------------------------------
-    embedding_provider: str = "local"      # local | openai
+    # `ollama` reuses `ollama_url` below — if you already run Ollama it is the
+    # best default: free, offline, unmetered, no key.
+    embedding_provider: str = "local"      # local | ollama | openai | gemini
     embedding_model: str = "local-hash-256"
-    embedding_dim: int = 256
+    # Client-side pacing for token-metered providers. Gemini's free tier is the
+    # reason this exists: ~27k tokens/min means a large ingest must be throttled
+    # or it spends its time being rejected. 0 disables pacing (paid tiers).
+    embedding_rpm: int = 0                 # 0 = provider default, negative = unlimited
+    embedding_tpm: int = 0                 # 0 = provider default, negative = unlimited
+    gemini_base_url: str = ""              # override for a proxy endpoint
+    # 0 = the model's native dimension. Set it only to request Matryoshka
+    # truncation (a smaller prefix of an OpenAI -3-* or Gemini vector), trading a
+    # little accuracy for storage.
+    #
+    # This default is 0, not 256, deliberately. A concrete number here is
+    # indistinguishable from a user asking for that number, so a leftover 256
+    # would silently truncate a 3072-dimension model to an eighth of its size —
+    # a large accuracy loss with no error and nothing in the logs. The local hash
+    # embedder, which genuinely wants 256, applies that itself.
+    embedding_dim: int = 0
+    embedding_cache: bool = True           # cache vectors by content hash
+    embedding_timeout_seconds: int = 60
     openai_api_key: str = ""
+    openai_base_url: str = ""              # override for Azure/proxy endpoints
+
+    # --- chunking ------------------------------------------------------
+    # Token budgets, not characters: a character budget produces wildly
+    # different chunk sizes for prose vs. dense code, which is how you end up
+    # with code chunks that overflow the embedding window.
+    chunk_target_tokens: int = 512         # soft target per chunk
+    chunk_max_tokens: int = 900            # hard cap before a block is split
+    chunk_min_tokens: int = 48             # below this, merge into a neighbour
+    chunk_overlap_tokens: int = 64         # verbatim tail carried into the next chunk
+    chunk_contextualize: bool = True       # prepend title + heading breadcrumb
+
+    # --- retrieval -----------------------------------------------------
+    retrieval_hybrid: bool = True          # fuse BM25 with dense (needs a hybrid backend)
+    retrieval_candidates: int = 50         # depth fetched per leg before fusion/rerank
+    hybrid_rrf_k: int = 60                 # RRF constant
+    hybrid_dense_weight: float = 1.0       # bias the dense leg in fusion
+    hybrid_lexical_weight: float = 1.0     # bias the BM25 leg in fusion
+    retrieval_neighbor_expansion: int = 1  # adjacent chunks pulled in around a hit
+    rerank_provider: str = "none"          # none | llm
+    # Reranking is classification, not generation: a small fast model does it
+    # about as well as a frontier one, and it runs on every search. "" = the
+    # platform's chat/llm model.
+    rerank_model: str = ""
+    rerank_candidates: int = 50            # candidates shown to the reranker
+    rerank_min_score: float = 2.0          # 0-10; below this a candidate is dropped
+    rerank_max_chars: int = 1200           # per-candidate budget in the rerank prompt
 
     # --- LLM -----------------------------------------------------------
     llm_provider: str = "mock"             # anthropic | openai | gemini | ollama | codex | copilot | bridge | mock
@@ -212,26 +274,69 @@ def overrides_path(data_dir: Path) -> Path:
 
 
 def load_overrides(data_dir: Path) -> dict:
-    """Read persisted runtime overrides (only whitelisted fields survive)."""
+    """Read persisted runtime overrides (only whitelisted fields survive).
+
+    Credentials are resolved from the secret store rather than this file — see
+    `codeforge.secret_store`. Any that are still sitting in the plaintext file
+    from an older version are relocated on the way through, so upgrading fixes
+    an existing install without anyone re-entering keys by hand.
+    """
+    from codeforge.secret_store import load_secrets, migrate_plaintext_secrets
+
     path = overrides_path(data_dir)
-    if not path.exists():
-        return {}
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError) as exc:
-        log.warning("ignoring unreadable overrides file %s: %s", path, exc)
-        return {}
-    return {k: v for k, v in raw.items() if k in EDITABLE_FIELDS}
+    migrate_plaintext_secrets(data_dir, path, SECRET_FIELDS)
+
+    plain: dict = {}
+    if path.exists():
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            plain = {k: v for k, v in raw.items()
+                     if k in EDITABLE_FIELDS and k not in SECRET_FIELDS}
+        except (json.JSONDecodeError, OSError) as exc:
+            log.warning("ignoring unreadable overrides file %s: %s", path, exc)
+
+    # Secrets layer on top: the store is authoritative for them.
+    return {**plain, **load_secrets(data_dir, SECRET_FIELDS)}
 
 
 def save_overrides(data_dir: Path, changes: dict) -> dict:
-    """Merge `changes` into the persisted overrides file and return the result."""
+    """Persist `changes`, routing credentials to the secret store.
+
+    Split rather than filtered: callers pass mixed dicts (a provider switch plus
+    its API key, say) and should not have to know which fields are sensitive.
+    """
+    from codeforge.secret_store import save_secrets
+
     filtered = {k: v for k, v in changes.items() if k in EDITABLE_FIELDS}
-    merged = {**load_overrides(data_dir), **filtered}
+    secrets = {k: v for k, v in filtered.items()
+               if k in SECRET_FIELDS and isinstance(v, str)}
+    plain = {k: v for k, v in filtered.items() if k not in secrets}
+
+    if secrets:
+        save_secrets(data_dir, secrets, SECRET_FIELDS)
+
     path = overrides_path(data_dir)
+    existing: dict = {}
+    if path.exists():
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            existing = {k: v for k, v in raw.items() if k not in SECRET_FIELDS}
+        except (json.JSONDecodeError, OSError):
+            existing = {}
+    merged_plain = {**existing, **plain}
+
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(merged, indent=2), encoding="utf-8")
-    return merged
+    # Not sensitive any more, but it still describes the deployment; keep it
+    # owner-only so a stray `cat` in a shared checkout is not a disclosure.
+    if not path.exists():
+        path.touch(mode=0o600)
+    try:
+        path.chmod(0o600)
+    except OSError:
+        pass
+    path.write_text(json.dumps(merged_plain, indent=2), encoding="utf-8")
+
+    return {**merged_plain, **{k: v for k, v in secrets.items() if v}}
 
 
 def load_settings(**overrides) -> Settings:

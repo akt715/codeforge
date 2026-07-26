@@ -17,6 +17,15 @@ dist/
 # Runtime data (local DB, approval secret, settings overrides)
 /data/
 
+# Credentials — never commit these, wherever CODEFORGE_DATA_DIR happens to point.
+# /data/ already covers the default location; these patterns catch a data dir
+# configured somewhere else in the tree.
+secrets.json
+settings.overrides.json
+.env
+.env.*
+!.env.example
+
 # OS / editor
 .DS_Store
 server.log

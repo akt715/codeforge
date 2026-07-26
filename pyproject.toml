@@ -25,7 +25,14 @@ codeforge-server = "codeforge.api.app:main"
 neo4j = ["neo4j>=5.15"]
 metrics = ["psutil>=5.9"]
 gcp = ["google-auth>=2.20"]
-dev = ["pytest>=8.0", "pytest-asyncio>=0.23", "ruff>=0.3"]
+# Accurate retrieval. Both are genuinely optional — without sqlite-vec the dense
+# leg falls back to an exact brute-force scan (correct, just O(n)); without
+# tiktoken chunk sizing uses a chars/4 estimate instead of real token counts.
+# Install them for the `sqlite-hybrid` vector backend to reach full speed.
+rag = ["sqlite-vec>=0.1.6", "tiktoken>=0.7"]
+pdf = ["pypdf>=4.0"]
+dev = ["pytest>=8.0", "pytest-asyncio>=0.23", "ruff>=0.3",
+       "sqlite-vec>=0.1.6", "tiktoken>=0.7"]
 
 [tool.setuptools.packages.find]
 include = ["codeforge*"]

@@ -47,12 +47,30 @@ class RetrievedContext:
 
 
 class Retriever:
+    """Retrieval over the code graph + vector index.
+
+    `reranker` and `settings` are optional and default to the previous
+    behaviour (dense-only, no reranking), so every existing construction site
+    keeps working untouched.
+    """
+
     def __init__(self, graph: GraphStore, vectors: VectorStore, embedder: EmbeddingModel,
-                 repo_root_for: dict[str, str] | None = None):
+                 repo_root_for: dict[str, str] | None = None,
+                 reranker=None, settings=None):
         self.graph = graph
         self.vectors = vectors
         self.embedder = embedder
         self._roots = repo_root_for or {}
+        self.reranker = reranker
+        self.settings = settings
+
+    def _opt(self, name: str, default):
+        return getattr(self.settings, name, default) if self.settings else default
+
+    @property
+    def hybrid_enabled(self) -> bool:
+        return bool(self._opt("retrieval_hybrid", True)) and \
+            getattr(self.vectors, "supports_hybrid", False)
 
     def set_repo_root(self, repo_id: str, root: str) -> None:
         self._roots[repo_id] = root
@@ -101,14 +119,19 @@ class Retriever:
         ctx = RetrievedContext(query=query)
         seen: set[str] = set()
 
-        # 1. vector search
-        qvec = self.embedder.embed([query])[0]
-        for hit in self.vectors.query(repo_id, qvec, k=k):
+        # 1. vector search — hybrid (dense + BM25, RRF-fused) when the backend
+        # supports it. For code this matters even more than for prose: half of
+        # what a developer types is a literal identifier, and dense retrieval
+        # is precisely the wrong tool for an exact symbol lookup.
+        qvec = self.embedder.embed_query([query])[0]
+        for hit in self._vector_hits(repo_id, qvec, query, k):
             node = self.graph.get_node(hit.node_id)
             if node and node.id not in seen:
                 seen.add(node.id)
                 ctx.nodes.append(node)
-                self._add_snippet(ctx, repo_id, node, f"vector match {hit.score:.2f}")
+                why = (f"{hit.matched} match {hit.score:.3f}"
+                       if self.hybrid_enabled else f"vector match {hit.score:.2f}")
+                self._add_snippet(ctx, repo_id, node, why)
 
         # 2. keyword search on identifier-ish tokens in the query
         for token in _identifiers(query)[:5]:
@@ -143,6 +166,38 @@ class Retriever:
                                           f"{adj['edge_kind'].lower()} of {node.name}",
                                           priority=2 if is_caller else 1)
         return ctx
+
+    def _vector_hits(self, repo_id: str, qvec: list[float], query: str, k: int):
+        """Top-k index hits: hybrid + optional rerank, else plain dense KNN.
+
+        When a reranker is configured we deliberately over-fetch
+        (`retrieval_candidates`) and let it choose the final k. Reranking a list
+        that is already only k long cannot improve anything — the whole point is
+        to judge candidates the cheap stage ranked *below* the cutoff.
+        """
+        if not self.hybrid_enabled:
+            return self.vectors.query(repo_id, qvec, k=k)
+
+        reranker = self.reranker
+        if reranker is None or getattr(reranker, "name", "noop") == "noop":
+            return self.vectors.hybrid_query(repo_id, qvec, query, k=k)
+
+        depth = max(int(self._opt("retrieval_candidates", 50)), k)
+        hits = self.vectors.hybrid_query(repo_id, qvec, query, k=depth)
+        if len(hits) <= k:
+            return hits
+        from codeforge.vector.rerank import RerankCandidate
+        by_id = {h.node_id: h for h in hits}
+        cands = [RerankCandidate(id=h.node_id, text=h.text, retrieval_score=h.score)
+                 for h in hits]
+        out = []
+        for res in reranker.rerank(query, cands, k=k):
+            hit = by_id.get(res.id)
+            if hit is None:
+                continue
+            hit.score = res.score
+            out.append(hit)
+        return out or hits[:k]
 
     def _add_snippet(self, ctx: RetrievedContext, repo_id: str, node: GraphNode, why: str,
                      priority: int = 0) -> None:

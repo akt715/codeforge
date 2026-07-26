@@ -4,14 +4,42 @@ import { toast } from "./ui";
 
 type SettingsMap = Record<string, string | number | boolean>;
 
+interface EmbeddingModelInfo {
+  id: string; dim: number; free: boolean; note: string;
+  /** Token window. 0 = not applicable (the local hash embedder). A window
+      narrower than the configured chunk size silently truncates every chunk. */
+  context: number;
+}
+
 interface Catalog {
   llm_providers: string[];
   llm_models: Record<string, string[]>;
   graph_backends: string[];
   vector_backends: string[];
   embedding_providers: string[];
+  embedding_models: Record<string, EmbeddingModelInfo[]>;
   document_backends: string[];
   cache_backends: string[];
+  rerank_providers: string[];
+}
+
+/* What the server reports is *actually* running. Every stage of retrieval
+   degrades silently by design (no sqlite-vec → brute force, no key → local hash
+   embedder, mock LLM → no reranking), so the UI must show the live truth rather
+   than echo back the saved settings. */
+interface RetrievalStatus {
+  embedder: string; dim: number; vector_backend: string; hybrid: boolean;
+  reranker: string; candidates: number; neighbor_expansion: number;
+  vector_status: { dense?: string; lexical?: string; fusion?: string };
+  chunking: { target: number; max: number; overlap: number; contextualized: boolean };
+}
+
+interface EmbeddingTest {
+  ok: boolean; provider: string; model?: string; dim?: number;
+  latency_ms?: number; normalized?: boolean; asymmetric?: boolean;
+  task_types_active?: boolean | null; rpm?: number; tpm?: number;
+  local?: boolean; context_window?: number; window_warning?: string;
+  reindex_required?: boolean; note?: string; error?: string;
 }
 
 type StorageMap = Record<string, { kind: string; backend: string }>;
@@ -326,6 +354,447 @@ function BackendsCard({ s, onSaved }: { s: SettingsSnapshot; onSaved: () => void
   );
 }
 
+/* ------------------------------------------------------------------ RAG ---
+   Retrieval is configured across two cards on purpose, split by whether a
+   change is safe to apply immediately:
+
+   - EmbeddingsCard owns the *vector space*. Changing provider/model/dimension
+     invalidates every stored vector and the ANN index is typed to a fixed
+     dimension, so those changes are staged for restart and need a reindex.
+     Credentials and rate limits do not touch the vector space, so they apply
+     live.
+   - RetrievalCard owns *query-time behaviour* (hybrid, reranking, candidate
+     depth) plus chunk sizing. All hot-applied; chunk sizing affects only newly
+     ingested documents, which is why it offers a reindex.                    */
+
+function Num({ label, value, set, min, max, step = 1, hint }: {
+  label: string; value: number; set: (n: number) => void;
+  min?: number; max?: number; step?: number; hint?: string;
+}) {
+  return (
+    <>
+      <label title={hint}>{label}</label>
+      <span className="row" style={{ gap: 8, alignItems: "center" }}>
+        <input type="number" value={value} min={min} max={max} step={step}
+          style={{ width: 110 }}
+          onChange={(e) => set(Number(e.target.value))} />
+        {hint && <span className="muted small">{hint}</span>}
+      </span>
+    </>
+  );
+}
+
+function Toggle({ label, value, set, hint }: {
+  label: string; value: boolean; set: (b: boolean) => void; hint?: string;
+}) {
+  return (
+    <>
+      <label>{label}</label>
+      <span className="row" style={{ gap: 8, alignItems: "center" }}>
+        <input type="checkbox" checked={value} style={{ width: 16 }}
+          onChange={(e) => set(e.target.checked)} />
+        {hint && <span className="muted small">{hint}</span>}
+      </span>
+    </>
+  );
+}
+
+function EmbeddingsCard({ s, live, onSaved }: {
+  s: SettingsSnapshot; live: RetrievalStatus | null; onSaved: () => void;
+}) {
+  const catalog = s.catalog.embedding_models || {};
+  const [provider, setProvider] = useState(String(s.embedding_provider));
+  const [model, setModel] = useState(String(s.embedding_model));
+  const [dim, setDim] = useState(Number(s.embedding_dim ?? 0));
+  const [apiKey, setApiKey] = useState("");
+  const [ollamaUrl, setOllamaUrl] = useState(
+    String(s.ollama_url ?? "http://localhost:11434"));
+  const [tpm, setTpm] = useState(Number(s.embedding_tpm ?? 0));
+  const [busy, setBusy] = useState<"" | "test" | "save">("");
+  const [test, setTest] = useState<EmbeddingTest | null>(null);
+  const [error, setError] = useState("");
+
+  const models = catalog[provider] || [];
+  const chosen = models.find((m) => m.id === model);
+  const keyField: Record<string, string> = {
+    openai: "openai_key_set", gemini: "gemini_key_set",
+  };
+  const needsKey = provider in keyField;
+  const keySet = needsKey && Boolean(s[keyField[provider]]);
+  const paced = provider === "gemini";
+  const isOllama = provider === "ollama";
+
+  // A model window narrower than the chunk target means every chunk is clipped.
+  // mxbai-embed-large's 512 tokens is the usual trap — it is smaller than the
+  // default 512-token target once the contextual prefix is added.
+  const chunkTarget = Number(s.chunk_target_tokens ?? 512);
+  const windowTooSmall = Boolean(chosen?.context) && chosen!.context < chunkTarget + 64;
+  // Only the embedding-related staged changes; the shared pending_restart map
+  // also carries graph/document/cache edits owned by another card.
+  const embeddingPending = Object.entries(s.pending_restart || {})
+    .filter(([k]) => k.startsWith("embedding_"))
+    .map(([k, v]) => `${k.replace("embedding_", "")} → ${v}`);
+
+  // Changing the space is the expensive path — surface it before they click.
+  const spaceChanged = provider !== String(s.embedding_provider)
+    || model !== String(s.embedding_model)
+    || dim !== Number(s.embedding_dim ?? 0);
+
+  const switchProvider = (next: string) => {
+    setProvider(next);
+    setTest(null);
+    if (next === String(s.embedding_provider)) {
+      setModel(String(s.embedding_model));
+      setDim(Number(s.embedding_dim ?? 0));
+    } else {
+      const first = (catalog[next] || [])[0];
+      setModel(first?.id ?? "");
+      setDim(first?.dim ?? 0);
+    }
+  };
+
+  const runTest = async () => {
+    setBusy("test"); setError(""); setTest(null);
+    try {
+      setTest(await api.post<EmbeddingTest>("/api/settings/embeddings/test",
+        { provider, model, api_key: apiKey, dim, base_url: isOllama ? ollamaUrl : "" }));
+    } catch (e) { setError(String(e)); }
+    finally { setBusy(""); }
+  };
+
+  const save = async () => {
+    setBusy("save"); setError("");
+    try {
+      const r = await api.put<{ restart_required: boolean; reindex_required: boolean }>(
+        "/api/settings/embeddings",
+        { provider, model, dim, api_key: apiKey, tpm,
+          base_url: isOllama ? ollamaUrl : "" });
+      setApiKey("");
+      toast(r.restart_required
+        ? "Saved — restart the server, then reindex to rebuild vectors"
+        : "Embedding settings applied", r.restart_required ? "info" : "success");
+      onSaved();
+    } catch (e) { setError(String(e)); toast(e, "error"); }
+    finally { setBusy(""); }
+  };
+
+  return (
+    <div className="card">
+      <h2>Embeddings (RAG)</h2>
+      <div className="muted small" style={{ marginBottom: 10 }}>
+        The model that turns text into vectors. Credentials and rate limits apply
+        immediately; changing provider, model or dimension changes the vector
+        space, so it applies on restart and needs a reindex.
+      </div>
+
+      {live && (
+        <div className="callout" style={{ marginBottom: 12 }}>
+          <strong>Live:</strong>{" "}
+          <span className="mono">{live.embedder}</span> · {live.dim}d
+          {live.embedder.startsWith("local-hash") && (
+            <span className="badge" style={{ marginLeft: 8 }}>lexical only</span>
+          )}
+        </div>
+      )}
+
+      <div className="form-grid">
+        <label>Provider</label>
+        <select value={provider} onChange={(e) => switchProvider(e.target.value)}>
+          {s.catalog.embedding_providers.map((p) => (
+            <option key={p} value={p}>{p}</option>
+          ))}
+        </select>
+
+        <label>Model</label>
+        <select value={model} onChange={(e) => {
+          setModel(e.target.value);
+          const info = models.find((m) => m.id === e.target.value);
+          if (info) setDim(info.dim);
+          setTest(null);
+        }}>
+          {models.length === 0 && <option value={model}>{model}</option>}
+          {models.map((m) => (
+            <option key={m.id} value={m.id}>
+              {m.id} — {m.dim}d {m.free ? "(free)" : ""}
+            </option>
+          ))}
+        </select>
+
+        <Num label="Dimensions" value={dim} set={setDim} min={0} max={4096}
+          hint={chosen ? `native ${chosen.dim} — lower truncates (Matryoshka)` : ""} />
+
+        {needsKey && (
+          <>
+            <label>API key</label>
+            <input type="password" value={apiKey}
+              onChange={(e) => setApiKey(e.target.value)}
+              placeholder={keySet ? "•••• (saved — leave blank to keep)" : "required"} />
+          </>
+        )}
+
+        {isOllama && (
+          <>
+            <label>Ollama URL</label>
+            <input value={ollamaUrl} onChange={(e) => setOllamaUrl(e.target.value)}
+              placeholder="http://localhost:11434" />
+          </>
+        )}
+
+        {paced && (
+          <Num label="Tokens / min" value={tpm} set={setTpm} min={-1} max={100000000}
+            hint="0 = free-tier default (~27k), -1 = unlimited (paid tier)" />
+        )}
+      </div>
+
+      {chosen && (
+        <div className="muted small" style={{ marginTop: 8 }}>{chosen.note}</div>
+      )}
+
+      {provider === "local" && (
+        <div className="callout warn" style={{ marginTop: 10 }}>
+          The local embedder is a hash of tokens, not a semantic model — it cannot
+          match a paraphrase. Fine for offline demos and tests. If you run Ollama,
+          switch to it: free, offline, unmetered, and actually semantic.
+        </div>
+      )}
+
+      {isOllama && (
+        <div className="muted small" style={{ marginTop: 8 }}>
+          Requires a running Ollama (<span className="mono">ollama serve</span>) with the
+          model pulled: <span className="mono">ollama pull {model || "nomic-embed-text"}</span>.
+          Free, unmetered, and nothing leaves this machine.
+        </div>
+      )}
+
+      {windowTooSmall && (
+        <div className="callout warn" style={{ marginTop: 10 }}>
+          <strong>{model}</strong> has a {chosen!.context}-token window, but chunks target{" "}
+          {chunkTarget} tokens — every chunk would be truncated. Lower{" "}
+          <strong>Chunk size</strong> to about {Math.max(64, chosen!.context - 128)} in
+          Retrieval &amp; reranking, or pick a model with a larger window.
+        </div>
+      )}
+
+      {spaceChanged && (
+        <div className="callout warn" style={{ marginTop: 10 }}>
+          Vector space change. Existing vectors become unusable — after
+          restarting, run <strong>Reindex</strong> below to rebuild them.
+        </div>
+      )}
+
+      {embeddingPending.length > 0 && (
+        <div className="callout warn" style={{ marginTop: 10 }}>
+          Waiting for restart: {embeddingPending.join(", ")}. The API key, if you
+          changed one, is already saved and live.
+        </div>
+      )}
+
+      <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
+        <button onClick={runTest} disabled={busy !== ""}>
+          {busy === "test" ? "Testing…" : "Test"}
+        </button>
+        <button className="primary" onClick={save} disabled={busy !== ""}>
+          {busy === "save" ? "Saving…" : spaceChanged ? "Save (restart to apply)" : "Save & apply"}
+        </button>
+      </div>
+
+      {test && (
+        <div className={`callout ${test.ok ? "ok" : "err"}`} style={{ marginTop: 12 }}>
+          {test.ok ? (
+            <>
+              ✓ {test.model} · {test.dim}d
+              {test.latency_ms != null && ` · ${test.latency_ms} ms`}
+              {test.normalized === false && " · ⚠ not unit-normalized"}
+              {test.asymmetric && (
+                <> · query/document aware{test.task_types_active === false && " ⚠ (hint ignored)"}</>
+              )}
+              {test.local && " · local, free"}
+              {Boolean(test.context_window) && ` · ${test.context_window!.toLocaleString()}-token window`}
+              {Boolean(test.tpm) && ` · paced to ${test.tpm!.toLocaleString()} tok/min`}
+              {test.window_warning && (
+                <div className="muted small" style={{ marginTop: 6 }}>⚠ {test.window_warning}</div>
+              )}
+              {test.note && <div className="muted small" style={{ marginTop: 6 }}>{test.note}</div>}
+            </>
+          ) : `✗ ${test.error}`}
+        </div>
+      )}
+      {error && <div className="error-text" style={{ marginTop: 10 }}>{error}</div>}
+    </div>
+  );
+}
+
+function RetrievalCard({ s, live, onSaved }: {
+  s: SettingsSnapshot; live: RetrievalStatus | null; onSaved: () => void;
+}) {
+  const [vector, setVector] = useState(String(s.vector_backend));
+  const [hybrid, setHybrid] = useState(Boolean(s.retrieval_hybrid));
+  const [candidates, setCandidates] = useState(Number(s.retrieval_candidates ?? 50));
+  const [expand, setExpand] = useState(Number(s.retrieval_neighbor_expansion ?? 1));
+  const [denseW, setDenseW] = useState(Number(s.hybrid_dense_weight ?? 1));
+  const [lexW, setLexW] = useState(Number(s.hybrid_lexical_weight ?? 1));
+  const [rerank, setRerank] = useState(String(s.rerank_provider ?? "none"));
+  const [rerankModel, setRerankModel] = useState(String(s.rerank_model ?? ""));
+  const [rerankMin, setRerankMin] = useState(Number(s.rerank_min_score ?? 2));
+  const [target, setTarget] = useState(Number(s.chunk_target_tokens ?? 512));
+  const [overlap, setOverlap] = useState(Number(s.chunk_overlap_tokens ?? 64));
+  const [ctxPrefix, setCtxPrefix] = useState(Boolean(s.chunk_contextualize ?? true));
+  const [busy, setBusy] = useState<"" | "save" | "vector" | "reindex">("");
+  const [error, setError] = useState("");
+
+  const llmModels = s.catalog.llm_models[String(s.llm_provider)] || [];
+  const mockLlm = String(s.llm_provider) === "mock";
+  const backendHasHybrid = vector === "sqlite-hybrid";
+
+  const save = async () => {
+    setBusy("save"); setError("");
+    try {
+      const r = await api.put<{ reindex_recommended: boolean }>("/api/settings/retrieval", {
+        retrieval_hybrid: hybrid, retrieval_candidates: candidates,
+        retrieval_neighbor_expansion: expand,
+        hybrid_dense_weight: denseW, hybrid_lexical_weight: lexW,
+        rerank_provider: rerank, rerank_model: rerankModel,
+        rerank_min_score: rerankMin,
+        chunk_target_tokens: target, chunk_overlap_tokens: overlap,
+        chunk_contextualize: ctxPrefix,
+      });
+      toast(r.reindex_recommended
+        ? "Applied — chunking changed, reindex to rebuild existing documents"
+        : "Retrieval settings applied", "success");
+      onSaved();
+    } catch (e) { setError(String(e)); toast(e, "error"); }
+    finally { setBusy(""); }
+  };
+
+  const saveVector = async () => {
+    setBusy("vector"); setError("");
+    try {
+      await api.put("/api/settings/backends", { vector_backend: vector });
+      toast("Vector backend saved — restart to apply", "info");
+      onSaved();
+    } catch (e) { setError(String(e)); toast(e, "error"); }
+    finally { setBusy(""); }
+  };
+
+  const reindex = async () => {
+    setBusy("reindex"); setError("");
+    try {
+      const r = await api.post<{ documents: number; chunks: number; failed: number }>(
+        "/api/knowledge/reindex", { scope: "" });
+      toast(`Reindexed ${r.documents} documents into ${r.chunks} chunks`
+        + (r.failed ? ` (${r.failed} failed)` : ""), r.failed ? "error" : "success");
+      onSaved();
+    } catch (e) { setError(String(e)); toast(e, "error"); }
+    finally { setBusy(""); }
+  };
+
+  return (
+    <div className="card">
+      <h2>Retrieval &amp; reranking</h2>
+      <div className="muted small" style={{ marginBottom: 10 }}>
+        How a search finds passages. Applied immediately — chunk sizing affects
+        newly ingested documents only.
+      </div>
+
+      {live && (
+        <div className="callout" style={{ marginBottom: 12 }}>
+          <strong>Live:</strong> dense{" "}
+          <span className="mono">{live.vector_status.dense ?? "—"}</span> · keyword{" "}
+          <span className="mono">{live.vector_status.lexical ?? "—"}</span> · fusion{" "}
+          <span className="mono">{live.vector_status.fusion ?? "—"}</span> · reranker{" "}
+          <span className="mono">{live.reranker}</span>
+        </div>
+      )}
+
+      <div className="form-grid">
+        <label>Vector store</label>
+        <span className="row" style={{ gap: 6 }}>
+          <select value={vector} style={{ flex: 1 }}
+            onChange={(e) => setVector(e.target.value)}>
+            {s.catalog.vector_backends.map((b) => <option key={b} value={b}>{b}</option>)}
+          </select>
+          {vector !== String(s.vector_backend) && (
+            <button className="small" onClick={saveVector} disabled={busy !== ""}>
+              {busy === "vector" ? "…" : "stage"}
+            </button>
+          )}
+        </span>
+
+        <Toggle label="Hybrid search" value={hybrid} set={setHybrid}
+          hint="dense + BM25 keyword, fused by rank (RRF)" />
+
+        <Num label="Candidate depth" value={candidates} set={setCandidates}
+          min={1} max={500} hint="fetched per leg before fusion / reranking" />
+
+        <Num label="Neighbour expansion" value={expand} set={setExpand} min={0} max={5}
+          hint="adjacent chunks included around each hit" />
+
+        <Num label="Dense weight" value={denseW} set={setDenseW}
+          min={0} max={10} step={0.1} hint="RRF bias toward semantic matches" />
+
+        <Num label="Keyword weight" value={lexW} set={setLexW}
+          min={0} max={10} step={0.1} hint="RRF bias toward exact terms" />
+
+        <label>Reranker</label>
+        <select value={rerank} onChange={(e) => setRerank(e.target.value)}>
+          {(s.catalog.rerank_providers || ["none", "llm"]).map((p) => (
+            <option key={p} value={p}>{p === "llm" ? "llm (one call per search)" : p}</option>
+          ))}
+        </select>
+
+        {rerank === "llm" && (
+          <>
+            <label>Rerank model</label>
+            <ModelField key={`rr-${s.llm_provider}`} value={rerankModel}
+              onChange={setRerankModel} options={llmModels}
+              allowEmpty emptyLabel="(platform LLM model)"
+              placeholder="a small fast model is ideal" />
+
+            <Num label="Min score" value={rerankMin} set={setRerankMin}
+              min={0} max={10} step={0.5} hint="0-10; below this a passage is dropped" />
+          </>
+        )}
+
+        <Num label="Chunk size" value={target} set={setTarget} min={64} max={4000}
+          hint="target tokens per chunk" />
+
+        <Num label="Chunk overlap" value={overlap} set={setOverlap} min={0} max={1000}
+          hint="tokens repeated from the previous chunk" />
+
+        <Toggle label="Context prefix" value={ctxPrefix} set={setCtxPrefix}
+          hint="prepend title + section breadcrumb to each chunk" />
+      </div>
+
+      {hybrid && !backendHasHybrid && (
+        <div className="callout warn" style={{ marginTop: 10 }}>
+          Hybrid is on but <span className="mono">{vector}</span> has no keyword
+          index — searches stay dense-only. Switch the vector store to{" "}
+          <span className="mono">sqlite-hybrid</span> and restart.
+        </div>
+      )}
+
+      {rerank === "llm" && mockLlm && (
+        <div className="callout warn" style={{ marginTop: 10 }}>
+          The LLM provider is <span className="mono">mock</span>, so reranking stays
+          off — a deterministic mock's relevance scores would be noise. Configure a
+          real LLM provider above.
+        </div>
+      )}
+
+      <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
+        <button className="primary" onClick={save} disabled={busy !== ""}>
+          {busy === "save" ? "Applying…" : "Save & apply"}
+        </button>
+        <button onClick={reindex} disabled={busy !== ""}
+          title="Re-chunk and re-embed every stored document with the current settings">
+          {busy === "reindex" ? "Reindexing…" : "Reindex knowledge"}
+        </button>
+      </div>
+      {error && <div className="error-text" style={{ marginTop: 10 }}>{error}</div>}
+    </div>
+  );
+}
+
 /* White-label card: product name (UI sidebar, browser tab, client reports)
    and accent color. Applied live on save; reload to see the sidebar update. */
 function BrandingCard({ s, onSaved }: {
@@ -373,12 +842,19 @@ function BrandingCard({ s, onSaved }: {
 
 export default function Settings() {
   const [settings, setSettings] = useState<SettingsSnapshot | null>(null);
+  const [retrieval, setRetrieval] = useState<RetrievalStatus | null>(null);
   const [metrics, setMetrics] = useState<SettingsMap | null>(null);
   const [error, setError] = useState("");
 
-  const loadSettings = () =>
-    api.get<SettingsSnapshot>("/api/settings").then(setSettings)
+  const loadSettings = () => {
+    // The live retrieval status is fetched alongside the snapshot because it can
+    // disagree with it: settings say what was requested, this says what the
+    // server managed to build.
+    api.get<RetrievalStatus>("/api/knowledge/retrieval")
+      .then(setRetrieval).catch(() => setRetrieval(null));
+    return api.get<SettingsSnapshot>("/api/settings").then(setSettings)
       .catch((e) => setError(String(e)));
+  };
 
   useEffect(() => {
     loadSettings();
@@ -401,6 +877,8 @@ export default function Settings() {
       <h1>Settings</h1>
       <div className="grid">
         <LLMCard s={settings} onSaved={loadSettings} />
+        <EmbeddingsCard s={settings} live={retrieval} onSaved={loadSettings} />
+        <RetrievalCard s={settings} live={retrieval} onSaved={loadSettings} />
         <BrandingCard s={settings} onSaved={loadSettings} />
         <BackendsCard s={settings} onSaved={loadSettings} />
         <div className="card">

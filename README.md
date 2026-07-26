@@ -49,9 +49,13 @@ wf = agent.raise_pr(wf["id"])                        # push branch + open the PR
 
 # knowledge & memory (personal / team / org scopes; chat cites [KB:scope:title])
 agent.remember("Deploys use blue/green.", scope="team", title="Deploy notes")
-agent.recall("how do we deploy?")                    # semantic search across scopes
+agent.recall("how do we deploy?")                    # one hit per document
+agent.recall_chunks("how do we deploy?")             # passages + retrieval provenance
 agent.ingest_docs("~/company-docs", scope="org")     # Markdown/RST/TXT/PDF folders
+agent.ingest_docs("~/repo", scope="org", include_code=True)   # + source files
 agent.sync_docs("confluence", scope="org")           # or "notion" — upserts by page id
+agent.retrieval_config()                             # what's actually running
+agent.reindex_knowledge("org")                       # after a chunker/model change
 
 # prompt library (versioned {{variable}} templates)
 p = agent.save_prompt("Explainer", "Explain {{topic}} to a new engineer.")
@@ -61,6 +65,157 @@ agent.run_prompt(p["id"], {"topic": "the event bus"})  # render + live LLM test
 `CodingAgentClient` mirrors the same surface over HTTP, so switching from in-process to a
 remote CodeForge server is a one-line change. A TypeScript client with the same shape lives
 in [`sdk-ts/`](sdk-ts/).
+
+### Accurate retrieval (RAG)
+
+The defaults boot with no keys and no network, which means the default embedder is a
+256-dimension feature-hashing model — it matches shared *tokens*, not shared *meaning*.
+For a real corpus, turn on the accurate stack.
+
+**From the UI:** Settings → **Embeddings (RAG)** and **Retrieval & reranking**. Both cards
+show a *Live* banner reporting what the server actually built, which can differ from what
+is saved (every layer degrades silently by design). Embeddings has a **Test** button
+because embedding backends only change on restart — a bad key should be caught before
+committing to one. **Reindex knowledge** is on the retrieval card.
+
+**Or via environment:**
+
+```bash
+pip install -e ".[rag]"                          # sqlite-vec + tiktoken
+
+export CODEFORGE_VECTOR_BACKEND=sqlite-hybrid    # sqlite-vec ANN + FTS5 BM25, RRF-fused
+export CODEFORGE_RERANK_PROVIDER=llm             # reranks top-50 → top-8 (1 LLM call/search)
+export CODEFORGE_RERANK_MODEL=claude-haiku-4-5   # optional: a small model is ideal here
+
+# best option if you already run Ollama — free, offline, unmetered, no key
+ollama pull nomic-embed-text
+export CODEFORGE_EMBEDDING_PROVIDER=ollama
+export CODEFORGE_EMBEDDING_MODEL=nomic-embed-text
+
+# or a hosted free tier (no local model, but throttled)
+export CODEFORGE_EMBEDDING_PROVIDER=gemini
+export CODEFORGE_GEMINI_API_KEY=...              # https://aistudio.google.com/apikey
+
+# or paid — fastest ingest
+export CODEFORGE_EMBEDDING_PROVIDER=openai
+export CODEFORGE_EMBEDDING_MODEL=text-embedding-3-large
+export CODEFORGE_OPENAI_API_KEY=sk-...
+```
+
+Embedding providers, sized against this repository's ~4.3M-token corpus:
+
+| provider | model | dim | context | cost | notes |
+|---|---|---|---|---|---|
+| `ollama` | `nomic-embed-text` | 768 | 8k | **free** | Local, unmetered, nothing leaves the machine. 274 MB, runs on CPU. |
+| `ollama` | `bge-m3` | 1024 | 8k | **free** | Local. Strongest open multilingual/hybrid retrieval. |
+| `ollama` | `mxbai-embed-large` | 1024 | **512** | free | Strong scores, but the window is smaller than the default chunk — lower `chunk_target_tokens` to ~400. |
+| `gemini` | `gemini-embedding-001` | 3072 | 2k | free tier | Tops MTEB, but ~27k tok/min → **~2.7 h** for this corpus. |
+| `openai` | `text-embedding-3-large` | 3072 | 8k | $0.56 | ~5 min. |
+| `openai` | `text-embedding-3-small` | 1536 | 8k | $0.09 | ~5 min. |
+| `local` | `local-hash-256` | 256 | — | free | Lexical only — cannot match a paraphrase. Tests/demos. |
+
+**Ollama is the recommended free option.** Unlike Gemini's free tier it has no quota to
+pace against, so a large ingest is bounded by your hardware rather than by a rate limit,
+and the corpus never leaves the machine — which matters when it is somebody's source code.
+
+Two model-specific details CodeForge handles for you, both silent when got wrong:
+
+- **Task prefixes.** `nomic-embed-text` is *trained* to receive `search_document: ` on
+  corpus text and `search_query: ` on queries; E5-style models want `passage: `/`query: `.
+  Omitting them measurably degrades retrieval with no error. Routed automatically via
+  `embed_query`, as is Gemini's equivalent `taskType`.
+- **Context windows vary 16×** across these models. Inputs are truncated locally to the
+  real window, so the loss is bounded and visible rather than applied silently server-side,
+  and the settings UI warns when a model's window is narrower than your chunk size.
+
+What each layer does, and why:
+
+| Layer | Setting | Why it matters |
+|---|---|---|
+| Structure-aware chunking | `chunk_target_tokens=512`, `chunk_overlap_tokens=64` | Token-budgeted, heading-aware, code fences and tables never split. Every chunk carries a title + section breadcrumb prefix so BM25 and the embedding both see its context. |
+| Real embeddings | `embedding_provider=ollama\|gemini\|openai` | The local hash embedder cannot match a paraphrase. Batched, retried, rate-limited where needed, and cached by content hash so re-ingests are near-free. |
+| Hybrid search | `vector_backend=sqlite-hybrid` | Dense retrieval can't match exact identifiers; BM25 can't match paraphrases. RRF fuses their *ranks* (scale-free — no calibration to drift). Both indexes live in the same SQLite file: no server. |
+| Reranking | `rerank_provider=llm` | Reads query and chunk together, so it can tell "mentions the right words" from "answers the question". Retrieve 50, keep 8. |
+
+Note on `embedding_dim`: leave it at `0` (the model's native size) unless you specifically
+want Matryoshka truncation. It is not `256` by default on purpose — a concrete number there
+is indistinguishable from a user requesting it, so a stale value would silently truncate a
+3072-dimension model to an eighth of its size with no error anywhere.
+
+Every layer degrades rather than fails: no `sqlite-vec` → exact brute-force scan, no FTS5 →
+dense-only, mock LLM → no reranking. Check what actually ran with
+`agent.retrieval_config()` or `GET /api/knowledge/retrieval` — silent degradation is good
+for uptime and bad for debugging, so it is always reported.
+
+Chunking changes affect only newly ingested documents. After changing the chunker or the
+embedding model, run `agent.reindex_knowledge()` / `POST /api/knowledge/reindex`.
+
+#### Upgrading an existing index (no re-embedding)
+
+Adding the keyword leg to an index you already have costs nothing: `embeddings.text`
+already holds the indexed text for every chunk, so the BM25 index is built from what is on
+disk, and the ANN index from the vectors you already paid for. No API calls, no spend, and
+your existing vectors keep working unchanged.
+
+```bash
+pip install -e ".[rag]"
+python scripts/enable_hybrid.py --dry-run    # report what would change
+python scripts/enable_hybrid.py             # flip the backend + backfill both indexes
+```
+
+On a 42,607-chunk index this takes well under a minute. That gets you most of the accuracy
+gain immediately; switching to a real embedding model (which *does* require a reindex) can
+wait until it is convenient.
+
+#### Credentials
+
+Runtime settings edited in the UI persist to `<data_dir>/settings.overrides.json`.
+Credentials do **not** go in it — they live in `<data_dir>/secrets.json`, created `0600`,
+and are read with environment variables taking precedence:
+
+```bash
+export CODEFORGE_OPENAI_API_KEY=sk-...    # wins over the stored file; nothing on disk
+```
+
+Upgrading relocates any credentials already sitting in the plaintext overrides file on the
+first load and logs which ones moved. **Rotate anything that was stored that way** — the
+file was previously written at the default umask, so anything that read, copied or backed
+it up has seen them.
+
+The macOS keychain is deliberately not used: `security add-generic-password` takes the
+value as a command-line argument, visible in `ps` to every process on the machine for the
+duration of the call. To use it anyway, export the value as an env var from a login script
+and the precedence above picks it up.
+
+#### Ingesting a curriculum
+
+`scripts/ingest_curriculum.py` ingests the
+[AI Engineering from Scratch](https://github.com/rohitg00/ai-engineering-from-scratch)
+repository — 503 lessons across 20 phases. It clones the repo (the website is
+client-rendered, so its HTML contains navigation and an empty table, not the lessons),
+then indexes each lesson's narrative, reference code, notebooks, prompt artifacts and
+quizzes, attaching phase/lesson/type/language metadata to every chunk so
+"the Rust tokenizer code in phase 10" is a findable query.
+
+```bash
+python scripts/ingest_curriculum.py --dry-run     # chunk/token counts + cost estimate
+python scripts/ingest_curriculum.py               # ~2,100 docs → ~10,700 chunks
+python scripts/eval_retrieval.py --scope org      # measure it
+```
+
+`scripts/eval_retrieval.py` builds its gold set from the ingested quiz questions — each
+question's correct source lesson is known, so recall@k is measurable without hand
+labelling — and compares strategies head to head. On the full curriculum with the *local*
+embedder (dense at its weakest):
+
+```
+strategy          R@3      R@5      R@10     R@20     MRR    fail
+dense             0.242    0.325    0.450    0.500    0.198  0.500
+hybrid            0.600    0.692    0.858    0.925    0.390  0.075
+```
+
+See [ADR 0010](docs/adr/0010-accurate-rag-retrieval.md) for the full rationale and
+trade-offs.
 
 ### Web UI
 

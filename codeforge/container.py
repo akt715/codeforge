@@ -15,10 +15,13 @@ from codeforge.agents.reviewer import Reviewer
 from codeforge.agents.specialists import AgentProfiles, SpecialistAgent
 from codeforge.agents.test_agent import TestAgent
 from codeforge.agents.validator import Validator
+import math
 import re
 import time
 
+from codeforge.vector.chunking import ChunkConfig
 from codeforge.config import (BACKEND_CHOICES, EDITABLE_BACKEND_FIELDS,
+                              EDITABLE_RETRIEVAL_FIELDS,
                               EDITABLE_CONNECTOR_FIELDS, EDITABLE_LLM_FIELDS,
                               SECRET_FIELDS, Settings, load_overrides, load_settings,
                               save_overrides)
@@ -46,6 +49,7 @@ from codeforge.security import ApiKeyService, AuditLog, PolicyService
 from codeforge.storage.router import StorageRouter, parse_purpose_overrides
 from codeforge.usage import TrackedLLM, UsageTracker
 from codeforge.vector.base import create_embedder
+from codeforge.vector.rerank import create_reranker
 
 # NO-BREAK SPACE, zero-width space/non-joiner/joiner, BOM. A password or token
 # copy-pasted from a web page frequently carries these invisibly, but
@@ -61,6 +65,45 @@ _INVISIBLE_CHARS_RE = re.compile(f"[{_INVISIBLE_CHARS}]")
 
 def _strip_invisible_chars(value: str) -> str:
     return _INVISIBLE_CHARS_RE.sub("", value)
+
+
+# Embedding models offered per provider in the settings UI, with the facts a
+# user actually needs to choose between them. `free` is the deciding factor for
+# most people and is not discoverable from the model id; `context` matters because
+# a window smaller than the configured chunk size silently truncates every chunk.
+EMBEDDING_MODEL_CATALOG: dict[str, list[dict]] = {
+    "local": [
+        {"id": "local-hash-256", "dim": 256, "free": True, "context": 0,
+         "note": "Offline, no key. Lexical only — cannot match a paraphrase."},
+        {"id": "local-hash-512", "dim": 512, "free": True, "context": 0,
+         "note": "Offline, no key. Slightly better lexical resolution."},
+    ],
+    "ollama": [
+        {"id": "nomic-embed-text", "dim": 768, "free": True, "context": 8192,
+         "note": "Free, local, unmetered. 274MB, runs on CPU. 8k context. "
+                 "Solid default for local RAG. `ollama pull nomic-embed-text`"},
+        {"id": "bge-m3", "dim": 1024, "free": True, "context": 8192,
+         "note": "Free, local. Strongest open multilingual/hybrid retrieval, 8k "
+                 "context. Larger download. `ollama pull bge-m3`"},
+        {"id": "mxbai-embed-large", "dim": 1024, "free": True, "context": 512,
+         "note": "Free, local. Strong scores BUT only a 512-token window — smaller "
+                 "than the default chunk size, so chunks get truncated. Lower "
+                 "chunk_target_tokens to ~400 if you use this."},
+        {"id": "snowflake-arctic-embed2", "dim": 1024, "free": True, "context": 8192,
+         "note": "Free, local. Good retrieval, 8k context, E5-style prefixes."},
+    ],
+    "openai": [
+        {"id": "text-embedding-3-large", "dim": 3072, "free": False, "context": 8191,
+         "note": "$0.13/M tokens. Strong general retrieval, 8k input window."},
+        {"id": "text-embedding-3-small", "dim": 1536, "free": False, "context": 8191,
+         "note": "$0.02/M tokens. 6.5x cheaper, a little less accurate."},
+    ],
+    "gemini": [
+        {"id": "gemini-embedding-001", "dim": 3072, "free": True, "context": 2048,
+         "note": "Free tier but throttled to ~27k tokens/min, so a large first "
+                 "ingest takes hours. Top of MTEB retrieval. Query/document aware."},
+    ],
+}
 
 
 class Container:
@@ -86,7 +129,8 @@ class Container:
         self.pipeline = PipelineService(self.settings, self.db, self.graph,
                                         self.vectors, self.embedder, self.bus)
 
-        self.retriever = Retriever(self.graph, self.vectors, self.embedder)
+        self.retriever = Retriever(self.graph, self.vectors, self.embedder,
+                                   settings=self.settings)
         for repo in self.db.query("SELECT id, local_path FROM repos"):
             self.retriever.set_repo_root(repo["id"], repo["local_path"])
 
@@ -105,8 +149,18 @@ class Container:
         self.policies = PolicyService(self.storage.store("auth"))
         self.audit = AuditLog(self.storage.store("audit"))
 
+        # The reranker sits on the *tracked* LLM so its calls show up in usage
+        # accounting like any other model call — it is not free, and a search
+        # path that spends tokens invisibly is a bad surprise on the bill.
+        self.reranker = create_reranker(self.settings, self.llm)
+        # Retriever is built earlier (the pipeline needs it), so the reranker is
+        # attached here rather than passed in — code search gets the same
+        # rerank stage as knowledge search.
+        self.retriever.reranker = self.reranker
         self.knowledge = KnowledgeService(self.storage.store("knowledge"),
-                                          self.vectors, self.embedder)
+                                          self.vectors, self.embedder,
+                                          reranker=self.reranker,
+                                          settings=self.settings)
         self.context_configs = ContextConfigService(self.storage.store("context_configs"))
         self.context_aggregator = ContextAggregator(self.retriever, self.knowledge)
         self.resolver = ReferenceResolver(
@@ -413,6 +467,218 @@ class Container:
         return {"restart_required": True,
                 "saved": [k for k in changes if k not in SECRET_FIELDS]}
 
+    def probe_embedder(self, provider: str = "", model: str = "", api_key: str = "",
+                       dim: int = 0, base_url: str = "") -> dict:
+        """Try a candidate embedding config without committing to it.
+
+        Embedding backends can only change on restart (they own an index whose
+        vectors have a fixed dimension), which makes a bad key or a typo'd model
+        id an expensive mistake to discover: the server comes back up with a
+        broken embedder and ingestion fails. So the UI tests first — same reason
+        the LLM card has a Test button.
+
+        The candidate settings are built in memory only; nothing is persisted and
+        the live embedder is untouched.
+        """
+        import time as _time
+
+        provider = (provider or self.settings.embedding_provider).strip()
+        allowed = BACKEND_CHOICES["embedding_provider"]
+        if provider not in allowed:
+            raise ValueError(f"invalid embedding_provider: {provider!r}; allowed: {list(allowed)}")
+
+        update: dict = {"embedding_provider": provider}
+        if model:
+            update["embedding_model"] = model
+        if dim:
+            update["embedding_dim"] = dim
+        if api_key:
+            key_field = {"openai": "openai_api_key", "gemini": "gemini_api_key"}.get(provider)
+            if key_field:
+                update[key_field] = _strip_invisible_chars(api_key)
+        if base_url and provider == "ollama":
+            update["ollama_url"] = _strip_invisible_chars(base_url)
+        candidate = self.settings.model_copy(update=update)
+
+        started = _time.perf_counter()
+        try:
+            embedder = create_embedder(candidate)
+            doc = embedder.embed(["CodeForge embedding health check."])
+            query = embedder.embed_query(["embedding health check"])
+        except Exception as exc:                      # noqa: BLE001 — report, never raise
+            return {"ok": False, "provider": provider, "model": model,
+                    "error": f"{type(exc).__name__}: {exc}"[:400]}
+
+        if not doc or not doc[0]:
+            return {"ok": False, "provider": provider, "model": model,
+                    "error": "provider returned an empty embedding"}
+
+        # Ollama models absent from the known-model table report dim 0 until
+        # probed; the probe call above resolves it, so read it back.
+        resolve = getattr(embedder, "resolve_dim", None)
+        if callable(resolve) and not embedder.dim:
+            resolve()
+
+        norm = math.sqrt(sum(v * v for v in doc[0]))
+        asymmetric = bool(getattr(embedder, "asymmetric", False))
+        # A real asymmetric provider must return different vectors for the same
+        # text under the two task types; if it does not, the task-type hint is
+        # being ignored and query-side accuracy is being left on the table.
+        differs = bool(query and query[0] != doc[0])
+        result = {
+            "ok": True, "provider": provider, "model": embedder.name,
+            "dim": embedder.dim, "latency_ms": round((_time.perf_counter() - started) * 1000),
+            "normalized": abs(norm - 1.0) < 0.01,
+            "asymmetric": asymmetric,
+            "task_types_active": differs if asymmetric else None,
+        }
+        describe = getattr(embedder, "describe", None)
+        if callable(describe):
+            info = describe()
+            result["rpm"], result["tpm"] = info.get("rpm", 0), info.get("tpm", 0)
+            result["local"] = bool(info.get("local"))
+            window = int(info.get("context_window") or 0)
+            if window:
+                result["context_window"] = window
+                # A window narrower than the configured chunk means every chunk
+                # is silently clipped. mxbai-embed-large's 512 tokens is the
+                # common trap, being smaller than the 512-token default target
+                # once the contextual prefix is added.
+                target = int(getattr(self.settings, "chunk_target_tokens", 512) or 512)
+                if window < target + 64:
+                    result["window_warning"] = (
+                        f"Model window is {window} tokens but chunks target {target}. "
+                        f"Chunks will be truncated — lower chunk_target_tokens to "
+                        f"about {max(64, window - 128)}.")
+
+        current_dim = self.embedder.dim
+        if embedder.dim != current_dim:
+            result["reindex_required"] = True
+            result["note"] = (
+                f"Dimension changes from {current_dim} to {embedder.dim}. Existing "
+                "vectors are unusable at the new size — reindex after restarting.")
+        return result
+
+    def reconfigure_embeddings(self, provider: str = "", model: str = "", dim: int = 0,
+                               api_key: str = "", rpm: int | None = None,
+                               tpm: int | None = None, base_url: str = "") -> dict:
+        """Change the embedding configuration, hot-applying what is safe to.
+
+        The distinction matters and is not obvious from the outside:
+
+        * **Credentials and pacing** do not affect the vector space at all. A new
+          key or a different rate limit produces the same embeddings from the
+          same model, so the embedder is simply rebuilt in place and the change
+          takes effect immediately.
+        * **Provider, model or dimension** changes the vector space. Existing
+          vectors become meaningless (or the wrong length outright), and the ANN
+          index is typed to a fixed dimension. Hot-swapping would leave the
+          index holding two incompatible embedding spaces at once, which is
+          nearly impossible to diagnose from search results. Those are staged
+          and applied on restart, followed by a reindex.
+
+        Returns `restart_required` and `reindex_required` so the caller can say
+        which of the two happened instead of guessing.
+        """
+        s = self.settings
+        provider = (provider or s.embedding_provider).strip()
+        allowed = BACKEND_CHOICES["embedding_provider"]
+        if provider not in allowed:
+            raise ValueError(f"invalid embedding_provider: {provider!r}; allowed: {list(allowed)}")
+        model = (model or "").strip()
+        key_field = {"openai": "openai_api_key", "gemini": "gemini_api_key"}.get(provider, "")
+
+        space_changed = (provider != s.embedding_provider
+                         or (bool(model) and model != s.embedding_model)
+                         or (bool(dim) and dim != s.embedding_dim))
+
+        persist: dict = {}
+        if api_key and key_field:
+            persist[key_field] = _strip_invisible_chars(api_key)
+        if rpm is not None:
+            persist["embedding_rpm"] = int(rpm)
+        if tpm is not None:
+            persist["embedding_tpm"] = int(tpm)
+        # An endpoint move is not a vector-space change: the same model at a
+        # different address produces the same embeddings, so it applies live.
+        if base_url and provider == "ollama":
+            persist["ollama_url"] = _strip_invisible_chars(base_url)
+
+        if space_changed:
+            staged = dict(persist)
+            staged["embedding_provider"] = provider
+            if model:
+                staged["embedding_model"] = model
+            if dim:
+                staged["embedding_dim"] = dim
+            save_overrides(s.data_dir, staged)
+            # Credentials and pacing are not part of the vector space, so apply
+            # them to the live settings even though the provider switch waits for
+            # a restart. Otherwise the UI reports "no key saved" immediately after
+            # the user saved one — technically true of the running config, and
+            # actively misleading.
+            if persist:
+                self.settings = s.model_copy(update=persist)
+                self.storage.settings = self.settings
+            return {"restart_required": True, "reindex_required": True,
+                    "saved": [k for k in staged if k not in SECRET_FIELDS],
+                    "credentials_saved": bool(api_key and key_field),
+                    "note": "Embedding space changed. Restart, then reindex "
+                            "(POST /api/knowledge/reindex) to rebuild vectors."}
+
+        if not persist:
+            raise ValueError("no embedding changes provided")
+
+        # Same vector space — rebuild the embedder in place. Every holder gets the
+        # new instance; a stale reference on the pipeline would keep writing
+        # vectors with the old credentials.
+        self.settings = s.model_copy(update=persist)
+        self.storage.settings = self.settings
+        try:
+            self.embedder = create_embedder(self.settings)
+        except Exception as exc:                      # noqa: BLE001
+            self.settings = s                         # roll back, keep serving
+            self.storage.settings = s
+            raise ValueError(f"embedding config rejected: {exc}") from exc
+        self.pipeline.embedder = self.embedder
+        self.retriever.embedder = self.embedder
+        self.knowledge.embedder = self.embedder
+        save_overrides(self.settings.data_dir, persist)
+        return {"restart_required": False, "reindex_required": False,
+                "saved": [k for k in persist if k not in SECRET_FIELDS],
+                "retrieval": self.knowledge.describe_retrieval()}
+
+    def reconfigure_retrieval(self, **changes) -> dict:
+        """Apply retrieval/chunking tuning at runtime and persist it.
+
+        Hot-applicable because nothing here owns database state: the knowledge
+        service and retriever read these values at query time. The one caveat,
+        returned to the caller rather than buried in a docstring, is that
+        chunking changes only affect newly ingested documents — existing chunks
+        keep their sizing until `POST /api/knowledge/reindex`.
+        """
+        changes = {k: v for k, v in changes.items()
+                   if k in EDITABLE_RETRIEVAL_FIELDS and v is not None}
+        if not changes:
+            raise ValueError("no retrieval fields provided")
+        for field, allowed in BACKEND_CHOICES.items():
+            if field in changes and changes[field] not in allowed:
+                raise ValueError(
+                    f"invalid {field}: {changes[field]!r}; allowed: {list(allowed)}")
+        self.settings = self.settings.model_copy(update=changes)
+        self.storage.settings = self.settings
+        self.reranker = create_reranker(self.settings, self.llm)
+        self.retriever.settings = self.settings
+        self.retriever.reranker = self.reranker
+        self.knowledge.settings = self.settings
+        self.knowledge.reranker = self.reranker
+        self.knowledge.chunk_config = ChunkConfig.from_settings(self.settings)
+        save_overrides(self.settings.data_dir, changes)
+        chunk_changed = any(k.startswith("chunk_") for k in changes)
+        return {"applied": list(changes),
+                "reindex_recommended": chunk_changed,
+                "retrieval": self.knowledge.describe_retrieval()}
+
     def settings_snapshot(self) -> dict:
         """Full settings view for the API/UI: active values, secret presence,
         the option catalog for dropdowns, and any edits pending a restart."""
@@ -424,9 +690,26 @@ class Container:
         return {
             "graph_backend": s.graph_backend, "vector_backend": s.vector_backend,
             "embedding_provider": s.embedding_provider, "embedding_model": s.embedding_model,
+            "embedding_dim": s.embedding_dim,
+            "embedding_rpm": s.embedding_rpm, "embedding_tpm": s.embedding_tpm,
+            # NB: `ollama_url` is already exposed further down (it is shared with
+            # the LLM provider) — the embeddings card reads that same value.
             "document_backend": s.document_backend, "cache_backend": s.cache_backend,
             "storage_purposes": s.storage_purposes,
             "storage": self.storage.describe(),
+            "retrieval": self.knowledge.describe_retrieval(),
+            "retrieval_hybrid": s.retrieval_hybrid,
+            "retrieval_candidates": s.retrieval_candidates,
+            "retrieval_neighbor_expansion": s.retrieval_neighbor_expansion,
+            "rerank_provider": s.rerank_provider, "rerank_model": s.rerank_model,
+            "rerank_candidates": s.rerank_candidates,
+            "rerank_min_score": s.rerank_min_score,
+            "hybrid_dense_weight": s.hybrid_dense_weight,
+            "hybrid_lexical_weight": s.hybrid_lexical_weight,
+            "chunk_target_tokens": s.chunk_target_tokens,
+            "chunk_max_tokens": s.chunk_max_tokens,
+            "chunk_overlap_tokens": s.chunk_overlap_tokens,
+            "chunk_contextualize": s.chunk_contextualize,
             "llm_provider": s.llm_provider, "llm_model": s.llm_model,
             "chat_model": s.chat_model,
             "llm_max_tokens": s.llm_max_tokens, "bridge_url": s.bridge_url,
@@ -455,6 +738,8 @@ class Container:
                 "embedding_providers": list(BACKEND_CHOICES["embedding_provider"]),
                 "document_backends": list(BACKEND_CHOICES["document_backend"]),
                 "cache_backends": list(BACKEND_CHOICES["cache_backend"]),
+                "rerank_providers": list(BACKEND_CHOICES["rerank_provider"]),
+                "embedding_models": EMBEDDING_MODEL_CATALOG,
             },
             "pending_restart": pending,
         }

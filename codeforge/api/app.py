@@ -134,6 +134,22 @@ class KnowledgeSearchBody(BaseModel):
     k: int = 6
 
 
+class ChunkSearchBody(BaseModel):
+    """Chunk-level search. `rerank`/`expand` are None = 'use the configured
+    default', which is distinct from an explicit False/0."""
+
+    query: str
+    scopes: list[str] | None = None
+    k: int = Field(8, ge=1, le=100)
+    candidates: int = Field(0, ge=0, le=500, description="0 = configured default")
+    rerank: bool | None = None
+    expand: int | None = Field(None, ge=0, le=5)
+
+
+class ReindexBody(BaseModel):
+    scope: str = Field("", description="empty = every scope")
+
+
 class SaveResponseBody(BaseModel):
     scope: str = "personal"
     content: str
@@ -145,6 +161,8 @@ class SaveResponseBody(BaseModel):
 class IngestFolderBody(BaseModel):
     scope: str = "org"
     folder: str
+    include_code: bool = Field(
+        False, description="also index source files, chunked on definition boundaries")
 
 
 class DocSyncBody(BaseModel):
@@ -271,9 +289,54 @@ class BackendSettingsUpdate(BaseModel):
     document_backend: str | None = None
     cache_backend: str | None = None
     storage_purposes: str | None = None
+    embedding_dim: int | None = Field(None, ge=64, le=4096)
+    # Client-side pacing. -1 disables it (paid tier); 0 means "provider default",
+    # which for Gemini is its free-tier ceiling.
+    embedding_rpm: int | None = Field(None, ge=-1, le=100_000)
+    embedding_tpm: int | None = Field(None, ge=-1, le=100_000_000)
     neo4j_uri: str | None = None
     neo4j_user: str | None = None
     neo4j_password: str | None = None
+
+
+class EmbeddingTestBody(BaseModel):
+    provider: str = Field("", description="empty = the configured provider")
+    model: str = ""
+    api_key: str = Field("", description="not persisted; blank uses the saved key")
+    dim: int = Field(0, ge=0, le=4096, description="0 = the model's native size")
+    base_url: str = Field("", description="Ollama endpoint; blank uses the saved one")
+
+
+class EmbeddingSettingsUpdate(BaseModel):
+    provider: str = Field("", description="empty = keep the current provider")
+    model: str = ""
+    dim: int = Field(0, ge=0, le=4096, description="0 = the model's native size")
+    api_key: str = Field("", description="blank keeps the saved key")
+    base_url: str = Field("", description="Ollama endpoint (applies immediately)")
+    rpm: int | None = Field(None, ge=-1, le=100_000,
+                           description="0 = provider default, -1 = unlimited")
+    tpm: int | None = Field(None, ge=-1, le=100_000_000)
+
+
+class RetrievalSettingsUpdate(BaseModel):
+    """Retrieval + chunking tuning. All optional; only what you send changes."""
+
+    retrieval_hybrid: bool | None = None
+    retrieval_candidates: int | None = Field(None, ge=1, le=500)
+    retrieval_neighbor_expansion: int | None = Field(None, ge=0, le=5)
+    hybrid_rrf_k: int | None = Field(None, ge=1, le=1000)
+    hybrid_dense_weight: float | None = Field(None, ge=0.0, le=10.0)
+    hybrid_lexical_weight: float | None = Field(None, ge=0.0, le=10.0)
+    rerank_provider: str | None = None
+    rerank_model: str | None = Field(None, description='"" = the platform LLM model')
+    rerank_candidates: int | None = Field(None, ge=1, le=200)
+    rerank_min_score: float | None = Field(None, ge=0.0, le=10.0)
+    rerank_max_chars: int | None = Field(None, ge=100, le=8000)
+    chunk_target_tokens: int | None = Field(None, ge=64, le=4000)
+    chunk_max_tokens: int | None = Field(None, ge=64, le=8000)
+    chunk_min_tokens: int | None = Field(None, ge=1, le=1000)
+    chunk_overlap_tokens: int | None = Field(None, ge=0, le=1000)
+    chunk_contextualize: bool | None = None
 
 
 def create_app(container: Container | None = None) -> FastAPI:
@@ -474,6 +537,57 @@ def create_app(container: Container | None = None) -> FastAPI:
             raise HTTPException(422, "no backend fields provided")
         try:
             result = c.set_pending_backend_overrides(**changes)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return {**result, "settings": c.settings_snapshot()}
+
+    @app.put("/api/settings/embeddings", dependencies=dep)
+    def update_embeddings(body: EmbeddingSettingsUpdate) -> dict:
+        """Change the embedding configuration.
+
+        Credential and rate-limit changes apply immediately (same vector space).
+        Provider/model/dimension changes are staged for restart and need a
+        reindex afterwards, because they invalidate every stored vector. The
+        response says which happened.
+        """
+        try:
+            result = c.reconfigure_embeddings(
+                provider=body.provider, model=body.model, dim=body.dim or 0,
+                api_key=body.api_key, base_url=body.base_url,
+                rpm=body.rpm, tpm=body.tpm)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return {**result, "settings": c.settings_snapshot()}
+
+    @app.post("/api/settings/embeddings/test", dependencies=dep)
+    def test_embeddings(body: EmbeddingTestBody) -> dict:
+        """Try a candidate embedding provider/model/key without saving it.
+
+        Embedding backends only change on restart, so a bad key or a typo'd
+        model id would otherwise be discovered by the server failing to embed
+        anything after it comes back up.
+        """
+        try:
+            return c.probe_embedder(provider=body.provider, model=body.model,
+                                    api_key=body.api_key, dim=body.dim or 0,
+                                    base_url=body.base_url)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @app.put("/api/settings/retrieval", dependencies=dep)
+    def update_retrieval(body: RetrievalSettingsUpdate) -> dict:
+        """Tune retrieval and chunking at runtime.
+
+        Hot-applied, unlike `/settings/backends`: nothing here owns database
+        state. Chunking changes are the exception worth reading the response
+        for — they only affect newly ingested documents, so the reply flags
+        whether a reindex is recommended.
+        """
+        changes = {k: v for k, v in body.model_dump().items() if v is not None}
+        if not changes:
+            raise HTTPException(422, "no retrieval fields provided")
+        try:
+            result = c.reconfigure_retrieval(**changes)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         return {**result, "settings": c.settings_snapshot()}
@@ -746,6 +860,49 @@ def create_app(container: Container | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
 
+    @app.post("/api/knowledge/search-chunks", dependencies=dep)
+    def knowledge_search_chunks(body: ChunkSearchBody) -> dict:
+        """Chunk-level hybrid search with retrieval provenance.
+
+        Separate from `/search` because it answers a different question: which
+        *passages* are relevant, and why each one was retrieved (dense rank,
+        BM25 rank, rerank score). That detail is what makes a bad result
+        debuggable instead of merely disappointing.
+        """
+        try:
+            hits = c.knowledge.search_chunks(
+                body.query, scopes=body.scopes, k=body.k,
+                candidates=body.candidates or 0, rerank=body.rerank,
+                expand=body.expand)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return {"query": body.query, "strategy": c.knowledge.describe_retrieval(),
+                "hits": hits}
+
+    @app.get("/api/knowledge/retrieval", dependencies=dep)
+    def knowledge_retrieval_config() -> dict:
+        """The retrieval stack actually in use.
+
+        Every stage degrades silently by design — no sqlite-vec falls back to a
+        brute-force scan, no API key falls back to the local hash embedder, the
+        mock LLM disables reranking. Good for uptime, impossible to debug
+        without a way to read back what really ran.
+        """
+        return c.knowledge.describe_retrieval()
+
+    @app.post("/api/knowledge/reindex", dependencies=dep)
+    def knowledge_reindex(body: ReindexBody) -> dict:
+        """Re-chunk and re-embed stored documents with the current settings.
+
+        Needed after changing the chunker, the contextual prefix or the
+        embedding model: existing chunks keep whatever they were built with, so
+        without this an upgrade only improves documents ingested after it.
+        """
+        try:
+            return c.knowledge.reindex(body.scope or "")
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
     @app.post("/api/knowledge/save-response", dependencies=dep, status_code=201)
     def knowledge_save_response(body: SaveResponseBody) -> dict:
         """'Save this AI response to memory' — from chat or any client."""
@@ -760,7 +917,8 @@ def create_app(container: Container | None = None) -> FastAPI:
     def knowledge_ingest_folder(body: IngestFolderBody) -> dict:
         """Index a local folder of Markdown/RST/TXT/PDF documents into a scope."""
         try:
-            return c.knowledge.ingest_folder(body.scope, body.folder)
+            return c.knowledge.ingest_folder(body.scope, body.folder,
+                                             include_code=body.include_code)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
 
