@@ -64,10 +64,10 @@ _LEAD = """    <div id="lead" class="lead" hidden>
         <input id="lead-email" type="email" required
                placeholder="you@company.com" aria-label="Your email address">
         <button type="submit">Send</button>
+        <input id="lead-note" type="text" class="lead-note"
+               placeholder="Anything else we should know? (optional)"
+               aria-label="Note (optional)" maxlength="2000">
       </form>
-      <input id="lead-note" type="text" class="lead-note"
-             placeholder="Anything else we should know? (optional)"
-             aria-label="Note (optional)" maxlength="2000">
       <p id="lead-status" class="lead-status" role="status"></p>
     </div>
 """
@@ -130,7 +130,10 @@ __LEAD__
   .lead { border: 1px solid var(--line); border-radius: 12px;
           padding: 12px; margin-bottom: 10px; }
   .lead-intro { margin: 0 0 8px; font-size: 13px; }
-  .lead-note { margin-top: 8px; width: 100%; }
+  /* The note wraps onto its own row under the address and the button, rather
+     than squeezing three controls into one line at iframe width. */
+  #leadf { flex-wrap: wrap; }
+  .lead-note { flex: 1 1 100%; margin-top: 8px; }
   .lead-status { margin: 8px 0 0; font-size: 12px; color: var(--muted); }
 __EMBED_CSS__</style>
 
