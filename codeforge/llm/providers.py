@@ -616,6 +616,11 @@ class MockProvider(LLMProvider):
                            "content": "def test_generated_by_mock():\n"
                                       "    assert True\n"}],
                 "notes": "Mock test generation (llm_provider=mock)."})
+        if "TASK:shared-chat" in system:
+            # Checked before TASK:chat purely for readability — the markers do
+            # not overlap as substrings.
+            return ("(mock) From the material shared with me:\n\n"
+                    + user_text[:500])
         if "TASK:chat" in system:
             return ("(mock) Based on the retrieved context, here is what I found:\n\n"
                     + user_text[:500])

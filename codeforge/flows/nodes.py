@@ -652,6 +652,68 @@ def _kb_save(config, ctx, svc, node_def):
     return {"id": entry["id"], "scope": entry["scope"], "title": entry["title"]}
 
 
+@node(NodeSpec("kb_sync", "Sync documents", "knowledge",
+               "Re-pulls a document connector into a knowledge scope. Put this on "
+               "a schedule so answers keep matching the current documents.",
+               (field("connector", "Connector", required=True,
+                      source="doc_connectors",
+                      help="a configured document connector, e.g. confluence"),
+                field("scope", "Scope", "select", default="org",
+                      options=["personal", "team", "org"]),
+                field("options", "Fetch options (JSON)", "textarea", default="{}",
+                      advanced=True,
+                      help="passed to the connector, e.g. "
+                           '{"space_key": "ENG"} — {} uses its configured defaults'),
+                field("fail_on_empty", "Fail if nothing was returned", "select",
+                      default="no", options=["no", "yes"], advanced=True,
+                      help="treat a zero-document fetch as a failure so a broken "
+                           "credential surfaces instead of passing quietly"))))
+def _kb_sync(config, ctx, svc, node_def):
+    """Deliberately reports `added`/`updated`/`unchanged` separately.
+
+    A sync that returns 200 documents and updates none is the normal healthy
+    case, but it is indistinguishable from a broken one unless the counts are
+    visible — and "the assistant is answering from last quarter's policy" is
+    the failure this node exists to prevent.
+    """
+    import json as _json
+
+    name = str(config["connector"]).strip()
+    connectors = list(svc.get_doc_connectors() if svc.get_doc_connectors else [])
+    conn = next((d for d in connectors if d.name == name), None)
+    if conn is None:
+        available = ", ".join(sorted(d.name for d in connectors)) or "none"
+        raise RuntimeError(
+            f"document connector '{name}' is not configured or is disabled by "
+            f"policy (available: {available})")
+
+    raw = config.get("options") or "{}"
+    try:
+        options = _json.loads(raw) if isinstance(raw, str) else dict(raw)
+    except (ValueError, TypeError) as exc:
+        raise RuntimeError(f"fetch options must be a JSON object: {exc}") from exc
+    if not isinstance(options, dict):
+        raise RuntimeError("fetch options must be a JSON object")
+
+    docs = conn.fetch(**options)
+    scope = str(config.get("scope") or "org")
+    result = svc.knowledge.sync_documents(scope, docs, connector=name)
+    fetched = len(docs)
+    if fetched == 0 and str(config.get("fail_on_empty") or "no") == "yes":
+        raise RuntimeError(
+            f"{name} returned no documents — check its credentials and scope")
+    added, updated = result.get("added", 0), result.get("updated", 0)
+    return {"connector": name, "scope": scope, "fetched": fetched,
+            "added": added, "updated": updated,
+            "unchanged": result.get("unchanged", 0),
+            "skipped": result.get("skipped", 0),
+            # Pre-summed because the condition node compares two values and has
+            # no arithmetic — without this, "did anything change?" is not
+            # expressible in a flow.
+            "changed": added + updated,
+            "result": "success" if fetched else "empty"}
+
+
 @node(NodeSpec("prompt", "Run prompt", "knowledge",
                "Renders a prompt-library template and runs it against the LLM.",
                (field("name", "Prompt", required=True, source="prompts",

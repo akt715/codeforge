@@ -6,20 +6,24 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from codeforge import __version__
+from codeforge.api import share_page
 from codeforge.container import Container
 from codeforge.flows.report import REPORT_CLAIM, build_trace, render_report
 from codeforge.observability import LOG_BUFFER, METRICS
+
+log = logging.getLogger("codeforge.api")
 
 
 # --------------- request/response models --------------------------------
@@ -276,6 +280,18 @@ class PolicyUpdate(BaseModel):
     disabled_node_types: list[str] | None = None
 
 
+class ShareCreate(BaseModel):
+    label: str
+    repo_id: str = ""
+    kb_scope: str = Field("", pattern="^(|personal|team|org)$")
+    ttl_days: float = Field(0, ge=0, le=3650, description="0 = never expires")
+
+
+class ShareMessage(BaseModel):
+    text: str
+    conversation_id: str = ""
+
+
 class PromptRunBody(BaseModel):
     variables: dict[str, str] = {}
     max_tokens: int = 1000
@@ -357,7 +373,8 @@ def create_app(container: Container | None = None) -> FastAPI:
     # API keys with roles (viewer < operator < admin). With NO credentials
     # configured the API stays open (single-user dev mode) — creating the
     # first key or setting auth_token turns enforcement on.
-    ADMIN_PATHS = ("/api/settings", "/api/keys", "/api/policies", "/api/audit")
+    ADMIN_PATHS = ("/api/settings", "/api/keys", "/api/policies", "/api/audit",
+                   "/api/shares")
 
     def _required_role(request: Request) -> str:
         path = request.url.path
@@ -386,13 +403,30 @@ def create_app(container: Container | None = None) -> FastAPI:
 
     dep = [Depends(auth)]
 
+    SHARE_PREFIX = "/api/public/share/"
+
+    def _audit_path(path: str) -> str:
+        """Strip a share token out of a path before it is persisted.
+
+        A share token is a live bearer credential that travels in the URL, so
+        recording the raw path would write working links into the audit trail in
+        plaintext — defeating the point of storing only their hash. The share
+        routes record their own entry keyed on `share:<share_id>`, which is the
+        useful identifier anyway.
+        """
+        if not path.startswith(SHARE_PREFIX):
+            return path
+        tail = path[len(SHARE_PREFIX):].split("/", 1)
+        suffix = f"/{tail[1]}" if len(tail) > 1 else ""
+        return f"{SHARE_PREFIX}<redacted>{suffix}"
+
     @app.middleware("http")
     async def audit_mutations(request: Request, call_next):
         response = await call_next(request)
         if (request.method not in ("GET", "HEAD", "OPTIONS")
                 and request.url.path.startswith("/api/")):
             c.audit.record(getattr(request.state, "actor", "unknown"),
-                           f"{request.method} {request.url.path}",
+                           f"{request.method} {_audit_path(request.url.path)}",
                            status=str(response.status_code))
         return response
 
@@ -915,7 +949,12 @@ def create_app(container: Container | None = None) -> FastAPI:
 
     @app.post("/api/knowledge/ingest-folder", dependencies=dep)
     def knowledge_ingest_folder(body: IngestFolderBody) -> dict:
-        """Index a local folder of Markdown/RST/TXT/PDF documents into a scope."""
+        """Index a local folder of documents into a scope.
+
+        Handles Markdown/RST/TXT/CSV plus PDF, Word, Excel, PowerPoint and HTML.
+        Formats whose parser is not installed come back named in
+        `missing_parsers` with an `install_hint` rather than silently absent.
+        """
         try:
             return c.knowledge.ingest_folder(body.scope, body.folder,
                                              include_code=body.include_code)
@@ -1397,6 +1436,36 @@ def create_app(container: Container | None = None) -> FastAPI:
             raise HTTPException(404, f"api key {key_id} not found")
         return {"revoked": key_id}
 
+    # ---------------- shared read-only chat links -----------------------------
+    # Admin-gated minting (ADMIN_PATHS above); the links themselves are served
+    # unauthenticated further down, gated only by the token.
+    @app.post("/api/shares", dependencies=dep, status_code=201)
+    def create_share(body: ShareCreate) -> dict:
+        """The share URL and its token appear ONLY in this response."""
+        if body.repo_id:
+            try:
+                c.pipeline.get_repo(body.repo_id)
+            except KeyError as exc:
+                raise HTTPException(404, f"repo {body.repo_id} not found") from exc
+        try:
+            share = c.shares.create(body.label, repo_id=body.repo_id,
+                                    kb_scope=body.kb_scope, ttl_days=body.ttl_days)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return {**{k: v for k, v in share.items() if k != "id"},
+                "url": f"/s/{share['token']}"}
+
+    @app.get("/api/shares", dependencies=dep)
+    def list_shares() -> list[dict]:
+        return [{k: v for k, v in rec.items() if k != "id"}   # id = token hash
+                for rec in c.shares.list()]
+
+    @app.delete("/api/shares/{share_id}", dependencies=dep)
+    def revoke_share(share_id: str) -> dict:
+        if not c.shares.revoke(share_id):
+            raise HTTPException(404, f"share {share_id} not found")
+        return {"revoked": share_id}
+
     @app.get("/api/policies", dependencies=dep)
     def get_policies() -> dict:
         return c.policies.get()
@@ -1785,6 +1854,88 @@ def create_app(container: Container | None = None) -> FastAPI:
                 except ValueError:
                     pass
         return {"triggered": len(triggered)}
+
+    # ---------------- public share surface ----------------------------------
+    # The ONLY routes in the app without `dependencies=dep`. They are gated by
+    # the share token alone, so each one must resolve it first and must never
+    # reach anything but read-only retrieval. Registered before the SPA
+    # catch-all below, which would otherwise swallow /s/{token}.
+    SHARE_MAX_TEXT = 2000
+    SHARE_MAX_TURNS = 40        # per conversation; bounds one visitor's spend
+
+    def _live_share(token: str) -> dict:
+        share = c.shares.resolve(token)
+        if share is None:
+            # One message for unknown / revoked / expired: distinguishing them
+            # tells a probing visitor which tokens once existed.
+            raise HTTPException(404, "this link is not valid")
+        return share
+
+    @app.get("/api/public/share/{token}")
+    def share_meta(token: str) -> dict:
+        share = _live_share(token)
+        brand = c.branding()
+        return {"label": share["label"], "brand": brand["name"],
+                "accent": brand["accent"],
+                "disclosure": share_page.DISCLOSURE,
+                "grounded_on": ("repo+knowledge" if share["repo_id"] and share["kb_scope"]
+                                else "repo" if share["repo_id"] else "knowledge")}
+
+    @app.post("/api/public/share/{token}/message")
+    def share_message(token: str, body: ShareMessage) -> StreamingResponse:
+        share = _live_share(token)
+        text = body.text.strip()
+        if not text:
+            raise HTTPException(422, "a question is required")
+        if len(text) > SHARE_MAX_TEXT:
+            raise HTTPException(422, f"question exceeds {SHARE_MAX_TEXT} characters")
+
+        if body.conversation_id:
+            # Ownership check, not just existence: without it a visitor holding
+            # one link could guess another share's conversation id and read a
+            # different client's history.
+            if not c.shares.owns_conversation(share["share_id"], body.conversation_id):
+                raise HTTPException(404, "conversation not found for this link")
+            conversation_id = body.conversation_id
+            if len(c.chat.history(conversation_id, limit=SHARE_MAX_TURNS * 2)) >= SHARE_MAX_TURNS * 2:
+                raise HTTPException(429, "this conversation has reached its limit; "
+                                         "reload the page to start a new one")
+        else:
+            convo = c.chat.create(share["repo_id"] or None,
+                                  title=f"share: {share['label']}")
+            conversation_id = convo["id"]
+            c.shares.bind_conversation(share["share_id"], conversation_id)
+
+        c.shares.record_use(share)
+        c.audit.record(f"share:{share['share_id']}", "POST /api/public/share/message",
+                       detail={"label": share["label"],
+                               "conversation_id": conversation_id})
+
+        def gen():
+            yield json.dumps({"type": "meta",
+                              "conversation_id": conversation_id}) + "\n"
+            try:
+                for chunk in c.chat.send_shared_stream(
+                        conversation_id, text,
+                        repo_id=share["repo_id"] or None,
+                        kb_scope=share["kb_scope"] or ""):
+                    yield json.dumps({"type": "delta", "text": chunk}) + "\n"
+                yield json.dumps({"type": "done"}) + "\n"
+            except Exception:  # noqa: BLE001 — never 500 mid-stream
+                log.exception("shared chat turn failed")
+                # Generic text: an internal exception string on an unauthenticated
+                # endpoint is an information leak.
+                yield json.dumps({"type": "error",
+                                  "error": "Sorry — that request failed."}) + "\n"
+        return StreamingResponse(gen(), media_type="application/x-ndjson")
+
+    @app.get("/s/{token}", include_in_schema=False)
+    def share_page_view(token: str) -> HTMLResponse:
+        share = _live_share(token)
+        brand = c.branding()
+        return HTMLResponse(share_page.render(
+            brand=brand["name"], label=share["label"], token=token,
+            accent=brand["accent"]))
 
     # ---------------- static UI --------------------------------------------
     # Installed package first (dist bundled at codeforge/ui by the build

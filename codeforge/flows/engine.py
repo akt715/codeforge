@@ -84,6 +84,9 @@ class FlowServices:
     workflows: object
     get_notifiers: Callable[[], list]
     get_tracker: Callable[[], object | None]
+    # Document connectors (Confluence / Notion / local folder), so a scheduled
+    # flow can refresh the knowledge base without anyone logging in.
+    get_doc_connectors: Callable[[], list] = lambda: []
     context_aggregator: object = None
     context_configs: object = None
     get_github: Callable[[], object | None] = lambda: None

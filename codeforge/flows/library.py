@@ -184,6 +184,36 @@ TEMPLATES: list[dict] = [
                   _e("ops", "ok"), _e("ok", "go", when="true"),
                   _e("ok", "hold", when="false"), _e("go", "end"), _e("hold", "end")],
     },
+    {
+        "id": "knowledge-refresh",
+        "name": "Keep documents fresh",
+        "description": "Re-pulls a document connector into a knowledge scope and "
+                       "reports what changed. Put this on a weekly schedule so "
+                       "answers keep matching the current documents instead of "
+                       "the versions indexed at onboarding.",
+        "inputs": ["connector", "scope"],
+        "nodes": [
+            _n("start", "start", "Inputs", 40, 160),
+            _n("sync", "kb_sync", "Sync documents", 260, 160,
+               connector="{{start.connector}}", scope="{{start.scope}}",
+               fail_on_empty="yes"),
+            # Only worth an inbox entry when something actually moved; an
+            # unchanged corpus is the normal weekly outcome and mailing it
+            # every time trains the client to ignore the notification.
+            _n("changed", "condition", "Anything change?", 480, 160,
+               left="{{sync.changed}}", op="gte", right="1"),
+            _n("notify", "notify", "Report changes", 700, 100,
+               title="Knowledge base updated: {{sync.connector}}",
+               message="Synced {{sync.fetched}} document(s) into "
+                       "{{sync.scope}} — {{sync.added}} new, "
+                       "{{sync.updated}} updated, {{sync.unchanged}} unchanged."),
+            _n("end", "end", "Done", 920, 160,
+               output="{{sync.added}} added / {{sync.updated}} updated"),
+        ],
+        "edges": [_e("start", "sync"), _e("sync", "changed"),
+                  _e("changed", "notify", when="true"),
+                  _e("changed", "end", when="false"), _e("notify", "end")],
+    },
 ]
 
 

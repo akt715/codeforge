@@ -23,8 +23,11 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import time
 import uuid
+from collections.abc import Callable
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
@@ -36,15 +39,151 @@ from codeforge.vector.rerank import NoopReranker, RerankCandidate, Reranker
 log = logging.getLogger("codeforge.knowledge")
 
 SCOPES = ("personal", "team", "org")
-DOC_EXTS = {".md", ".markdown", ".mdx", ".rst", ".txt"}
+DOC_EXTS = {".md", ".markdown", ".mdx", ".rst", ".txt", ".csv", ".tsv"}
 CODE_DOC_EXTS = {".py", ".ts", ".tsx", ".js", ".jsx", ".rs", ".jl", ".go",
                  ".java", ".c", ".h", ".cpp", ".hpp", ".rb", ".sh", ".sql",
                  ".ipynb"}
+# Formats needing a parser rather than a decode. Real company documentation is
+# overwhelmingly Office and PDF, so these are what decide whether pointing the
+# ingester at a shared drive actually indexes anything.
+BINARY_DOC_EXTS = {".pdf", ".docx", ".xlsx", ".pptx", ".html", ".htm"}
 MAX_CHUNK_TEXT_STORED = 8000       # per-chunk text kept in the vector index
 
 
 def _vector_repo(scope: str) -> str:
     return f"kb:{scope}"
+
+
+class MissingExtractor(Exception):
+    """An optional parser library for some document format is not installed.
+
+    Carried out to `ingest_docs`, which reports the pip package by name. A
+    silently-skipped folder of .docx files is indistinguishable from an empty
+    folder, and that is exactly the kind of quiet degradation that turns into
+    "the assistant doesn't know anything about our handbook".
+    """
+
+    def __init__(self, package: str):
+        super().__init__(f"install {package} to index this format")
+        self.package = package
+
+
+def _extract_pdf(path: Path) -> str:
+    try:
+        from pypdf import PdfReader
+    except ImportError as exc:
+        raise MissingExtractor("pypdf") from exc
+    return "\n\n".join(page.extract_text() or "" for page in PdfReader(path).pages)
+
+
+def _extract_docx(path: Path) -> str:
+    """Paragraphs then tables. Tables carry a lot of the answers in real policy
+    documents (leave allowances, approval thresholds), so dropping them would
+    lose the parts users ask about most."""
+    try:
+        import docx
+    except ImportError as exc:
+        raise MissingExtractor("python-docx") from exc
+    doc = docx.Document(str(path))
+    parts = [p.text for p in doc.paragraphs if p.text.strip()]
+    for table in doc.tables:
+        for row in table.rows:
+            cells = [c.text.strip() for c in row.cells]
+            if any(cells):
+                parts.append(" | ".join(cells))
+    return "\n".join(parts)
+
+
+def _extract_xlsx(path: Path) -> str:
+    """Every sheet, prefixed by its name, rows as pipe-joined cells. `data_only`
+    so formula cells yield their last computed value rather than "=B2*1.2"."""
+    try:
+        from openpyxl import load_workbook
+    except ImportError as exc:
+        raise MissingExtractor("openpyxl") from exc
+    book = load_workbook(str(path), data_only=True, read_only=True)
+    parts: list[str] = []
+    try:
+        for sheet in book.worksheets:
+            rows = []
+            for row in sheet.iter_rows(values_only=True):
+                cells = [str(v).strip() for v in row if v is not None and str(v).strip()]
+                if cells:
+                    rows.append(" | ".join(cells))
+            if rows:
+                parts.append(f"## {sheet.title}\n" + "\n".join(rows))
+    finally:
+        book.close()               # read_only mode holds the file open otherwise
+    return "\n\n".join(parts)
+
+
+def _extract_pptx(path: Path) -> str:
+    try:
+        from pptx import Presentation
+    except ImportError as exc:
+        raise MissingExtractor("python-pptx") from exc
+    parts: list[str] = []
+    for n, slide in enumerate(Presentation(str(path)).slides, start=1):
+        texts = [sh.text.strip() for sh in slide.shapes
+                 if getattr(sh, "has_text_frame", False) and sh.text.strip()]
+        if texts:
+            parts.append(f"## Slide {n}\n" + "\n".join(texts))
+    return "\n\n".join(parts)
+
+
+class _TextFromHTML(HTMLParser):
+    """Stdlib-only tag stripper — no extra dependency for a format that is
+    mostly exported wikis and saved pages."""
+
+    SKIP = {"script", "style", "head", "noscript"}
+    BREAK = {"p", "br", "div", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self._parts: list[str] = []
+        self._skipping = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in self.SKIP:
+            self._skipping += 1
+        elif tag in self.BREAK:
+            self._parts.append("\n")
+
+    def handle_endtag(self, tag):
+        if tag in self.SKIP and self._skipping:
+            self._skipping -= 1
+        elif tag in self.BREAK:
+            self._parts.append("\n")
+
+    def handle_data(self, data):
+        if not self._skipping and data.strip():
+            self._parts.append(data.strip())
+
+    def text(self) -> str:
+        joined = " ".join(self._parts)
+        # collapse the runs of blank lines the break tags produce
+        return re.sub(r"\n\s*\n\s*", "\n\n", re.sub(r"[ \t]+", " ", joined)).strip()
+
+
+def _extract_html(path: Path) -> str:
+    parser = _TextFromHTML()
+    parser.feed(path.read_text(encoding="utf-8", errors="replace"))
+    return parser.text()
+
+
+# ext -> extractor. Anything absent is read as text with a lenient decode.
+DOC_EXTRACTORS: dict[str, Callable[[Path], str]] = {
+    ".pdf": _extract_pdf,
+    ".docx": _extract_docx,
+    ".xlsx": _extract_xlsx,
+    ".pptx": _extract_pptx,
+    ".html": _extract_html,
+    ".htm": _extract_html,
+}
+
+# Reported to the caller so a skipped format names its own fix.
+EXTRACTOR_PACKAGES = {".pdf": "pypdf", ".docx": "python-docx",
+                      ".xlsx": "openpyxl", ".pptx": "python-pptx"}
 
 
 class KnowledgeService:
@@ -339,15 +478,21 @@ class KnowledgeService:
                 best[row["id"]] = row
         return sorted(best.values(), key=lambda h: h["score"], reverse=True)[:k]
 
-    def as_context(self, query: str, k: int = 4, max_chars: int = 6000) -> str:
+    def as_context(self, query: str, k: int = 4, max_chars: int = 6000,
+                   scopes: list[str] | None = None) -> str:
         """Knowledge block for the chat prompt; empty string when nothing relevant.
 
         Chunk-level, with a citation on each block, so the model can attribute a
         claim to a specific lesson and section rather than to a whole document —
         which is what makes the `[KB:...]` citations in chat checkable.
+
+        `scopes` restricts retrieval to specific knowledge scopes. Chat leaves it
+        None (all scopes); a shared read-only link passes exactly the one scope
+        it was granted, so a visitor cannot pull `personal` or `team` material
+        through a link that was only meant to expose `org`.
         """
         parts, used = [], 0
-        for h in self.search_chunks(query, k=k):
+        for h in self.search_chunks(query, scopes=scopes, k=k):
             where = h.get("citation") or h.get("section") or ""
             header = f"[KB:{h['scope']}:{h['title']}" + (f" § {where}" if where else "") + "]"
             block = f"{header}\n{h['text']}"
@@ -468,8 +613,11 @@ class KnowledgeService:
         root = Path(folder).expanduser().resolve()
         if not root.is_dir():
             raise ValueError(f"not a directory: {folder}")
-        wanted = DOC_EXTS | {".pdf"} | (CODE_DOC_EXTS if include_code else set())
+        wanted = DOC_EXTS | BINARY_DOC_EXTS | (CODE_DOC_EXTS if include_code else set())
         added, skipped, unchanged = [], [], 0
+        # ext -> pip package, for formats present in the folder but unparseable
+        # because their optional library is missing.
+        missing: dict[str, str] = {}
         for dirpath, dirnames, filenames in os.walk(root):
             dirnames[:] = [d for d in dirnames if not d.startswith(".")
                            and d not in ("node_modules", "__pycache__", "venv", ".venv",
@@ -487,7 +635,12 @@ class KnowledgeService:
                 except OSError:
                     skipped.append(rel)
                     continue
-                text = self._read_document(full, ext)
+                try:
+                    text = self._read_document(full, ext)
+                except MissingExtractor as exc:
+                    missing[ext] = exc.package
+                    skipped.append(rel)
+                    continue
                 if text is None:
                     skipped.append(rel)
                     continue
@@ -508,22 +661,34 @@ class KnowledgeService:
                     unchanged += 1
                 else:
                     added.append(rel)
+        if missing:
+            log.warning("skipped %s because their parser is not installed: pip install %s",
+                        ", ".join(sorted(missing)), " ".join(sorted(set(missing.values()))))
         return {"scope": scope, "folder": str(root), "added": len(added),
                 "unchanged": unchanged, "files": added[:100],
-                "skipped": skipped[:20], "skipped_count": len(skipped)}
+                "skipped": skipped[:20], "skipped_count": len(skipped),
+                # Named so the caller can act: "0 added" with a folder full of
+                # .docx is a missing dependency, not an empty folder.
+                "missing_parsers": {ext: pkg for ext, pkg in sorted(missing.items())},
+                "install_hint": ("pip install " + " ".join(sorted(set(missing.values()))))
+                                if missing else ""}
 
     @staticmethod
     def _read_document(full: Path, ext: str) -> str | None:
-        if ext == ".pdf":
+        """Text of one document, or None if it is unreadable.
+
+        Raises `MissingExtractor` when the format is supported but its parser is
+        not installed — the caller distinguishes "this file is broken" from
+        "this whole format needs a pip install".
+        """
+        extractor = DOC_EXTRACTORS.get(ext)
+        if extractor is not None:
             try:
-                from pypdf import PdfReader
-            except ImportError:
-                log.warning("pypdf not installed — skipping %s", full)
-                return None
-            try:
-                return "\n\n".join(page.extract_text() or "" for page in PdfReader(full).pages)
-            except Exception as exc:  # noqa: BLE001 — malformed PDFs are data, not bugs
-                log.warning("unreadable pdf %s: %s", full, exc)
+                return extractor(full)
+            except MissingExtractor:
+                raise
+            except Exception as exc:  # noqa: BLE001 — malformed documents are data, not bugs
+                log.warning("unreadable %s %s: %s", ext, full, exc)
                 return None
         try:
             return full.read_text(encoding="utf-8", errors="replace")

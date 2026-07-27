@@ -177,8 +177,10 @@ class NotionConnector(DocConnector):
                 return "\n\n".join(lines)
 
 
-# Folder ingestion (Markdown/RST/TXT/PDF) is built into KnowledgeService —
-# registered here so the capability shows up in the connector catalog.
+# Folder ingestion is built into KnowledgeService (see DOC_EXTRACTORS) —
+# registered here so the capability shows up in the connector catalog. Note it
+# exposes no fetch(), so it is a catalog entry rather than a kb_sync target.
 register_manifest(ConnectorManifest(
-    id="local_docs", kind="docs", title="Local Markdown / PDF folder",
-    capabilities=("ingest_folder", "markdown", "pdf")))
+    id="local_docs", kind="docs", title="Local document folder",
+    capabilities=("ingest_folder", "markdown", "pdf", "docx", "xlsx",
+                  "pptx", "html", "csv")))

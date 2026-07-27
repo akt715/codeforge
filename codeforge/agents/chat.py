@@ -282,6 +282,36 @@ def _normalize_flow_graph(nodes: list, edges: list) -> tuple[list[dict], list[di
     return nodes, edges
 
 
+# Prompt for shared read-only links. Deliberately NOT built from CHAT_SYSTEM:
+# that prompt teaches the tool-call protocol, and the cheapest way to guarantee
+# a public visitor never triggers a tool is for the model to never learn there
+# are any. The hard guarantee is still in code — send_shared_stream() runs no
+# tool loop — but an unarmed prompt means the guard almost never has to fire.
+SHARED_CHAT_SYSTEM = """TASK:shared-chat
+You are a read-only assistant answering questions about the material supplied in
+each turn: retrieved source code and knowledge-base passages.
+
+Rules:
+- Answer ONLY from the RETRIEVED CONTEXT and KNOWLEDGE blocks. If they do not
+  contain the answer, say so plainly and stop. Never fill a gap from general
+  knowledge, and never guess.
+- Cite knowledge passages exactly as they appear, e.g. [KB:org:Deploy notes].
+- Quote real file paths and identifiers when the context contains them.
+- You have no tools and can take no actions: you cannot edit code, open issues,
+  publish pages, send messages, or run anything. If asked to, say this is a
+  read-only link.
+- Never emit JSON tool-call protocol. There is nothing to call.
+- Be concise and concrete.
+"""
+
+# What a visitor sees if the model ignores the prompt above and emits protocol
+# JSON anyway. Better a flat refusal than raw JSON, and far better than running
+# the call.
+_SHARED_TOOL_REFUSAL = ("This is a read-only link, so I can't take actions — "
+                        "I can only answer questions about the indexed "
+                        "material. Try rephrasing as a question.")
+
+
 class ConversationManager:
     def __init__(self, db: Database, llm: LLMProvider, retriever: Retriever, graph: GraphStore,
                  bus=None, knowledge=None, get_github=None, get_tracker=None,
@@ -572,6 +602,83 @@ class ConversationManager:
                      "I hit the per-turn tool limit before I could summarize — "
                      "the last action did run. Ask me to continue if anything "
                      "is missing.")
+            yield reply
+
+        self._save(conversation_id, "assistant", reply)
+
+    # ---- shared read-only links ---------------------------------------------
+
+    def _prepare_shared(self, conversation_id: str, text: str,
+                        repo_id: str | None, kb_scope: str) -> list[dict]:
+        """Retrieval + prompt assembly for a shared link.
+
+        A trimmed sibling of `_prepare()`: the same grounding, but the knowledge
+        lookup is restricted to the one granted scope, and the workflow catalog
+        is never attached — a public visitor has no business enumerating which
+        automations exist, and could not run them anyway.
+        """
+        convo = self.db.query_one("SELECT * FROM conversations WHERE id=?",
+                                  (conversation_id,))
+        if not convo:
+            raise KeyError("conversation not found")
+        self._save(conversation_id, "user", text)
+
+        parts = []
+        if repo_id:
+            ctx = self.retriever.retrieve(repo_id, text, k=6)
+            if body := ctx.as_prompt(max_chars=14000):
+                parts.append(f"RETRIEVED CONTEXT:\n{body}")
+        if self.knowledge and kb_scope:
+            try:
+                kb = self.knowledge.as_context(text, k=4, scopes=[kb_scope])
+            except Exception:  # noqa: BLE001 — knowledge must never break chat
+                kb = ""
+            if kb:
+                parts.append(f"KNOWLEDGE (cite as [KB:scope:title]):\n{kb}")
+
+        history = self.history(conversation_id, limit=20)
+        messages = [{"role": m["role"], "content": m["content"]}
+                    for m in history if m["role"] in ("user", "assistant")]
+        if parts:
+            messages[-1] = {"role": "user",
+                            "content": "\n\n".join(parts) + f"\n\nQUESTION:\n{text}"}
+        return messages
+
+    def send_shared_stream(self, conversation_id: str, text: str,
+                           repo_id: str | None = None, kb_scope: str = ""):
+        """One read-only turn for a shared link, yielded as text deltas.
+
+        This is the security boundary for public links: there is **no tool
+        loop**, so no path exists from a share to a write tool, flow authoring,
+        a connector, or any file the retriever has not already indexed. If the
+        model emits protocol JSON anyway it is suppressed, never executed.
+        """
+        messages = self._prepare_shared(conversation_id, text, repo_id, kb_scope)
+        chunks: list[str] = []
+        pending = ""
+        looks_like_json: bool | None = None
+        for chunk in self.llm.stream(SHARED_CHAT_SYSTEM, messages, max_tokens=4000):
+            chunks.append(chunk)
+            if looks_like_json is None:
+                pending += chunk
+                if not pending.strip():
+                    continue
+                looks_like_json = pending.lstrip().startswith("{")
+                if not looks_like_json:
+                    yield pending
+                    pending = ""
+            elif not looks_like_json:
+                yield chunk
+        reply = "".join(chunks)
+
+        if looks_like_json:
+            # A turn opening with '{' was buffered, so nothing has reached the
+            # visitor yet. Protocol JSON gets refused; a legitimate JSON answer
+            # (a config example, say) is released unchanged. A false refusal is
+            # a far better failure here than a leaked or executed tool call.
+            if (self._parse_tool_call(reply) is not None
+                    or self._find_embedded_tool_call(reply) is not None):
+                reply = _SHARED_TOOL_REFUSAL
             yield reply
 
         self._save(conversation_id, "assistant", reply)

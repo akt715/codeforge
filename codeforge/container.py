@@ -46,6 +46,7 @@ from codeforge.pending import PendingActions
 from codeforge.prompts import PromptLibrary
 from codeforge.resolver import ReferenceResolver
 from codeforge.security import ApiKeyService, AuditLog, PolicyService
+from codeforge.shares import ShareService
 from codeforge.storage.router import StorageRouter, parse_purpose_overrides
 from codeforge.usage import TrackedLLM, UsageTracker
 from codeforge.vector.base import create_embedder
@@ -148,6 +149,7 @@ class Container:
         self.api_keys = ApiKeyService(self.storage.store("auth"))
         self.policies = PolicyService(self.storage.store("auth"))
         self.audit = AuditLog(self.storage.store("audit"))
+        self.shares = ShareService(self.storage.store("auth"))
 
         # The reranker sits on the *tracked* LLM so its calls show up in usage
         # accounting like any other model call — it is not free, and a search
@@ -236,6 +238,9 @@ class Container:
                          # reconfigure, and org policy filters them live
                          get_notifiers=self._active_notifiers,
                          get_tracker=lambda: self._allowed(self.issue_tracker),
+                         get_doc_connectors=lambda: [
+                             d for d in self.doc_connectors
+                             if self.policies.connector_allowed(d.name)],
                          context_aggregator=self.context_aggregator,
                          context_configs=self.context_configs,
                          get_github=lambda: self._allowed(self.github_browser),

@@ -1395,6 +1395,43 @@ function ConfigField({ f, node, repos, prompts, connectors, onNavigate,
     );
   }
 
+  /* kb_sync's "Connector": document connectors only. Unconfigured ones stay
+     selectable but say so — the same treatment notify gets above, because a
+     scheduled sync against a connector with no credentials fails at run time
+     rather than at design time. */
+  if (f.source === "doc_connectors") {
+    const docs = connectors.filter((c) => c.kind === "docs");
+    const chosen = value || String(f.default ?? "");
+    const picked = docs.find((c) => c.id === chosen);
+    return (
+      <div className={err ? "field invalid" : "field"}>
+        <label>{f.label}{f.required ? " *" : ""}
+          {err && <span className="field-err">{err}</span>}</label>
+        <select value={chosen} onChange={(e) => patchConfig(f.name, e.target.value)}>
+          <option value="">choose a connector…</option>
+          {docs.map((c) => (
+            <option key={c.id} value={c.id}>
+              {c.title}{c.configured === false ? " — not configured" : ""}
+            </option>
+          ))}
+          {chosen && !docs.some((c) => c.id === chosen) && (
+            <option value={chosen}>{chosen}</option>
+          )}
+        </select>
+        {picked?.configured === false && (
+          <div className="callout warn small row spread" style={{ marginTop: 6 }}>
+            <span>{picked.title} is not configured.</span>
+            {onNavigate && (
+              <button className="small" onClick={() => onNavigate("connectors")}>
+                Configure</button>
+            )}
+          </div>
+        )}
+        {f.help && <div className="small muted">{f.help}</div>}
+      </div>
+    );
+  }
+
   return (
     <div className={err ? "field invalid" : "field"}>
       <label>{f.label}{f.required ? " *" : ""}
