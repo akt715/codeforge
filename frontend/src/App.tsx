@@ -12,6 +12,7 @@ import Knowledge from "./components/Knowledge";
 import Prompts from "./components/Prompts";
 import Agents from "./components/Agents";
 import Connectors from "./components/Connectors";
+import Shares from "./components/Shares";
 import Admin from "./components/Admin";
 import Logs from "./components/Logs";
 import Guide from "./components/Guide";
@@ -29,6 +30,7 @@ const PAGES = [
   ["flows", "Workflow Studio"],
   ["agents", "Agents"],
   ["connectors", "Connectors"],
+  ["shares", "Shared Links"],
   ["knowledge", "Knowledge"],
   ["prompts", "Prompt Library"],
   ["guide", "Guide"],
@@ -39,8 +41,8 @@ const PAGES = [
 
 export type PageId = (typeof PAGES)[number][0];
 
-// Grouped + icon-led sidebar: same 16 destinations, chunked into zones so
-// the eye can jump to a section instead of scanning one flat 16-row list.
+// Grouped + icon-led sidebar: same 17 destinations, chunked into zones so
+// the eye can jump to a section instead of scanning one flat 17-row list.
 const NAV_GROUPS: { label: string; items: { id: PageId; icon: string }[] }[] = [
   { label: "Workspace", items: [
     { id: "dashboard", icon: "layout" },
@@ -61,6 +63,7 @@ const NAV_GROUPS: { label: string; items: { id: PageId; icon: string }[] }[] = [
   ] },
   { label: "System", items: [
     { id: "connectors", icon: "link" },
+    { id: "shares", icon: "external-link" },
     { id: "admin", icon: "sliders" },
     { id: "logs", icon: "terminal" },
     { id: "settings", icon: "cpu" },
@@ -200,6 +203,7 @@ export default function App() {
           initial={studioTarget} />}
         {page === "agents" && <Agents />}
         {page === "connectors" && <Connectors />}
+        {page === "shares" && <Shares />}
         {page === "knowledge" && <Knowledge />}
         {page === "prompts" && <Prompts />}
         {page === "guide" && <Guide />}

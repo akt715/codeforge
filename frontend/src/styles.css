@@ -781,3 +781,25 @@ details.advanced summary:hover { color: var(--fg); }
 .nav-badge { margin-left: auto; background: var(--primary); color: #fff;
   border-radius: 9px; padding: 0 6px; font-size: 10.5px; line-height: 16px;
   font-weight: 600; }
+
+/* ---------- shared links page ---------- */
+/* A revoked or expired link is still shown (its transcripts are the record of
+   what it answered) but must never read as usable — hence the dim, which is
+   the same treatment a policy-disabled connector gets. */
+.share-card { margin-bottom: 10px; }
+.share-card.dead { opacity: 0.58; }
+.share-detail { margin-top: 12px; padding-top: 12px;
+  border-top: 1px solid var(--border); }
+/* Always-visible, always-selectable: a browser that denies clipboard access
+   must still leave the token copyable by hand. */
+.share-copy { flex: 1; min-width: 0; padding: 8px 10px; border-radius: 8px;
+  background: var(--bg3); border: 1px solid var(--border);
+  word-break: break-all; }
+.share-conv { display: flex; align-items: center; gap: 8px; padding: 6px 8px;
+  border-radius: 6px; cursor: pointer; }
+.share-conv:hover { background: var(--bg3); }
+.share-conv.active { background: var(--primary-light); color: var(--primary); }
+.share-transcript { margin: 6px 0 10px; padding: 12px 14px; max-height: 460px;
+  overflow-y: auto; background: var(--bg); border: 1px solid var(--border);
+  border-radius: 8px; }
+.share-msg-ts { margin-top: 4px; font-size: 11px; color: var(--muted); }

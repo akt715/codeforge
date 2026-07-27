@@ -4,18 +4,27 @@ The security-relevant cases carry most of the weight here: a share is the only
 unauthenticated surface in the app, so the tests that matter are the ones
 proving a link cannot reach a tool, cannot read another share's conversation,
 and stops working the moment it is revoked or expires.
+
+The later sections cover what a share grew into — an embeddable widget, visitor
+transcripts and lead capture — and they inherit that bias: the sentinel tests
+are really "does a control marker ever reach a client's screen", and the lead
+tests are really "can a link write a row against a conversation it does not
+own".
 """
 
 from __future__ import annotations
 
+import html
 import json
 
 import pytest
 from fastapi.testclient import TestClient
 
-from codeforge.agents.chat import SHARED_CHAT_SYSTEM, _SHARED_TOOL_REFUSAL
+from codeforge.agents.chat import (NO_ANSWER_SENTINEL, NO_ANSWER_STEP,
+                                   SHARED_CHAT_SYSTEM, _SHARED_TOOL_REFUSAL,
+                                   _split_sentinel)
 from codeforge.api import share_page
-from codeforge.shares import ShareService
+from codeforge.shares import MAX_LEADS_PER_CONVERSATION, ShareService
 
 
 # --------------------------------------------------------------------------
@@ -319,3 +328,431 @@ def test_audit_trail_never_stores_the_share_token(client: TestClient, container,
     trail = json.dumps(container.audit.list(limit=50))
     assert live_share["token"] not in trail
     assert "/api/public/share/<redacted>/message" in trail
+
+
+# --------------------------------------------------------------------------
+# the embeddable widget
+# --------------------------------------------------------------------------
+
+def test_create_returns_an_embed_snippet_for_the_clients_own_site(client: TestClient):
+    created = client.post("/api/shares",
+                          json={"label": "Acme docs", "kb_scope": "org"}).json()
+
+    # Absolute, unlike `url`: this line is pasted into a page on another origin,
+    # where a relative src would point at the client's own server.
+    assert created["embed_snippet"] == (
+        f'<script src="http://testserver/embed/{created["token"]}.js" async>'
+        "</script>")
+
+
+def test_embed_script_is_javascript_that_frames_the_share_page(client: TestClient,
+                                                               live_share):
+    r = client.get(f"/embed/{live_share['token']}.js")
+
+    assert r.status_code == 200, r.text
+    assert r.headers["content-type"].startswith("application/javascript")
+    body = r.text
+    assert "iframe" in body
+    assert '"/s/" + TOKEN + "?embed=1"' in body
+    # Self-contained: the only request it can cause is the iframe on our own
+    # origin, derived from this script's src. No CDN, no font, no beacon.
+    assert "http://" not in body and "https://" not in body
+
+
+@pytest.mark.parametrize("token", ["cfs_unknown", "live"])
+def test_a_dead_token_yields_an_inert_script_not_an_error(client: TestClient,
+                                                          live_share, token):
+    """The consumer here is a <script> tag in a page we do not own. A 404 would
+    put a console error on a client's site on every load, forever."""
+    if token == "live":
+        client.delete(f"/api/shares/{live_share['share_id']}")
+        token = live_share["token"]
+
+    r = client.get(f"/embed/{token}.js")
+
+    assert r.status_code == 200
+    assert r.headers["content-type"].startswith("application/javascript")
+    assert "iframe" not in r.text
+    assert "document" not in r.text
+
+
+@pytest.mark.parametrize("path", ["/s/{t}", "/s/{t}?embed=1", "/embed/{t}.js"])
+def test_the_embeddable_routes_allow_cross_origin_framing(client: TestClient,
+                                                          live_share, path):
+    r = client.get(path.format(t=live_share["token"]))
+
+    assert r.headers["content-security-policy"] == "frame-ancestors *"
+    assert "x-frame-options" not in r.headers
+
+
+def test_framing_is_not_relaxed_for_the_rest_of_the_app(client: TestClient):
+    """Scoped, not global: the admin surface must not inherit a policy written
+    for a page whose every action is read-only."""
+    for path in ("/api/health", "/api/shares"):
+        assert "content-security-policy" not in client.get(path).headers
+
+
+def test_embed_mode_drops_the_chrome_but_never_the_disclosure(client: TestClient,
+                                                              live_share):
+    full = client.get(f"/s/{live_share['token']}").text
+    embedded = client.get(f"/s/{live_share['token']}?embed=1").text
+
+    assert '<div class="brand">' in full
+    assert '<div class="brand">' not in embedded      # header gone
+    assert '<form id="f"' in embedded                 # composer stays
+
+    # Article 50(1) does not stop applying because the assistant is in someone
+    # else's page — if anything this is the case it was written for. Static
+    # markup, ahead of the script, exactly as on the standalone page.
+    assert share_page.DISCLOSURE in embedded
+    assert embedded.index(share_page.DISCLOSURE) < embedded.index("<script>")
+
+
+def test_interpolated_values_stay_inside_their_js_string_literals():
+    """The brand is an admin-set white-label string and the token is arbitrary
+    text as far as this function knows. Both land in a JavaScript literal in a
+    file served to a client's visitors, so quoting is the whole defence."""
+    hostile = '";alert(1);//'
+    body = share_page.embed_script("cfs_x", brand=hostile, accent="#000")
+
+    line = next(ln for ln in body.splitlines()
+                if ln.strip().startswith("var LAUNCHER"))
+    # Parses back as the same string ⇒ it never stopped being data.
+    assert json.loads(line.split("=", 1)[1].strip().rstrip(";")) == hostile
+
+
+# --------------------------------------------------------------------------
+# expiry field naming
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("body, expires", [
+    ({"expires_days": 1}, True),
+    ({"ttl_days": 1}, True),                       # deprecated alias
+    ({"expires_days": 1, "ttl_days": 9}, True),    # canonical wins
+    ({}, False),
+])
+def test_expiry_accepts_the_canonical_name_and_the_deprecated_alias(
+        client: TestClient, body, expires):
+    r = client.post("/api/shares", json={"label": "x", "kb_scope": "org", **body})
+    assert r.status_code == 201, r.text
+    created = r.json()
+
+    if not expires:
+        assert created["expires_at"] is None
+    else:
+        # One day out either way — the alias must not mean something different
+        # from the name that replaced it.
+        assert created["expires_at"] - created["created_at"] == pytest.approx(86400)
+
+
+# --------------------------------------------------------------------------
+# visitor transcripts
+# --------------------------------------------------------------------------
+
+def _ask(client: TestClient, share: dict, text: str, conversation_id: str = "") -> dict:
+    """One visitor turn; returns the events keyed by type for readability."""
+    r = client.post(f"/api/public/share/{share['token']}/message",
+                    json={"text": text, "conversation_id": conversation_id})
+    assert r.status_code == 200, r.text
+    events = _stream_events(r)
+    return {"meta": events[0], "events": events, "last": events[-1],
+            "conversation_id": events[0]["conversation_id"]}
+
+
+def test_transcripts_show_what_visitors_actually_asked(client: TestClient, live_share):
+    first = _ask(client, live_share, "how do deployments work?")
+    _ask(client, live_share, "and rollbacks?", first["conversation_id"])
+    _ask(client, live_share, "unrelated question")
+
+    listed = client.get(f"/api/shares/{live_share['share_id']}/conversations")
+    assert listed.status_code == 200, listed.text
+    rows = listed.json()
+
+    assert len(rows) == 2
+    row = next(r for r in rows if r["conversation_id"] == first["conversation_id"])
+    assert row["turns"] == 2
+    assert row["first_question"] == "how do deployments work?"
+    assert row["started_at"] <= row["last_at"]
+
+
+def test_a_transcript_returns_the_whole_conversation(client: TestClient, live_share):
+    convo = _ask(client, live_share, "what is in the handbook?")
+
+    r = client.get(f"/api/shares/{live_share['share_id']}"
+                   f"/conversations/{convo['conversation_id']}")
+    assert r.status_code == 200, r.text
+    body = r.json()
+
+    assert body["conversation_id"] == convo["conversation_id"]
+    assert [m["role"] for m in body["messages"]] == ["user", "assistant"]
+    assert body["messages"][0]["content"] == "what is in the handbook?"
+    assert body["messages"][0]["ts"] <= body["messages"][1]["ts"]
+
+
+def test_a_transcript_cannot_be_read_through_the_wrong_share(client: TestClient,
+                                                             live_share):
+    """Same ownership check as the public endpoint, pointed the other way: a
+    conversation id must not be a way into chat this share never started."""
+    other = client.post("/api/shares",
+                        json={"label": "Other", "kb_scope": "org"}).json()
+    convo = _ask(client, live_share, "hello")
+
+    assert client.get(f"/api/shares/{other['share_id']}"
+                      f"/conversations/{convo['conversation_id']}").status_code == 404
+    assert client.get(f"/api/shares/{live_share['share_id']}"
+                      "/conversations/made-up").status_code == 404
+
+
+def test_transcripts_require_admin(client: TestClient, live_share):
+    viewer = client.post("/api/keys", json={"name": "v", "role": "viewer"}).json()
+    headers = {"Authorization": f"Bearer {viewer['token']}"}
+
+    for path in (f"/api/shares/{live_share['share_id']}/conversations",
+                 f"/api/shares/{live_share['share_id']}/leads"):
+        assert client.get(path, headers=headers).status_code == 403
+
+
+# --------------------------------------------------------------------------
+# unanswerable turns and lead capture
+# --------------------------------------------------------------------------
+
+class _ScriptedLLM:
+    """Streams a fixed reply in the exact chunks it is handed.
+
+    Lets a test split the sentinel across chunk boundaries the way a real
+    provider does — the case where a naive filter shows `[[NO_` to a visitor.
+    """
+
+    name = "fake"
+
+    def __init__(self, *chunks: str):
+        self.chunks = chunks
+
+    def complete(self, system, messages, max_tokens=4096, temperature=0.2):
+        return "".join(self.chunks)
+
+    def stream(self, system, messages, max_tokens=4096, temperature=0.2):
+        yield from self.chunks
+
+
+def test_shared_prompt_asks_for_the_no_answer_marker():
+    assert NO_ANSWER_SENTINEL in SHARED_CHAT_SYSTEM
+    # And it is described as a marker to emit, not as text to say out loud.
+    assert "on the final line" in SHARED_CHAT_SYSTEM
+
+
+@pytest.mark.parametrize("chunks", [
+    ("I can't find that in the material.\n", NO_ANSWER_SENTINEL),
+    ("I can't find that in the material.\n[[NO_", "ANSWER]]"),       # split marker
+    ("I can't find that in the material.\n[[NO_ANSWER", "]]\n"),
+])
+def test_the_sentinel_never_reaches_the_visitor_however_it_is_chunked(
+        container, chunks):
+    convo = container.chat.create(None, title="share test")
+    container.chat.llm = _ScriptedLLM(*chunks)
+    outcome: dict = {}
+
+    shown = "".join(container.chat.send_shared_stream(
+        convo["id"], "something obscure", outcome=outcome))
+
+    assert outcome["no_answer"] is True
+    assert shown == "I can't find that in the material."
+    # Not in the deltas, and not in what the operator reads back later either.
+    stored = container.chat.history(convo["id"])[-1]["content"]
+    assert "NO_ANSWER" not in stored and "[[" not in stored
+
+
+def test_a_bracketed_answer_is_not_mistaken_for_the_marker(container):
+    """`[` is held back mid-stream in case a sentinel follows. It has to be
+    released again when it turns out to be prose."""
+    convo = container.chat.create(None, title="share test")
+    container.chat.llm = _ScriptedLLM("See [[note", "s]] in the guide [KB:org:x]")
+    outcome: dict = {}
+
+    shown = "".join(container.chat.send_shared_stream(
+        convo["id"], "where?", outcome=outcome))
+
+    assert shown == "See [[notes]] in the guide [KB:org:x]"
+    assert outcome["no_answer"] is False
+
+
+def test_split_sentinel_holds_back_only_what_could_become_a_marker():
+    assert _split_sentinel("all done") == ("all done", "")
+    assert _split_sentinel("answer\n[[NO_") == ("answer", "\n[[NO_")
+    # Trailing whitespace is held too: it may be the newline before a marker,
+    # and it costs nothing to release it with whatever comes next.
+    assert _split_sentinel(f"answer\n{NO_ANSWER_SENTINEL}") == ("answer", "\n")
+    # End of stream: a truncated marker is dropped rather than shown.
+    assert _split_sentinel("answer\n[[NO_", final=True) == ("answer\n[[NO_", "")
+
+
+def test_an_answered_turn_reports_no_answer_false(client: TestClient, live_share):
+    turn = _ask(client, live_share, "what is in the handbook?")
+
+    assert turn["last"] == {"type": "done", "no_answer": False,
+                            "capture_leads": True}
+
+
+def test_an_unanswered_turn_flags_the_done_event(client: TestClient, container,
+                                                 live_share):
+    container.chat.llm = _ScriptedLLM(f"No idea.\n{NO_ANSWER_SENTINEL}")
+
+    turn = _ask(client, live_share, "what is your pricing?")
+
+    assert turn["last"]["no_answer"] is True
+    assert all("NO_ANSWER" not in e.get("text", "") for e in turn["events"])
+    # The flag outlives the request via the turn's step trace, which is how the
+    # lead endpoint later recovers which question went unanswered.
+    steps = container.chat.history(turn["conversation_id"])[-1]["steps"]
+    assert any(s["kind"] == NO_ANSWER_STEP for s in steps)
+
+
+def test_a_lead_records_the_question_the_material_could_not_answer(
+        client: TestClient, container, live_share):
+    container.chat.llm = _ScriptedLLM(f"No idea.\n{NO_ANSWER_SENTINEL}")
+    turn = _ask(client, live_share, "what does the enterprise plan cost?")
+
+    r = client.post(f"/api/public/share/{live_share['token']}/lead",
+                    json={"conversation_id": turn["conversation_id"],
+                          "email": "buyer@acme.test", "note": "urgent"})
+    assert r.status_code == 201, r.text
+    assert r.json() == {"ok": True}
+
+    leads = client.get(f"/api/shares/{live_share['share_id']}/leads").json()
+    assert len(leads) == 1
+    assert leads[0]["email"] == "buyer@acme.test"
+    assert leads[0]["note"] == "urgent"
+    # Taken from the server-side trace, not from the browser: the point of the
+    # field is what the *material* was missing.
+    assert leads[0]["question"] == "what does the enterprise plan cost?"
+    assert leads[0]["conversation_id"] == turn["conversation_id"]
+    assert leads[0]["id"]
+
+
+def test_a_lead_cannot_be_attached_to_another_shares_conversation(
+        client: TestClient, live_share):
+    other = client.post("/api/shares",
+                        json={"label": "Other", "kb_scope": "org"}).json()
+    turn = _ask(client, live_share, "hello")
+
+    r = client.post(f"/api/public/share/{other['token']}/lead",
+                    json={"conversation_id": turn["conversation_id"],
+                          "email": "someone@acme.test"})
+
+    assert r.status_code == 404
+    assert client.get(f"/api/shares/{other['share_id']}/leads").json() == []
+
+
+@pytest.mark.parametrize("email", ["", "not-an-email", "a@b", "two@@at.test",
+                                   "spaced out@acme.test", "x" * 250 + "@a.test"])
+def test_a_lead_needs_an_address_that_could_receive_mail(client: TestClient,
+                                                         live_share, email):
+    turn = _ask(client, live_share, "hello")
+    r = client.post(f"/api/public/share/{live_share['token']}/lead",
+                    json={"conversation_id": turn["conversation_id"],
+                          "email": email})
+    assert r.status_code == 422
+
+
+def test_a_lead_note_is_capped(client: TestClient, live_share):
+    turn = _ask(client, live_share, "hello")
+    r = client.post(f"/api/public/share/{live_share['token']}/lead",
+                    json={"conversation_id": turn["conversation_id"],
+                          "email": "a@acme.test", "note": "x" * 5000})
+    assert r.status_code == 422
+
+
+def test_lead_submissions_are_bounded_per_conversation(client: TestClient,
+                                                       live_share):
+    """There is no rate limit in front of this endpoint, so the per-conversation
+    cap is the only thing between a script and unbounded rows."""
+    turn = _ask(client, live_share, "hello")
+    body = {"conversation_id": turn["conversation_id"], "email": "a@acme.test"}
+
+    for _ in range(MAX_LEADS_PER_CONVERSATION):
+        assert client.post(f"/api/public/share/{live_share['token']}/lead",
+                           json=body).status_code == 201
+    assert client.post(f"/api/public/share/{live_share['token']}/lead",
+                       json=body).status_code == 422
+
+
+def test_the_audit_trail_records_the_lead_without_the_address(
+        client: TestClient, container, live_share):
+    turn = _ask(client, live_share, "hello")
+    client.post(f"/api/public/share/{live_share['token']}/lead",
+                json={"conversation_id": turn["conversation_id"],
+                      "email": "buyer@acme.test"})
+
+    trail = json.dumps(container.audit.list(limit=50))
+    assert "/api/public/share/lead" in trail
+    # Personal data belongs in the one row that can later be deleted, not in an
+    # append-only trail that outlives it.
+    assert "buyer@acme.test" not in trail
+
+
+def test_capture_leads_off_removes_the_form_and_closes_the_endpoint(
+        client: TestClient, container):
+    share = client.post("/api/shares", json={"label": "Internal", "kb_scope": "org",
+                                             "capture_leads": False}).json()
+    assert share["capture_leads"] is False
+
+    page = client.get(f"/s/{share['token']}").text
+    assert 'id="lead"' not in page          # absent from the DOM, not hidden in it
+
+    container.chat.llm = _ScriptedLLM(f"No idea.\n{NO_ANSWER_SENTINEL}")
+    turn = _ask(client, share, "what does it cost?")
+    assert turn["last"]["capture_leads"] is False
+
+    r = client.post(f"/api/public/share/{share['token']}/lead",
+                    json={"conversation_id": turn["conversation_id"],
+                          "email": "buyer@acme.test"})
+    assert r.status_code == 403
+
+
+def test_capture_leads_defaults_on_and_survives_resolve(client: TestClient,
+                                                        container, live_share):
+    assert live_share["capture_leads"] is True
+    assert container.shares.resolve(live_share["token"])["capture_leads"] is True
+
+    page = client.get(f"/s/{live_share['token']}").text
+    assert 'id="lead"' in page
+    # Escaped like every other interpolated string on this page.
+    assert html.escape(share_page.LEAD_INTRO) in page
+
+
+def test_a_share_minted_before_lead_capture_existed_still_resolves(container):
+    """No migration was run for `capture_leads`; old rows must read as enabled
+    rather than as missing."""
+    rec = container.shares.create("Legacy", kb_scope="org")
+    stored = container.shares.store.get(ShareService.COLLECTION,
+                                        ShareService._hash(rec["token"]))
+    del stored["capture_leads"]
+    container.shares.store.put(ShareService.COLLECTION, stored["id"], stored)
+
+    assert container.shares.resolve(rec["token"])["capture_leads"] is True
+    assert container.shares.list()[0]["capture_leads"] is True
+
+
+def test_share_list_counts_conversations_and_leads(client: TestClient, container,
+                                                   live_share):
+    container.chat.llm = _ScriptedLLM(f"No idea.\n{NO_ANSWER_SENTINEL}")
+    turn = _ask(client, live_share, "what does it cost?")
+    _ask(client, live_share, "a second conversation")
+    client.post(f"/api/public/share/{live_share['token']}/lead",
+                json={"conversation_id": turn["conversation_id"],
+                      "email": "buyer@acme.test"})
+
+    listed = client.get("/api/shares").json()
+    assert len(listed) == 1
+    assert listed[0]["conversations"] == 2
+    assert listed[0]["leads"] == 1
+
+
+def test_counts_are_scoped_to_their_own_share(client: TestClient, live_share):
+    other = client.post("/api/shares",
+                        json={"label": "Other", "kb_scope": "org"}).json()
+    _ask(client, live_share, "hello")
+
+    listed = {row["share_id"]: row for row in client.get("/api/shares").json()}
+    assert listed[live_share["share_id"]]["conversations"] == 1
+    assert listed[other["share_id"]]["conversations"] == 0

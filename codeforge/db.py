@@ -111,6 +111,10 @@ CREATE TABLE IF NOT EXISTS kv_settings (
 # existing DB file needs an explicit (idempotent) ALTER TABLE.
 _ADDED_COLUMNS = [
     ("workflows", "context_sources_json", "TEXT"),
+    # The agent's own account of a turn — retrieval, tool calls, model rounds.
+    # Nullable and JSON rather than a table: it is display-only provenance
+    # attached to exactly one message, never queried across messages.
+    ("messages", "steps_json", "TEXT"),
 ]
 
 

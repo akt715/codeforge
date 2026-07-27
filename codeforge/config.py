@@ -65,6 +65,10 @@ EDITABLE_CONNECTOR_FIELDS = frozenset({
     "smtp_from", "smtp_to",
     "confluence_base_url", "confluence_email", "confluence_api_token",
     "confluence_space_key", "notion_api_key",
+    "google_drive_access_token", "google_drive_folder_id",
+    "google_drive_shared_drive_id",
+    "sharepoint_access_token", "sharepoint_tenant_id", "sharepoint_client_id",
+    "sharepoint_client_secret", "sharepoint_site_id",
     "gcp_auth_mode", "gcp_service_account_json", "gcp_project_id",
 })
 # Pipeline/validation knobs, hot-applied: their consumers read settings at
@@ -88,6 +92,8 @@ SECRET_FIELDS = frozenset({
     "slack_webhook_url", "teams_webhook_url", "google_chat_webhook_url",
     "smtp_password", "approval_secret",
     "confluence_api_token", "notion_api_key",
+    "google_drive_access_token",
+    "sharepoint_access_token", "sharepoint_client_secret",
     "gcp_service_account_json",
 })
 
@@ -234,6 +240,19 @@ class Settings(BaseSettings):
     smtp_starttls: bool = True
     confluence_space_key: str = ""         # default space for knowledge sync
     notion_api_key: str = ""
+    # OAuth2/service-account bearer token (drive.readonly scope) — this
+    # connector mints/refreshes nothing itself, see GoogleDriveConnector.
+    google_drive_access_token: str = ""
+    google_drive_folder_id: str = ""       # default folder ("" = everything the token can see)
+    google_drive_shared_drive_id: str = ""  # optional: scope listing to one Shared Drive
+    # SharePoint via Microsoft Graph: either a pre-minted bearer token, or the
+    # tenant/client id/secret trio for app-only client-credentials auth (no
+    # MSAL — see SharePointConnector._mint_client_credentials_token).
+    sharepoint_access_token: str = ""      # bearer token, Sites.Read.All or better
+    sharepoint_tenant_id: str = ""
+    sharepoint_client_id: str = ""
+    sharepoint_client_secret: str = ""
+    sharepoint_site_id: str = ""           # Graph site id, or "hostname:/sites/Name"
     gcp_auth_mode: str = ""                # "" (auto) | service_account | gcloud
     gcp_service_account_json: str = ""     # key JSON (or path to the key file)
     gcp_project_id: str = ""               # "" = key's project / gcloud config

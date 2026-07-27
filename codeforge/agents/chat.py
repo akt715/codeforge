@@ -193,6 +193,23 @@ def _arg_hint(args: dict) -> str:
     return ""
 
 
+def _result_preview(tool: str, result: str) -> str:
+    """One line describing what a tool actually returned.
+
+    The distinction that matters when reading a trace afterwards is between a
+    tool that ran and found nothing and a tool that ran and found plenty — both
+    of which look identical if the trace records only that it ran. So the
+    preview leads with the empty case explicitly, and otherwise shows the head
+    of the payload, newlines flattened so one step stays one line.
+    """
+    text = (result or "").strip()
+    if not text:
+        return f"{tool} returned nothing"
+    flat = " ".join(text.split())
+    head = flat[:TOOL_RESULT_PREVIEW]
+    return f"{tool} → {head}" + ("…" if len(flat) > TOOL_RESULT_PREVIEW else "")
+
+
 # {{start.<name>}} run inputs referenced anywhere in a node's config — the same
 # detection the Studio Run dialog uses to render one field per input.
 _START_INPUT_RE = re.compile(r"\{\{\s*start\.([A-Za-z_][\w]*)")
@@ -282,6 +299,17 @@ def _normalize_flow_graph(nodes: list, edges: list) -> tuple[list[dict], list[di
     return nodes, edges
 
 
+# Cap on the step trace stored with one answer. A stuck tool loop is bounded by
+# max_steps long before this, so hitting it means something pathological — keep
+# the tail, which is where a pathology is visible, and drop the head.
+MAX_TURN_STEPS = 200
+
+# How much of a tool's output to keep in the trace. Enough to see *what came
+# back* — an empty list, a 404, three tickets — without storing the payload a
+# second time next to the answer it already shaped.
+TOOL_RESULT_PREVIEW = 200
+
+
 # Prompt for shared read-only links. Deliberately NOT built from CHAT_SYSTEM:
 # that prompt teaches the tool-call protocol, and the cheapest way to guarantee
 # a public visitor never triggers a tool is for the model to never learn there
@@ -295,6 +323,13 @@ Rules:
 - Answer ONLY from the RETRIEVED CONTEXT and KNOWLEDGE blocks. If they do not
   contain the answer, say so plainly and stop. Never fill a gap from general
   knowledge, and never guess.
+- When you could NOT answer from those blocks, end the reply with this marker
+  alone on the final line, exactly as written:
+  [[NO_ANSWER]]
+  It is removed before anyone reads the reply, so never mention it, never
+  explain it, and never put it on a line with other text. Emit it ONLY for a
+  question the supplied material did not answer — not for a question you
+  answered partially, and not for small talk.
 - Cite knowledge passages exactly as they appear, e.g. [KB:org:Deploy notes].
 - Quote real file paths and identifiers when the context contains them.
 - You have no tools and can take no actions: you cannot edit code, open issues,
@@ -311,6 +346,58 @@ _SHARED_TOOL_REFUSAL = ("This is a read-only link, so I can't take actions — "
                         "I can only answer questions about the indexed "
                         "material. Try rephrasing as a question.")
 
+# Marker the shared prompt appends when the retrieved material did not answer
+# the question. It is a control signal, not content: the visitor never sees it
+# and it is never persisted — only the boolean survives, so an operator can be
+# told "this link was asked something it could not answer" and offered the
+# visitor's contact details.
+#
+# Chosen to be un-typeable by accident (double brackets, screaming case) and
+# un-guessable as prose, because the *only* thing separating a signal from a
+# quoted string is the literal text.
+NO_ANSWER_SENTINEL = "[[NO_ANSWER]]"
+
+# The step `kind` written into the turn's trace when the sentinel fires. It
+# rides the existing steps_json column rather than a new one: the trace is
+# already saved with the assistant message, already read back by `history()`,
+# and this is exactly the kind of "how did this answer come about" provenance
+# it exists for. It is also how the lead endpoint later recovers *which*
+# question went unanswered, minutes after the stream has closed.
+NO_ANSWER_STEP = "no_answer"
+
+
+def _split_sentinel(buffer: str, final: bool = False) -> tuple[str, str]:
+    """Split streamed text into (safe to show now, hold back until more arrives).
+
+    The sentinel must never reach the visitor, and a stream hands it over in
+    arbitrary pieces — `[[NO_` may be the whole of one chunk. So anything that
+    could still turn into a sentinel is held back:
+
+    - complete sentinels are dropped outright;
+    - a trailing prefix of the sentinel (`[`, `[[N`, `[[NO_ANSW`…) is held, and
+      released as ordinary text on the next chunk if it turns out to be prose;
+    - trailing whitespace is held too, because the sentinel sits on its own
+      line and its leading newline would otherwise be emitted before we know a
+      sentinel follows. Interior whitespace is unaffected: once more text
+      arrives it is no longer trailing.
+
+    `final=True` is the end of the stream, where a held partial sentinel is
+    dropped: a reply ending in a truncated marker is a truncated marker, and
+    showing `[[NO_ANS` to a client is worse than losing three characters.
+    """
+    buffer = buffer.replace(NO_ANSWER_SENTINEL, "")
+    if final:
+        return buffer.rstrip(), ""
+    keep = 0
+    for size in range(min(len(NO_ANSWER_SENTINEL) - 1, len(buffer)), 0, -1):
+        if buffer.endswith(NO_ANSWER_SENTINEL[:size]):
+            keep = size
+            break
+    head = buffer[:len(buffer) - keep] if keep else buffer
+    tail = buffer[len(buffer) - keep:] if keep else ""
+    stripped = head.rstrip()
+    return stripped, head[len(stripped):] + tail
+
 
 class ConversationManager:
     def __init__(self, db: Database, llm: LLMProvider, retriever: Retriever, graph: GraphStore,
@@ -326,6 +413,12 @@ class ConversationManager:
         self.graph = graph
         self.bus = bus
         self.knowledge = knowledge
+        # Steps of the turn currently in flight, per conversation. Reset when
+        # the user's message is saved and drained onto the assistant's, so a
+        # conversation never inherits another turn's provenance. Keyed by
+        # conversation because two of them can legitimately be in flight at
+        # once (two browser tabs, or the SDK alongside the UI).
+        self._steps: dict[str, list[dict]] = {}
         # Connected-tool access (GitHub / Jira / Linear / Confluence / Notion):
         # getters, not direct references, so a live reconfigure (new token,
         # policy change disabling a connector) takes effect on the next chat
@@ -418,10 +511,35 @@ class ConversationManager:
         ) if write_lines else ""
         return system.replace("{write_tools}", write_block)
 
-    def _progress(self, conversation_id: str, detail: str) -> None:
-        """Live 'what am I doing' feed for the UI (chat.progress events)."""
+    def _progress(self, conversation_id: str, detail: str, kind: str = "info") -> None:
+        """Live 'what am I doing' feed for the UI (chat.progress events).
+
+        Two consumers, deliberately different:
+
+        - The **bus** event is live and lossy. The UI polls it on a timer, so a
+          step shorter than one poll interval is never seen — fine, because its
+          only job is to keep a working indicator honest about the current
+          phase.
+        - The **buffer** is complete and durable. Every step of the turn is
+          kept here and written onto the assistant message by `_save`, so the
+          account of how an answer was produced outlives the request that
+          produced it. Without that, "what did it actually do?" is answerable
+          only by someone watching the screen at the time.
+
+        `kind` classifies the step (retrieval / knowledge / tool / tool_result /
+        model) so the UI can render provenance differently from narration; it
+        rides along on the bus event too, for consumers that want it.
+        """
+        step = {"detail": detail, "kind": kind, "ts": time.time()}
+        steps = self._steps.setdefault(conversation_id, [])
+        steps.append(step)
+        # A pathological tool loop must not turn one message row into an
+        # unbounded blob; the oldest steps are the least interesting.
+        if len(steps) > MAX_TURN_STEPS:
+            del steps[:-MAX_TURN_STEPS]
         if self.bus:
-            self.bus.publish("chat.progress", conversation_id=conversation_id, detail=detail)
+            self.bus.publish("chat.progress", conversation_id=conversation_id,
+                             detail=detail, kind=kind)
 
     def create(self, repo_id: str | None, title: str = "") -> dict:
         cid = uuid.uuid4().hex[:12]
@@ -436,9 +554,26 @@ class ConversationManager:
         return [dict(r) for r in self.db.query(sql + " ORDER BY created_at DESC LIMIT 50", params)]
 
     def history(self, conversation_id: str, limit: int = 100) -> list[dict]:
-        return [dict(r) for r in self.db.query(
-            "SELECT role, content, created_at FROM messages WHERE conversation_id=? "
-            "ORDER BY id LIMIT ?", (conversation_id, limit))]
+        """Messages oldest-first, each answer carrying the steps that produced it.
+
+        `steps` is always a list, empty for messages saved before the trace
+        existed and for turns that took no visible action — the UI should not
+        have to distinguish "no trace recorded" from "nothing happened", and
+        neither reading is worth a different rendering.
+        """
+        rows = self.db.query(
+            "SELECT role, content, created_at, steps_json FROM messages "
+            "WHERE conversation_id=? ORDER BY id LIMIT ?", (conversation_id, limit))
+        out = []
+        for row in rows:
+            msg = dict(row)
+            raw = msg.pop("steps_json", None)
+            try:
+                msg["steps"] = json.loads(raw) if raw else []
+            except (TypeError, ValueError):
+                msg["steps"] = []
+            out.append(msg)
+        return out
 
     def _workflow_catalog_context(self, text: str, history: list[dict]) -> str:
         """Supply the catalog proactively for workflow-design turns.
@@ -482,14 +617,15 @@ class ConversationManager:
 
         context = ""
         if repo_id:
-            self._progress(conversation_id, "searching the code graph and vector index…")
+            self._progress(conversation_id, "searching the code graph and vector index…",
+                           kind="retrieval")
             ctx = self.retriever.retrieve(repo_id, text, k=6)
             context = ctx.as_prompt(max_chars=14000)
             files = ctx.file_list()
             self._progress(conversation_id,
                            f"retrieved {len(ctx.snippets)} snippet(s) from "
                            f"{len(files)} file(s): {', '.join(files[:3])}"
-                           + ("…" if len(files) > 3 else ""))
+                           + ("…" if len(files) > 3 else ""), kind="retrieval")
 
         kb_context = ""
         if self.knowledge:
@@ -498,7 +634,8 @@ class ConversationManager:
             except Exception:  # noqa: BLE001 — knowledge must never break chat
                 kb_context = ""
             if kb_context:
-                self._progress(conversation_id, "found relevant knowledge entries…")
+                self._progress(conversation_id, "found relevant knowledge entries…",
+                               kind="knowledge")
 
         history = self.history(conversation_id, limit=20)
         messages = [{"role": m["role"], "content": m["content"]}
@@ -518,7 +655,7 @@ class ConversationManager:
 
     def send(self, conversation_id: str, text: str, repo_id: str | None = None) -> dict:
         repo_id, messages = self._prepare(conversation_id, text, repo_id)
-        self._progress(conversation_id, "asking the model…")
+        self._progress(conversation_id, "asking the model…", kind="model")
         system = self._system_prompt()
         reply = self.llm.complete(system, messages, max_tokens=4000)
         reply = self._maybe_run_tool(conversation_id, repo_id, messages, reply, system)
@@ -548,7 +685,7 @@ class ConversationManager:
         buffer_for_tool_recovery = self.llm.name in (
             "codex", "claude_local", "codex_local", "bridge", "copilot")
         for step in range(9):  # 1 initial turn + up to 8 tool round-trips
-            self._progress(conversation_id, "asking the model…")
+            self._progress(conversation_id, "asking the model…", kind="model")
             chunks: list[str] = []
             pending = ""
             is_tool_call: bool | None = None
@@ -582,8 +719,11 @@ class ConversationManager:
                 break
             args = call.get("args", {})
             arg_hint = _arg_hint(args)
-            self._progress(conversation_id, f"running tool {call['tool']}({arg_hint})…")
+            self._progress(conversation_id, f"running tool {call['tool']}({arg_hint})…",
+                           kind="tool")
             result = self._run_tool(repo_id, call, conversation_id)
+            self._progress(conversation_id, _result_preview(call["tool"], result),
+                           kind="tool_result")
             messages = messages + [
                 {"role": "assistant", "content": reply},
                 {"role": "user", "content": f"TOOL RESULT:\n{result[:8000]}\n\nNow answer the user."},
@@ -593,7 +733,7 @@ class ConversationManager:
             # Budget exhausted mid-protocol. The pending call already ran at
             # the end of the last iteration; demand a plain-text wrap-up so
             # raw tool JSON never reaches the chat.
-            self._progress(conversation_id, "asking the model…")
+            self._progress(conversation_id, "asking the model…", kind="model")
             messages = messages[:-1] + [
                 {"role": "user", "content": messages[-1]["content"]
                  + " Do not request another tool."}]
@@ -645,31 +785,53 @@ class ConversationManager:
         return messages
 
     def send_shared_stream(self, conversation_id: str, text: str,
-                           repo_id: str | None = None, kb_scope: str = ""):
+                           repo_id: str | None = None, kb_scope: str = "",
+                           outcome: dict | None = None):
         """One read-only turn for a shared link, yielded as text deltas.
 
         This is the security boundary for public links: there is **no tool
         loop**, so no path exists from a share to a write tool, flow authoring,
         a connector, or any file the retriever has not already indexed. If the
         model emits protocol JSON anyway it is suppressed, never executed.
+
+        `outcome`, if given, has `{"no_answer": bool}` written into it once the
+        stream is exhausted: True when the model signalled that the retrieved
+        material did not answer the question. It is an out-parameter and not a
+        return value because this is a generator — a `return` here is reachable
+        only through `StopIteration.value`, and the caller is an NDJSON route
+        that has to emit the flag *after* the last delta but still inside the
+        same response. One mutable dict beats making every caller drive the
+        generator by hand.
+
+        The sentinel itself is stripped from both the deltas and the persisted
+        message, so it exists nowhere a visitor, an operator reading the
+        transcript, or a later turn's history can see it. Only the flag and one
+        step in the turn's trace survive.
         """
         messages = self._prepare_shared(conversation_id, text, repo_id, kb_scope)
-        chunks: list[str] = []
+        raw: list[str] = []
+        shown: list[str] = []
+        held = ""
         pending = ""
         looks_like_json: bool | None = None
         for chunk in self.llm.stream(SHARED_CHAT_SYSTEM, messages, max_tokens=4000):
-            chunks.append(chunk)
+            raw.append(chunk)
             if looks_like_json is None:
                 pending += chunk
                 if not pending.strip():
                     continue
                 looks_like_json = pending.lstrip().startswith("{")
-                if not looks_like_json:
-                    yield pending
-                    pending = ""
-            elif not looks_like_json:
-                yield chunk
-        reply = "".join(chunks)
+                if looks_like_json:
+                    continue
+                chunk, pending = pending, ""
+            elif looks_like_json:
+                continue
+            out, held = _split_sentinel(held + chunk)
+            if out:
+                shown.append(out)
+                yield out
+        reply = "".join(raw)
+        no_answer = NO_ANSWER_SENTINEL in reply
 
         if looks_like_json:
             # A turn opening with '{' was buffered, so nothing has reached the
@@ -679,8 +841,27 @@ class ConversationManager:
             if (self._parse_tool_call(reply) is not None
                     or self._find_embedded_tool_call(reply) is not None):
                 reply = _SHARED_TOOL_REFUSAL
+                no_answer = False   # a refusal is not a gap in the material
+            else:
+                reply, _ = _split_sentinel(reply, final=True)
             yield reply
+        else:
+            tail, _ = _split_sentinel(held, final=True)
+            if tail:
+                shown.append(tail)
+                yield tail
+            reply = "".join(shown)
 
+        if no_answer:
+            # Recorded before `_save`, which drains the buffer onto the
+            # assistant message — that is what makes the flag outlive the
+            # request, so a lead submitted later can be attached to the
+            # question that produced it.
+            self._progress(conversation_id,
+                           "the shared material did not answer this question",
+                           kind=NO_ANSWER_STEP)
+        if outcome is not None:
+            outcome["no_answer"] = no_answer
         self._save(conversation_id, "assistant", reply)
 
     def _maybe_run_tool(self, conversation_id: str, repo_id: str | None,
@@ -692,15 +873,18 @@ class ConversationManager:
                 return reply
             args = call.get("args", {})
             arg_hint = _arg_hint(args)
-            self._progress(conversation_id, f"running tool {call['tool']}({arg_hint})…")
+            self._progress(conversation_id, f"running tool {call['tool']}({arg_hint})…",
+                           kind="tool")
             result = self._run_tool(repo_id, call, conversation_id)
+            self._progress(conversation_id, _result_preview(call["tool"], result),
+                           kind="tool_result")
             demand = ("Now answer the user." if step < max_steps - 1 else
                       "Now answer the user. Do not request another tool.")
             messages = messages + [
                 {"role": "assistant", "content": reply},
                 {"role": "user", "content": f"TOOL RESULT:\n{result[:8000]}\n\n{demand}"},
             ]
-            self._progress(conversation_id, "asking the model…")
+            self._progress(conversation_id, "asking the model…", kind="model")
             reply = self.llm.complete(system, messages, max_tokens=4000)
         if self._parse_tool_call(reply) is not None:
             # Still asking for tools after the budget: never leak protocol
@@ -1551,5 +1735,20 @@ class ConversationManager:
         return "unknown tool"
 
     def _save(self, conversation_id: str, role: str, content: str) -> None:
-        self.db.execute("INSERT INTO messages (conversation_id, role, content, created_at) "
-                        "VALUES (?,?,?,?)", (conversation_id, role, content, time.time()))
+        """Persist one message, attaching the turn's step trace to the answer.
+
+        The buffer lifecycle rides on this method rather than on the individual
+        entry points because every path — `send`, `send_stream`, the shared
+        read-only stream — already funnels through here. A user message opens a
+        turn and therefore clears whatever a previous, possibly abandoned, turn
+        left behind; an assistant message closes it and takes the steps with
+        it. A path that produces no steps (the shared link, which runs no tool
+        loop) simply stores nothing.
+        """
+        if role == "user":
+            self._steps.pop(conversation_id, None)
+        steps = self._steps.pop(conversation_id, []) if role == "assistant" else []
+        self.db.execute("INSERT INTO messages (conversation_id, role, content, created_at, "
+                        "steps_json) VALUES (?,?,?,?,?)",
+                        (conversation_id, role, content, time.time(),
+                         json.dumps(steps) if steps else None))

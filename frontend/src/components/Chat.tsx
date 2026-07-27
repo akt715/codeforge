@@ -4,9 +4,21 @@ import Markdown from "./Markdown";
 import { Icon, toast } from "./ui";
 import { StudioView } from "./Flows";
 
-interface Msg { role: string; content: string }
+/* One thing the agent did on the way to an answer. `kind` drives how it is
+   rendered — provenance (what it read, what a tool returned) reads differently
+   from narration ("asking the model…"). */
+interface ChatStep { detail: string; kind?: string; ts?: number }
+
+interface Msg { role: string; content: string; steps?: ChatStep[] }
 interface ConvoMeta { id: string; title?: string; created_at?: number }
-interface ProgressEvent { id: string; topic: string; conversation_id?: string; detail?: string }
+interface ProgressEvent {
+  id: string; topic: string; conversation_id?: string; detail?: string; kind?: string;
+}
+
+const STEP_ICON: Record<string, string> = {
+  retrieval: "search", knowledge: "book", tool: "terminal",
+  tool_result: "file", model: "cpu", info: "zap",
+};
 
 /* A workflow the agent created/updated/ran during this conversation —
    rendered as a card under the turn it happened in (chat.flow_action bus).
@@ -57,6 +69,14 @@ export default function Chat({ repo, onOpenStudio }: {
   const [busy, setBusy] = useState(false);
   const [streaming, setStreaming] = useState(false);
   const [stage, setStage] = useState("");
+  // Steps of the in-flight turn, and the bus-event ids already folded into
+  // them — the poll re-reads the same window every tick, so without the set
+  // every step would be appended several times.
+  const [liveSteps, setLiveSteps] = useState<ChatStep[]>([]);
+  const seenSteps = useRef<Set<string>>(new Set());
+  // Mirror of liveSteps for the send() closure, which is created before the
+  // first step exists and would otherwise read an empty array at the end.
+  const liveStepsRef = useRef<ChatStep[]>([]);
   const [saved, setSaved] = useState<Set<number>>(new Set());
   const [flowCards, setFlowCards] = useState<FlowCard[]>([]);
   const [pendingCards, setPendingCards] = useState<PendingCard[]>([]);
@@ -293,17 +313,50 @@ export default function Chat({ repo, onOpenStudio }: {
   // model turns) from the event bus into the thinking indicator — and pick up
   // any workflows it creates/runs, or writes/rag-fixes it proposes, so their
   // cards appear mid-turn.
+  //
+  // This poll is a *live preview*, not the record: a step shorter than one
+  // interval never lands here. The complete trace is written onto the message
+  // server-side and fetched once the turn ends (see attachTrace), so nothing
+  // the agent did is lost just because it happened quickly.
   useEffect(() => {
     if (!busy || !convoId) return;
     const t = setInterval(() => {
       api.get<ProgressEvent[]>("/api/events?topic=chat.progress&limit=20").then((evs) => {
         const mine = evs.filter((e) => e.conversation_id === convoId);
         if (mine.length) setStage(mine[mine.length - 1].detail || "");
+        const fresh = mine.filter((e) => !seenSteps.current.has(e.id));
+        if (fresh.length) {
+          fresh.forEach((e) => seenSteps.current.add(e.id));
+          setLiveSteps((cur) => {
+            const next = [...cur,
+              ...fresh.map((e) => ({ detail: e.detail || "", kind: e.kind }))];
+            liveStepsRef.current = next;
+            return next;
+          });
+        }
       }).catch(() => {});
       syncCards(convoId);
     }, 500);
     return () => clearInterval(t);
   }, [busy, convoId]);
+
+  /* Replace the polled preview with the authoritative trace the server stored
+     alongside the answer. Silent on failure: a missing trace is a cosmetic
+     loss, and must never turn a delivered answer into an error. */
+  const attachTrace = async (cid: string) => {
+    try {
+      const msgs = await api.get<Msg[]>(`/api/conversations/${cid}/messages`);
+      const last = [...msgs].reverse().find((m) => m.role === "assistant");
+      if (!last?.steps?.length) return;
+      setMessages((cur) => {
+        const idx = cur.map((m) => m.role).lastIndexOf("assistant");
+        if (idx < 0) return cur;
+        const next = [...cur];
+        next[idx] = { ...next[idx], steps: last.steps };
+        return next;
+      });
+    } catch { /* keep the polled preview */ }
+  };
 
   const send = async () => {
     if (!text.trim()) return;
@@ -312,6 +365,9 @@ export default function Chat({ repo, onOpenStudio }: {
     setMessages((m) => [...m, { role: "user", content: userText }]);
     setBusy(true);
     setStage("starting…");
+    setLiveSteps([]);
+    liveStepsRef.current = [];
+    seenSteps.current.clear();
     let cid = convoId;
     try {
       if (!cid) {
@@ -351,8 +407,18 @@ export default function Chat({ repo, onOpenStudio }: {
       setMessages((m) => [...m, { role: "assistant", content: `Error: ${e}` }]);
     } finally {
       setBusy(false); setStreaming(false); setStage("");
+      // Keep the polled steps on the answer straight away so the trace never
+      // blinks out between the last token and the fetch below replacing it
+      // with the server's complete version.
+      setMessages((m) => {
+        const idx = m.map((x) => x.role).lastIndexOf("assistant");
+        if (idx < 0 || liveStepsRef.current.length === 0) return m;
+        const next = [...m];
+        next[idx] = { ...next[idx], steps: liveStepsRef.current };
+        return next;
+      });
       // catch a flow action / write proposal that landed after the poll's last tick
-      if (cid) syncCards(cid);
+      if (cid) { syncCards(cid); attachTrace(cid); }
     }
   };
 
@@ -410,6 +476,7 @@ export default function Chat({ repo, onOpenStudio }: {
                 {m.role === "assistant"
                   ? (
                     <>
+                      {m.steps && m.steps.length > 0 && <StepTrace steps={m.steps} />}
                       <Markdown>{m.content}</Markdown>
                       {!m.content.startsWith("Error:") && (
                         <div className="row" style={{ justifyContent: "flex-end", marginTop: 4 }}>
@@ -454,9 +521,20 @@ export default function Chat({ repo, onOpenStudio }: {
             </div>
           ))}
           {busy && !streaming && (
-            <div className="msg assistant thinking">
-              <span className="dots"><span /><span /><span /></span>
-              <span className="small">{stage || "thinking…"}</span>
+            <div className="msg assistant thinking" style={{ display: "block" }}>
+              <div className="row" style={{ gap: 8 }}>
+                <span className="dots"><span /><span /><span /></span>
+                <span className="small">{stage || "thinking…"}</span>
+              </div>
+              {/* Everything already done this turn, newest last. The single
+                  stage line above says what is happening *now*; this says what
+                  it took to get here, which is the part that answers "why is
+                  this slow?" and "did it actually look at my docs?". */}
+              {liveSteps.length > 0 && (
+                <div style={{ marginTop: 6 }}>
+                  {liveSteps.map((s, n) => <StepRow key={n} step={s} />)}
+                </div>
+              )}
             </div>
           )}
           <div ref={bottom} />
@@ -473,6 +551,54 @@ export default function Chat({ repo, onOpenStudio }: {
           }}>New</button>
         </div>
       </div>
+    </div>
+  );
+}
+
+/* One line of the agent's account of itself. `tool_result` is monospaced
+   because it is quoted output rather than narration, and the distinction is
+   what lets you skim a trace for what came back. */
+function StepRow({ step }: { step: ChatStep }) {
+  const kind = step.kind || "info";
+  return (
+    <div className="row small muted" style={{ gap: 6, alignItems: "flex-start",
+      padding: "1px 0" }}>
+      <Icon name={STEP_ICON[kind] ?? "zap"} size={13} />
+      <span className={kind === "tool_result" ? "mono" : ""}
+        style={{ whiteSpace: "pre-wrap", wordBreak: "break-word" }}>{step.detail}</span>
+    </div>
+  );
+}
+
+/* The finished trace, collapsed by default.
+
+   Collapsed is the right default because the answer is what was asked for and
+   the trace is evidence for it — but it stays one click away on every message,
+   forever, rather than vanishing when the turn ends. The summary names the
+   concrete things done (tools run, sources read) instead of just a count, so
+   the common question "did it actually search my documents?" is answered
+   without expanding anything. */
+function StepTrace({ steps }: { steps: ChatStep[] }) {
+  const [open, setOpen] = useState(false);
+  const tools = steps.filter((s) => s.kind === "tool").length;
+  const read = steps.filter((s) => s.kind === "retrieval" || s.kind === "knowledge").length;
+  const parts = [
+    `${steps.length} step${steps.length === 1 ? "" : "s"}`,
+    tools ? `${tools} tool call${tools === 1 ? "" : "s"}` : "",
+    read ? `${read} lookup${read === 1 ? "" : "s"}` : "",
+  ].filter(Boolean);
+  return (
+    <div style={{ marginBottom: 6 }}>
+      <button className="small" onClick={() => setOpen(!open)}
+        title="What the agent did to produce this answer">
+        <Icon name={open ? "minus" : "plus"} size={12} /> Behind the scenes · {parts.join(" · ")}
+      </button>
+      {open && (
+        <div style={{ marginTop: 4, paddingLeft: 4,
+          borderLeft: "2px solid var(--border, #ccc)" }}>
+          {steps.map((s, i) => <StepRow key={i} step={s} />)}
+        </div>
+      )}
     </div>
   );
 }

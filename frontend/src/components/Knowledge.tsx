@@ -1,7 +1,30 @@
-import { useEffect, useState } from "react";
-import { api, Connector, KnowledgeEntry, KnowledgeHit } from "../api";
+import { useEffect, useRef, useState } from "react";
+import {
+  api, Connector, KnowledgeEntry, KnowledgeHit, KnowledgeUploadResult,
+} from "../api";
+import { Icon } from "./ui";
 
 const SCOPES = ["personal", "team", "org"] as const;
+
+/* One dropped/picked file on its way into a scope. `skipped` and `error` are
+   terminal states the user must be able to see after the fact — a file the
+   server refused is the failure this page exists to make visible. */
+type UploadStatus = "pending" | "uploading" | "added" | "skipped" | "error";
+
+interface UploadItem {
+  id: number; name: string; size: number;
+  status: UploadStatus; percent: number; detail: string;
+}
+
+let uploadSeq = 0;
+
+const humanSize = (n: number) =>
+  n >= 1_048_576 ? `${(n / 1_048_576).toFixed(1)} MB`
+  : n >= 1024 ? `${Math.round(n / 1024)} KB` : `${n} B`;
+
+const STATUS_BADGE: Record<UploadStatus, string> = {
+  pending: "", uploading: "blue", added: "green", skipped: "amber", error: "red",
+};
 
 export default function Knowledge() {
   const [scope, setScope] = useState<(typeof SCOPES)[number]>("personal");
@@ -20,6 +43,12 @@ export default function Knowledge() {
   // ingestion
   const [folder, setFolder] = useState("");
   const [docConnectors, setDocConnectors] = useState<Connector[]>([]);
+
+  // upload
+  const [uploads, setUploads] = useState<UploadItem[]>([]);
+  const [dragging, setDragging] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const fileInput = useRef<HTMLInputElement>(null);
 
   const refresh = () =>
     api.get<KnowledgeEntry[]>(`/api/knowledge/${scope}`).then(setEntries).catch(() => {});
@@ -67,6 +96,65 @@ export default function Knowledge() {
       flash(`Ingested ${r.added} document(s) into ${scope}`);
       refresh();
     } catch (e) { alert(e); } finally { setBusy(false); }
+  };
+
+  const patchUpload = (id: number, patch: Partial<UploadItem>) =>
+    setUploads((cur) => cur.map((u) => (u.id === id ? { ...u, ...patch } : u)));
+
+  /* Upload one request per file rather than one request for the batch: a
+     document the server rejects then fails on its own row instead of taking
+     the whole drop with it, and each row gets a real progress bar. */
+  const upload = async (files: File[]) => {
+    if (files.length === 0 || uploading) return;
+    const target = scope;                 // the scope at drop time, not at finish
+    const items: UploadItem[] = files.map((f) => ({
+      id: ++uploadSeq, name: f.name, size: f.size,
+      status: "pending", percent: 0, detail: "",
+    }));
+    setUploads((cur) => [...cur, ...items]);
+    setUploading(true);
+    let added = 0, chunks = 0, skipped = 0, failed = 0;
+    for (let i = 0; i < files.length; i++) {
+      const file = files[i];
+      const item = items[i];
+      patchUpload(item.id, { status: "uploading" });
+      const form = new FormData();
+      form.append("scope", target);
+      form.append("files", file, file.name);
+      try {
+        const r = await api.postForm<KnowledgeUploadResult>(
+          "/api/knowledge/upload", form,
+          (p) => patchUpload(item.id, { percent: p.percent }));
+        const skips = r.skipped ?? [];
+        // Match on name, but if nothing was added the file was skipped no
+        // matter what the server called it — never report a silent success.
+        const miss = skips.find((s) => s.name === file.name)
+          ?? ((r.added ?? 0) > 0 ? undefined : skips[0]);
+        if (miss) {
+          skipped++;
+          patchUpload(item.id, { status: "skipped", percent: 100,
+            detail: miss.reason || "skipped by the server without a reason" });
+        } else {
+          added += r.added ?? 1;
+          chunks += r.chunks ?? 0;
+          patchUpload(item.id, { status: "added", percent: 100,
+            detail: `${r.chunks ?? 0} chunk${r.chunks === 1 ? "" : "s"}` });
+        }
+      } catch (e) {
+        failed++;
+        patchUpload(item.id, { status: "error", percent: 100, detail: String(e) });
+      }
+    }
+    setUploading(false);
+    flash(`${added} added into ${target} · ${chunks} chunk(s)`
+      + (skipped ? ` · ${skipped} skipped` : "")
+      + (failed ? ` · ${failed} failed` : ""));
+    refresh();
+  };
+
+  const pick = (list: FileList | null) => {
+    if (list) upload(Array.from(list));
+    if (fileInput.current) fileInput.current.value = "";   // allow re-picking
   };
 
   const sync = async (id: string) => {
@@ -136,8 +224,72 @@ export default function Knowledge() {
 
       <div className="card">
         <strong>Import documents</strong>
-        <div className="row" style={{ marginTop: 8 }}>
-          <input style={{ flex: 1 }} placeholder="/path/to/docs — Markdown, RST, TXT, PDF"
+
+        <div
+          onDragOver={(e) => { e.preventDefault(); setDragging(true); }}
+          onDragLeave={() => setDragging(false)}
+          onDrop={(e) => {
+            e.preventDefault();
+            setDragging(false);
+            pick(e.dataTransfer.files);
+          }}
+          onClick={() => fileInput.current?.click()}
+          style={{
+            marginTop: 8, padding: "18px 12px", textAlign: "center",
+            border: `1.5px dashed var(--${dragging ? "accent" : "border"}, #888)`,
+            borderRadius: 8, cursor: uploading ? "progress" : "pointer",
+            opacity: uploading ? 0.6 : 1,
+          }}>
+          <Icon name="cloud" size={20} />
+          <div style={{ marginTop: 6 }}>
+            {uploading ? "Uploading…" : <>Drop documents here, or <u>browse</u></>}
+          </div>
+          <div className="small muted" style={{ marginTop: 4 }}>
+            PDF, Word, Excel, PowerPoint, HTML, Markdown, RST, TXT, CSV → {scope}
+          </div>
+        </div>
+        <input ref={fileInput} type="file" multiple style={{ display: "none" }}
+          onChange={(e) => pick(e.target.files)} />
+
+        {uploads.length > 0 && (
+          <div style={{ marginTop: 10 }}>
+            {uploads.map((u) => (
+              <div key={u.id} style={{ padding: "5px 0" }}>
+                <div className="row spread">
+                  <span className="row" style={{ gap: 6, minWidth: 0 }}>
+                    <Icon name={u.status === "added" ? "check"
+                      : u.status === "pending" || u.status === "uploading" ? "file" : "alert"} />
+                    <span style={{ overflow: "hidden", textOverflow: "ellipsis",
+                      whiteSpace: "nowrap" }}>{u.name}</span>
+                    <span className="small muted">{humanSize(u.size)}</span>
+                  </span>
+                  <span className={`badge ${STATUS_BADGE[u.status]}`}>{u.status}</span>
+                </div>
+                {u.status === "uploading" && (
+                  <div style={{ height: 3, background: "var(--border, #ccc)",
+                    borderRadius: 2, marginTop: 4 }}>
+                    <div style={{ height: 3, width: `${u.percent}%`, borderRadius: 2,
+                      background: "var(--accent, #4a8)" }} />
+                  </div>
+                )}
+                {/* The reason is the whole point of showing a skipped file: an
+                    unexplained skip is what makes a knowledge base quietly
+                    incomplete. Never collapse it into an icon. */}
+                {u.detail && (
+                  <div className={`small ${u.status === "added" ? "muted" : ""}`}
+                    style={{ marginTop: 2 }}>{u.detail}</div>
+                )}
+              </div>
+            ))}
+            {!uploading && (
+              <button className="small" style={{ marginTop: 6 }}
+                onClick={() => setUploads([])}>Clear list</button>
+            )}
+          </div>
+        )}
+
+        <div className="row" style={{ marginTop: 10 }}>
+          <input style={{ flex: 1 }} placeholder="/path/to/docs — server-side folder"
             value={folder} onChange={(e) => setFolder(e.target.value)} />
           <button disabled={busy || !folder.trim()} onClick={ingest}>
             Ingest into {scope}

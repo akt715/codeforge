@@ -7,11 +7,13 @@ import hashlib
 import hmac
 import json
 import logging
+import tempfile
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi import (Depends, FastAPI, File, Form, HTTPException, Query, Request,
+                     Response, UploadFile)
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -24,6 +26,11 @@ from codeforge.flows.report import REPORT_CLAIM, build_trace, render_report
 from codeforge.observability import LOG_BUFFER, METRICS
 
 log = logging.getLogger("codeforge.api")
+
+# Per-file ceiling for knowledge uploads. Deliberately generous — real policy
+# handbooks and slide decks are large — but bounded, because the upload route
+# is the one place a caller chooses how many bytes the server writes to disk.
+MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 
 
 # --------------- request/response models --------------------------------
@@ -284,12 +291,39 @@ class ShareCreate(BaseModel):
     label: str
     repo_id: str = ""
     kb_scope: str = Field("", pattern="^(|personal|team|org)$")
-    ttl_days: float = Field(0, ge=0, le=3650, description="0 = never expires")
+    expires_days: float | None = Field(
+        None, ge=0, le=3650, description="0 or null = never expires")
+    # Deprecated alias for `expires_days`, kept because the field shipped under
+    # this name and a share link is minted by scripts and SDK callers we do not
+    # control — silently 422-ing their existing payload would break working
+    # integrations for a rename. `expires_days` is canonical (it matches the
+    # `expires_at` it produces); if both arrive, the canonical name wins.
+    ttl_days: float | None = Field(
+        None, ge=0, le=3650,
+        description="deprecated alias for expires_days")
+    capture_leads: bool = True
+
+    @property
+    def lifetime_days(self) -> float:
+        for value in (self.expires_days, self.ttl_days):
+            if value is not None:
+                return value
+        return 0.0
 
 
 class ShareMessage(BaseModel):
     text: str
     conversation_id: str = ""
+
+
+class ShareLead(BaseModel):
+    """A visitor asking to be contacted about something the material could not
+    answer. Unauthenticated input, so every field is bounded here as well as in
+    the service: the model is what stops an oversized body before it is read."""
+
+    conversation_id: str
+    email: str = Field(max_length=254)
+    note: str = Field("", max_length=2000)
 
 
 class PromptRunBody(BaseModel):
@@ -961,6 +995,64 @@ def create_app(container: Container | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
 
+    @app.post("/api/knowledge/upload", dependencies=dep)
+    async def knowledge_upload(scope: str = Form(...),
+                               files: list[UploadFile] = File(...)) -> dict:
+        """Index uploaded documents into a scope.
+
+        The counterpart to `ingest-folder` for a caller who is not on the
+        server. `ingest-folder` needs a path the *server* can see, which is fine
+        for a shared drive mounted next to the deployment and useless for a
+        client who has the handbook on their laptop — so this stages the upload
+        into a temp directory and hands the same `(name, path)` pairs to
+        `ingest_files`, which runs the identical extraction and chunking.
+
+        Uploads are streamed to disk in chunks and abandoned the moment they
+        pass `MAX_UPLOAD_BYTES`, rather than read whole and measured after. A
+        cap enforced after the read is not a cap: the memory has already been
+        spent by the time it fails.
+
+        The staged filename keeps only the original *suffix*, because that is
+        what selects the extractor; the display name is carried separately and
+        is what the knowledge store de-duplicates on, so re-uploading a file
+        updates the existing document instead of adding a twin.
+        """
+        with tempfile.TemporaryDirectory(prefix="cf-upload-") as tmp:
+            staged: list[tuple[str, Path]] = []
+            refused: list[dict[str, str]] = []
+            for idx, upload in enumerate(files):
+                # Take only the basename: a browser may legitimately send a
+                # relative path (directory upload), and an attacker will send
+                # '../'. Neither may escape the temp directory.
+                name = Path(upload.filename or "").name or f"upload-{idx}"
+                dest = Path(tmp) / f"{idx}{Path(name).suffix}"
+                size = 0
+                with dest.open("wb") as fh:
+                    while chunk := await upload.read(1024 * 1024):
+                        size += len(chunk)
+                        if size > MAX_UPLOAD_BYTES:
+                            break
+                        fh.write(chunk)
+                if size > MAX_UPLOAD_BYTES:
+                    dest.unlink(missing_ok=True)
+                    refused.append({
+                        "name": name,
+                        "reason": f"exceeds the {MAX_UPLOAD_BYTES // 1048576} MB "
+                                  "per-file limit"})
+                    continue
+                staged.append((name, dest))
+
+            try:
+                result = c.knowledge.ingest_files(scope, staged,
+                                                  max_bytes=MAX_UPLOAD_BYTES)
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+
+        # Refusals first: they happened before extraction and are the ones a
+        # user is most likely to be able to act on.
+        result["skipped"] = refused + result["skipped"]
+        return result
+
     @app.post("/api/knowledge/sync/{connector_id}", dependencies=dep)
     def knowledge_sync(connector_id: str, body: DocSyncBody) -> dict:
         """Pull pages from a configured document connector (Confluence, Notion)
@@ -1440,8 +1532,10 @@ def create_app(container: Container | None = None) -> FastAPI:
     # Admin-gated minting (ADMIN_PATHS above); the links themselves are served
     # unauthenticated further down, gated only by the token.
     @app.post("/api/shares", dependencies=dep, status_code=201)
-    def create_share(body: ShareCreate) -> dict:
-        """The share URL and its token appear ONLY in this response."""
+    def create_share(body: ShareCreate, request: Request) -> dict:
+        """The share URL, its token and its embed snippet appear ONLY in this
+        response — the token is stored as a hash, so this is the one chance to
+        copy either form of the link."""
         if body.repo_id:
             try:
                 c.pipeline.get_repo(body.repo_id)
@@ -1449,15 +1543,28 @@ def create_app(container: Container | None = None) -> FastAPI:
                 raise HTTPException(404, f"repo {body.repo_id} not found") from exc
         try:
             share = c.shares.create(body.label, repo_id=body.repo_id,
-                                    kb_scope=body.kb_scope, ttl_days=body.ttl_days)
+                                    kb_scope=body.kb_scope,
+                                    ttl_days=body.lifetime_days,
+                                    capture_leads=body.capture_leads)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
+        # `url` stays relative (it is pasted into a browser that is already
+        # here); the snippet cannot, because it is pasted into someone else's
+        # site. The origin comes from the request rather than a setting, so a
+        # deployment behind a proxy or a custom domain hands out its own name.
         return {**{k: v for k, v in share.items() if k != "id"},
-                "url": f"/s/{share['token']}"}
+                "url": f"/s/{share['token']}",
+                "embed_snippet": share_page.embed_snippet(
+                    str(request.base_url), share["token"])}
 
     @app.get("/api/shares", dependencies=dep)
     def list_shares() -> list[dict]:
-        return [{k: v for k, v in rec.items() if k != "id"}   # id = token hash
+        """Shares with their activity. `uses` counts visits; `conversations`
+        and `leads` count what came out of them — the two numbers that say
+        whether a link is worth keeping."""
+        return [{**{k: v for k, v in rec.items() if k != "id"},  # id = token hash
+                 "conversations": c.shares.conversation_count(rec["share_id"]),
+                 "leads": c.shares.lead_count(rec["share_id"])}
                 for rec in c.shares.list()]
 
     @app.delete("/api/shares/{share_id}", dependencies=dep)
@@ -1465,6 +1572,58 @@ def create_app(container: Container | None = None) -> FastAPI:
         if not c.shares.revoke(share_id):
             raise HTTPException(404, f"share {share_id} not found")
         return {"revoked": share_id}
+
+    # Transcripts. A share is handed to a client and then goes quiet: without
+    # these, `record_use` says a link was used and nothing says what anyone
+    # asked — which is the only signal that tells the operator whether the
+    # indexed material is answering real questions.
+    @app.get("/api/shares/{share_id}/conversations", dependencies=dep)
+    def share_conversations(share_id: str) -> list[dict]:
+        out = []
+        for binding in c.shares.conversations(share_id):
+            messages = c.chat.history(binding["conversation_id"], limit=500)
+            questions = [m for m in messages if m["role"] == "user"]
+            out.append({
+                "conversation_id": binding["conversation_id"],
+                # Falls back to the binding for a conversation that was opened
+                # and abandoned before the first message was saved.
+                "started_at": messages[0]["created_at"] if messages
+                              else binding["created_at"],
+                "last_at": messages[-1]["created_at"] if messages
+                           else binding["created_at"],
+                # Turns = questions asked, not rows stored: an operator scanning
+                # this list is counting how much a visitor wanted to know.
+                "turns": len(questions),
+                # Truncated because this is a list preview; the full text is one
+                # request away below.
+                "first_question": questions[0]["content"][:240] if questions else "",
+            })
+        return out
+
+    @app.get("/api/shares/{share_id}/conversations/{conversation_id}",
+             dependencies=dep)
+    def share_conversation(share_id: str, conversation_id: str) -> dict:
+        # The same ownership gate the public endpoint uses, for the opposite
+        # reason: there it stops a visitor reading another client's history,
+        # here it stops a conversation id being a way to read chat that has
+        # nothing to do with this share.
+        if not c.shares.owns_conversation(share_id, conversation_id):
+            raise HTTPException(404, "conversation not found for this share")
+        return {"conversation_id": conversation_id,
+                "messages": [{"role": m["role"], "content": m["content"],
+                              "ts": m["created_at"]}
+                             for m in c.chat.history(conversation_id, limit=500)]}
+
+    @app.get("/api/shares/{share_id}/leads", dependencies=dep)
+    def share_leads(share_id: str) -> list[dict]:
+        """Contact requests captured on this link, newest first. `question` is
+        what the assistant could not answer — the gap in the material that made
+        the visitor ask for a human."""
+        return [{"id": lead["id"], "conversation_id": lead["conversation_id"],
+                 "email": lead["email"], "note": lead.get("note", ""),
+                 "question": lead.get("question", ""),
+                 "created_at": lead["created_at"]}
+                for lead in c.shares.leads(share_id)]
 
     @app.get("/api/policies", dependencies=dep)
     def get_policies() -> dict:
@@ -1871,6 +2030,29 @@ def create_app(container: Container | None = None) -> FastAPI:
             raise HTTPException(404, "this link is not valid")
         return share
 
+    def _embeddable(response: Response) -> Response:
+        """Make one response framable on any origin.
+
+        Only the two routes a client actually embeds get this, never the app:
+        the admin SPA sharing a `frame-ancestors *` default would be a
+        clickjacking target with real privileges behind it. Here there are
+        none — the framed page can ask questions of material the framer was
+        already given a bearer link to, and every action behind it is
+        read-only, so an attacker who tricks a visitor into clicking through a
+        transparent overlay achieves… a question being asked.
+
+        An allow-list would be the stricter answer, but a share is pasted into
+        sites we never learn the names of; the honest choice is `*` and a note
+        that this is why. `frame-ancestors` also overrides `X-Frame-Options`
+        in any browser that implements CSP, which is what makes this survive a
+        restrictive default arriving in front of the app later — belt to the
+        `pop()` braces, since we cannot remove a header a proxy adds.
+        """
+        response.headers["Content-Security-Policy"] = "frame-ancestors *"
+        if "x-frame-options" in response.headers:
+            del response.headers["X-Frame-Options"]
+        return response
+
     @app.get("/api/public/share/{token}")
     def share_meta(token: str) -> dict:
         share = _live_share(token)
@@ -1878,6 +2060,11 @@ def create_app(container: Container | None = None) -> FastAPI:
         return {"label": share["label"], "brand": brand["name"],
                 "accent": brand["accent"],
                 "disclosure": share_page.DISCLOSURE,
+                # So a client rendering its own chat UI against this API knows
+                # whether the hand-off form is allowed on this link; the served
+                # page does not need it (the server already rendered the answer
+                # into the markup).
+                "capture_leads": bool(share.get("capture_leads", True)),
                 "grounded_on": ("repo+knowledge" if share["repo_id"] and share["kb_scope"]
                                 else "repo" if share["repo_id"] else "knowledge")}
 
@@ -1914,13 +2101,27 @@ def create_app(container: Container | None = None) -> FastAPI:
         def gen():
             yield json.dumps({"type": "meta",
                               "conversation_id": conversation_id}) + "\n"
+            # Filled once the stream is exhausted; see send_shared_stream for
+            # why a generator hands this back through a dict.
+            outcome: dict = {}
             try:
                 for chunk in c.chat.send_shared_stream(
                         conversation_id, text,
                         repo_id=share["repo_id"] or None,
-                        kb_scope=share["kb_scope"] or ""):
+                        kb_scope=share["kb_scope"] or "",
+                        outcome=outcome):
                     yield json.dumps({"type": "delta", "text": chunk}) + "\n"
-                yield json.dumps({"type": "done"}) + "\n"
+                # The no-answer flag rides the terminal `done` event rather than
+                # arriving as an event of its own: it is a property of the turn
+                # that just finished, it is only knowable once the last delta is
+                # out, and a client that ignores the field keeps working
+                # unchanged. `capture_leads` travels with it so the caller knows
+                # whether offering a hand-off is even allowed on this link.
+                yield json.dumps({
+                    "type": "done",
+                    "no_answer": bool(outcome.get("no_answer")),
+                    "capture_leads": bool(share.get("capture_leads", True)),
+                }) + "\n"
             except Exception:  # noqa: BLE001 — never 500 mid-stream
                 log.exception("shared chat turn failed")
                 # Generic text: an internal exception string on an unauthenticated
@@ -1929,13 +2130,91 @@ def create_app(container: Container | None = None) -> FastAPI:
                                   "error": "Sorry — that request failed."}) + "\n"
         return StreamingResponse(gen(), media_type="application/x-ndjson")
 
+    def _unanswered_question(conversation_id: str) -> str:
+        """The question that put the hand-off form on screen.
+
+        Recovered from the step trace rather than passed up from the browser:
+        the visitor's client could claim any question, and the point of the
+        field is telling the operator what the *material* was missing. The
+        trace is the durable record of that — `send_shared_stream` writes a
+        `no_answer` step onto the assistant message, so the user message
+        immediately before it is the unanswered one. Falls back to the last
+        question asked, which is what a visitor who volunteers their address
+        without being prompted is asking about anyway.
+        """
+        from codeforge.agents.chat import NO_ANSWER_STEP
+
+        last_question = unanswered = ""
+        for msg in c.chat.history(conversation_id, limit=SHARE_MAX_TURNS * 2):
+            if msg["role"] == "user":
+                last_question = msg["content"]
+            elif any(step.get("kind") == NO_ANSWER_STEP
+                     for step in msg.get("steps") or []):
+                unanswered = last_question
+        return unanswered or last_question
+
+    @app.post("/api/public/share/{token}/lead", status_code=201)
+    def share_lead(token: str, body: ShareLead) -> dict:
+        """A visitor leaving contact details after an unanswerable question.
+
+        The only write a share link can cause, and it stays inside the
+        read-only guarantee: it appends a row about the *visitor* to the share
+        that visitor already holds. It reaches no repository, no knowledge
+        base, no connector, and nothing another share can read.
+        """
+        share = _live_share(token)
+        if not share.get("capture_leads", True):
+            raise HTTPException(403, "this link does not collect contact details")
+        # Ownership before anything else: without it, a lead could be written
+        # against another client's conversation and would surface in their
+        # transcript view.
+        if not c.shares.owns_conversation(share["share_id"], body.conversation_id):
+            raise HTTPException(404, "conversation not found for this link")
+        try:
+            c.shares.add_lead(share["share_id"], body.conversation_id,
+                              email=body.email, note=body.note,
+                              question=_unanswered_question(body.conversation_id))
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        # No email in the audit detail: the address is personal data with one
+        # home (the lead row) and a retention story that has to be able to end.
+        # Copying it into an append-only trail quietly defeats deleting it.
+        c.audit.record(f"share:{share['share_id']}", "POST /api/public/share/lead",
+                       detail={"label": share["label"],
+                               "conversation_id": body.conversation_id})
+        return {"ok": True}
+
     @app.get("/s/{token}", include_in_schema=False)
-    def share_page_view(token: str) -> HTMLResponse:
+    def share_page_view(token: str, embed: str = "") -> HTMLResponse:
         share = _live_share(token)
         brand = c.branding()
-        return HTMLResponse(share_page.render(
+        page = share_page.render(
             brand=brand["name"], label=share["label"], token=token,
-            accent=brand["accent"]))
+            accent=brand["accent"],
+            embed=embed.lower() in ("1", "true", "yes"),
+            capture_leads=bool(share.get("capture_leads", True)))
+        return _embeddable(HTMLResponse(page))
+
+    @app.get("/embed/{token}.js", include_in_schema=False)
+    def share_embed_script(token: str) -> Response:
+        """Loader for the widget on a client's own site.
+
+        A dead token gets a 200 with an inert script, deliberately breaking the
+        rule the rest of this file follows. Everywhere else, an unknown share is
+        a 404 that tells the caller to stop; here the caller is a `<script>` tag
+        in a page CodeForge does not own, and a 404 there means a console error
+        on every load of a client's site long after the link was revoked. The
+        script is still the only thing that can render the widget, so an inert
+        one leaks nothing beyond what a revoked link already tells you.
+        """
+        share = c.shares.resolve(token)
+        if share is None:
+            body = share_page.embed_script_inert()
+        else:
+            brand = c.branding()
+            body = share_page.embed_script(token, brand=brand["name"],
+                                           accent=brand["accent"])
+        return _embeddable(Response(body, media_type="application/javascript"))
 
     # ---------------- static UI --------------------------------------------
     # Installed package first (dist bundled at codeforge/ui by the build

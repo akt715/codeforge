@@ -15,6 +15,9 @@ dependencies = [
     "pydantic>=2.5",
     "pydantic-settings>=2.1",
     "httpx>=0.26",
+    # Required by FastAPI to parse multipart/form-data — without it the
+    # knowledge upload route raises at import time, not at request time.
+    "python-multipart>=0.0.9",
 ]
 
 [project.scripts]

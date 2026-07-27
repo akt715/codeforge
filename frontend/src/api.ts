@@ -25,11 +25,55 @@ async function req<T>(method: string, path: string, body?: unknown): Promise<T> 
   return resp.json();
 }
 
+/* Byte-level progress of one multipart upload. */
+export interface UploadProgress { loaded: number; total: number; percent: number }
+
+/**
+ * multipart/form-data POST with real request-body progress.
+ *
+ * This is the one call that cannot use fetch(): fetch reports *download*
+ * progress only, so an upload would sit at "pending" until the server answers.
+ * XMLHttpRequest is the only browser API that exposes upload progress.
+ *
+ * Content-Type is deliberately NOT set — the browser must add it itself so the
+ * multipart boundary matches the body it generates.
+ */
+function postForm<T>(path: string, form: FormData,
+                     onProgress?: (p: UploadProgress) => void): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", `${BASE}${path}`);
+    const token = getApiToken();
+    if (token) xhr.setRequestHeader("Authorization", `Bearer ${token}`);
+    if (onProgress) {
+      xhr.upload.onprogress = (e) => {
+        if (!e.lengthComputable) return;
+        onProgress({ loaded: e.loaded, total: e.total,
+                     percent: Math.round((e.loaded / e.total) * 100) });
+      };
+    }
+    xhr.onload = () => {
+      if (xhr.status < 200 || xhr.status >= 300) {
+        reject(new Error(`${xhr.status}: ${xhr.responseText}`));
+        return;
+      }
+      try { resolve(JSON.parse(xhr.responseText) as T); }
+      catch { reject(new Error("upload succeeded but the response was not JSON")); }
+    };
+    xhr.onerror = () => reject(new Error("network error during upload"));
+    xhr.onabort = () => reject(new Error("upload cancelled"));
+    xhr.send(form);
+  });
+}
+
 export const api = {
   get: <T>(p: string) => req<T>("GET", p),
   post: <T>(p: string, b?: unknown) => req<T>("POST", p, b),
   put: <T>(p: string, b?: unknown) => req<T>("PUT", p, b),
   del: <T>(p: string) => req<T>("DELETE", p),
+  // multipart upload (see postForm above) — returns the parsed JSON body.
+  postForm: <T>(p: string, form: FormData, onProgress?: (u: UploadProgress) => void) =>
+    postForm<T>(p, form, onProgress),
   // NDJSON stream: one JSON object per line, e.g. {"type":"delta","text":"..."}
   // followed by {"type":"done"} or {"type":"error","error":"..."}.
   postStream: async (path: string, body: unknown, onEvent: (evt: any) => void) => {
@@ -170,6 +214,49 @@ export interface KnowledgeEntry {
 export interface KnowledgeHit {
   id: string; scope: string; title: string; tags: string[]; score: number;
   excerpt: string; source?: Record<string, unknown>;
+}
+
+/* POST /api/knowledge/upload — multipart document ingestion (scope + files).
+   `skipped` is the important half of this response: a document the server
+   refused (unsupported type, no extractable text, missing parser) is otherwise
+   indistinguishable from one that ingested silently, so the UI must show it. */
+export interface KnowledgeSkip { name: string; reason: string }
+
+export interface KnowledgeUploadResult {
+  added: number; chunks: number; skipped: KnowledgeSkip[];
+}
+
+/* GET /api/shares — a revocable read-only chat link. `prefix` is all that
+   survives of the token; the plaintext exists only in the create response. */
+export interface Share {
+  share_id: string; label: string; repo_id: string; kb_scope: string;
+  prefix: string; created_at: number; expires_at: number | null;
+  revoked: boolean; last_used_at: number | null; uses: number;
+  capture_leads?: boolean;
+  conversations: number; leads: number;
+}
+
+/* POST /api/shares — the ONLY response carrying the plaintext token, hence
+   the only chance to copy the link or the embed snippet. */
+export interface ShareCreated extends Omit<Share, "conversations" | "leads"> {
+  token: string; url: string; embed_snippet: string;
+  conversations?: number; leads?: number;
+}
+
+export interface ShareConversation {
+  conversation_id: string; started_at: number; last_at: number;
+  turns: number; first_question: string;
+}
+
+export interface ShareMessage { role: "user" | "assistant"; content: string; ts: number }
+
+export interface ShareTranscript {
+  conversation_id: string; messages: ShareMessage[];
+}
+
+export interface ShareLead {
+  id: string; conversation_id: string; email: string; note: string;
+  question: string; created_at: number;
 }
 
 export interface Prompt {

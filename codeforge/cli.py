@@ -15,6 +15,7 @@ directory makes `stop`/`status` work either way.
 from __future__ import annotations
 
 import argparse
+import inspect
 import os
 import signal
 import sys
@@ -174,13 +175,122 @@ def cmd_seed_client(args) -> int:
     from codeforge.container import Container
     from codeforge.offers import seed_client
     try:
-        result = seed_client(Container(), args.offer, args.repo,
+        result = seed_client(Container(), args.offer, args.repo or "",
                              goal=args.goal or "", brand=args.brand or "",
-                             schedule=not args.no_schedule)
+                             schedule=not args.no_schedule,
+                             docs=args.docs or "", kb_scope=args.kb_scope or "")
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     print(result)
+    if result.get("share_url"):
+        print(f"share link: {result['share_url']}")
+    return 0
+
+
+def _cmd_container(args) -> "object":
+    """Build the container the same way every other CLI command does:
+    `--data-dir` (if given) sets the env var Settings() reads before
+    construction."""
+    if args.data_dir:
+        os.environ["CODEFORGE_DATA_DIR"] = args.data_dir
+    from codeforge.container import Container
+    return Container()
+
+
+def cmd_share(args) -> int:
+    if not args.share_command:
+        print("usage: codeforge share {create,list,revoke} ...", file=sys.stderr)
+        return 1
+    return {"create": cmd_share_create, "list": cmd_share_list,
+            "revoke": cmd_share_revoke}[args.share_command](args)
+
+
+def cmd_share_create(args) -> int:
+    container = _cmd_container(args)
+
+    if args.repo:
+        try:
+            container.pipeline.get_repo(args.repo)
+        except KeyError:
+            print(f"error: repo {args.repo!r} not found", file=sys.stderr)
+            return 1
+
+    kwargs = {"repo_id": args.repo or "", "kb_scope": args.kb_scope or "",
+             "ttl_days": args.expires_days or 0.0}
+    if args.no_leads:
+        # `capture_leads` is landing concurrently on ShareService.create();
+        # only pass it if this checkout's signature actually accepts it, so
+        # --no-leads degrades to a silent no-op instead of a crash on an
+        # older ShareService.
+        params = inspect.signature(container.shares.create).parameters
+        accepts_kw = "capture_leads" in params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if accepts_kw:
+            kwargs["capture_leads"] = False
+    try:
+        try:
+            share = container.shares.create(args.label, **kwargs)
+        except TypeError:
+            # Defensive fallback in case the signature check above guessed
+            # wrong about capture_leads' shape.
+            kwargs.pop("capture_leads", None)
+            share = container.shares.create(args.label, **kwargs)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    token = share["token"]
+    url = container.public_url(f"/s/{token}")
+    snippet = share.get("embed_snippet") or share.get("embed")
+    if not snippet:
+        embed_url = container.public_url(f"/embed/{token}.js")
+        snippet = f'<script src="{embed_url}" async></script>'
+
+    print(f"share created: {share['share_id']}  ({share['label']})")
+    print(f"url:   {url}")
+    print(f"embed: {snippet}")
+    print()
+    print(f"token: {token}")
+    print("this token is shown exactly once — only its SHA-256 hash is "
+         "stored, so save it now; it cannot be recovered later.")
+    return 0
+
+
+def cmd_share_list(args) -> int:
+    container = _cmd_container(args)
+    shares = container.shares.list()
+    if not shares:
+        print("no shares.")
+        return 0
+
+    def fmt_ts(ts) -> str:
+        return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts)) if ts else "—"
+
+    cols = ("id", "label", "target", "created", "expires", "revoked", "last used")
+    rows = []
+    for rec in shares:
+        target = rec.get("repo_id") or ""
+        if rec.get("kb_scope"):
+            target = f"{target}+kb:{rec['kb_scope']}" if target else f"kb:{rec['kb_scope']}"
+        rows.append((rec["share_id"], rec["label"], target or "—",
+                    fmt_ts(rec.get("created_at")),
+                    fmt_ts(rec.get("expires_at")) if rec.get("expires_at") else "never",
+                    str(bool(rec.get("revoked"))),
+                    fmt_ts(rec.get("last_used_at"))))
+    widths = [max(len(cols[i]), *(len(r[i]) for r in rows)) for i in range(len(cols))]
+    print("  ".join(c.ljust(w) for c, w in zip(cols, widths)))
+    for row in rows:
+        print("  ".join(v.ljust(w) for v, w in zip(row, widths)))
+    return 0
+
+
+def cmd_share_revoke(args) -> int:
+    container = _cmd_container(args)
+    if not container.shares.revoke(args.share_id):
+        print(f"error: share {args.share_id!r} not found", file=sys.stderr)
+        return 1
+    print(f"revoked share {args.share_id}")
     return 0
 
 
@@ -211,19 +321,55 @@ def main(argv: list[str] | None = None) -> int:
     demo = sub.add_parser("seed-demo", help="seed the demo workspace")
     demo.add_argument("--data-dir", help="data directory")
     client = sub.add_parser(
-        "seed-client", help="provision a client engagement: register + index "
-                            "the repo, install the offer's workflows, wire "
-                            "the recurring report schedule")
+        "seed-client", help="provision a client engagement: repo-based offers "
+                            "register + index the repo and install workflows; "
+                            "the knowledge-assistant offer ingests documents "
+                            "and mints a share link")
     client.add_argument("--offer", required=True,
                         help="security-review | code-review-board | "
-                             "release-readiness | ticket-to-pr")
-    client.add_argument("--repo", required=True,
-                        help="local path, GitHub URL, or registered repo name")
-    client.add_argument("--goal", help="override the offer's default goal")
+                             "release-readiness | ticket-to-pr | "
+                             "knowledge-assistant")
+    client.add_argument("--repo",
+                        help="local path, GitHub URL, or registered repo name "
+                             "(repo-based offers)")
+    client.add_argument("--docs",
+                        help="folder of documents to ingest "
+                             "(knowledge-assistant offer)")
+    client.add_argument("--kb-scope", choices=["personal", "team", "org"],
+                        help="knowledge scope to ingest into "
+                             "(knowledge-assistant offer; default: org)")
+    client.add_argument("--goal", help="override the offer's default goal "
+                                       "(repo-based offers)")
     client.add_argument("--brand", help="white-label product name for this deployment")
     client.add_argument("--no-schedule", action="store_true",
-                        help="install workflows only, no recurring runs")
+                        help="install workflows only, no recurring runs "
+                             "(repo-based offers)")
     client.add_argument("--data-dir", help="data directory")
+
+    share = sub.add_parser("share", help="manage shareable read-only chat links")
+    share_sub = share.add_subparsers(dest="share_command")
+
+    share_create = share_sub.add_parser(
+        "create", help="mint a share link over a repo and/or knowledge scope")
+    share_create.add_argument("--label", required=True,
+                              help="human-readable name for this link")
+    share_create.add_argument("--repo", help="registered repo id to ground answers in")
+    share_create.add_argument("--kb-scope", choices=["personal", "team", "org"],
+                              help="knowledge scope to ground answers in")
+    share_create.add_argument("--expires-days", type=float, default=0.0,
+                              help="link expires after N days (default: never)")
+    share_create.add_argument("--no-leads", action="store_true",
+                              help="don't ask visitors for contact info before "
+                                   "the first answer (if supported)")
+    share_create.add_argument("--data-dir", help="data directory")
+
+    share_list = share_sub.add_parser("list", help="list share links")
+    share_list.add_argument("--data-dir", help="data directory")
+
+    share_revoke = share_sub.add_parser("revoke", help="revoke a share link")
+    share_revoke.add_argument("share_id")
+    share_revoke.add_argument("--data-dir", help="data directory")
+
     bridge = sub.add_parser(
         "bridge", help="run the bundled local bridge for the bridge/codex "
                        "providers (needs Node.js + a signed-in CLI)")
@@ -233,7 +379,7 @@ def main(argv: list[str] | None = None) -> int:
     command = args.command or "start"
     return {"start": cmd_start, "stop": cmd_stop, "status": cmd_status,
             "seed-demo": cmd_seed_demo, "seed-client": cmd_seed_client,
-            "bridge": cmd_bridge}[command](args)
+            "share": cmd_share, "bridge": cmd_bridge}[command](args)
 
 
 if __name__ == "__main__":

@@ -185,6 +185,12 @@ DOC_EXTRACTORS: dict[str, Callable[[Path], str]] = {
 EXTRACTOR_PACKAGES = {".pdf": "pypdf", ".docx": "python-docx",
                       ".xlsx": "openpyxl", ".pptx": "python-pptx"}
 
+# Everything the ingester will attempt, prose and code alike. `ingest_folder`
+# narrows this per call (code is opt-in there because a repo checkout is mostly
+# code and the caller usually wants the docs); `ingest_files` accepts the lot,
+# because someone who picked a file in a file dialog has already decided.
+SUPPORTED_EXTS = DOC_EXTS | CODE_DOC_EXTS | BINARY_DOC_EXTS
+
 
 class KnowledgeService:
     """Document + chunk store with hybrid retrieval and optional reranking.
@@ -669,6 +675,100 @@ class KnowledgeService:
                 "skipped": skipped[:20], "skipped_count": len(skipped),
                 # Named so the caller can act: "0 added" with a folder full of
                 # .docx is a missing dependency, not an empty folder.
+                "missing_parsers": {ext: pkg for ext, pkg in sorted(missing.items())},
+                "install_hint": ("pip install " + " ".join(sorted(set(missing.values()))))
+                                if missing else ""}
+
+    def ingest_files(self, scope: str, files: list[tuple[str, Any]],
+                     max_bytes: int = 0, source_type: str = "upload") -> dict:
+        """Index an explicit list of files into `scope`.
+
+        The counterpart to `ingest_folder` for material that does not live on
+        the server. `files` is a sequence of `(display_name, path)` pairs, and
+        the two halves are deliberately separate: an uploaded file arrives as
+        bytes in a temp directory that is different on every request, so keying
+        the document on its path would re-add "handbook.pdf" as a brand-new
+        document each time somebody uploads it. The name is stable, so it is
+        what `upsert_external` de-duplicates on — a second upload of the same
+        file updates the first, and an unchanged one costs nothing.
+
+        Extraction and indexing are `_read_document` and `upsert_external`,
+        exactly as `ingest_folder` drives them; only the walk differs. The two
+        stayed separate functions rather than one because their *reporting*
+        differs: a folder ingest summarises hundreds of files, so it counts
+        skips, while this one is answering "what happened to the four files I
+        just picked?" and therefore names every skip and why.
+
+        `added` counts files that are in the index as a result of this call,
+        including one whose content was already there byte-for-byte — the
+        client asked whether their document is searchable, and "yes, it already
+        was" is the same answer as "yes, I just indexed it". `updated` and
+        `unchanged` break that number down for callers who care.
+        """
+        if scope not in SCOPES:
+            raise ValueError(f"unknown scope {scope!r}; allowed: {list(SCOPES)}")
+
+        counts = {"added": 0, "updated": 0, "unchanged": 0}
+        indexed: list[str] = []
+        skipped: list[dict[str, str]] = []
+        missing: dict[str, str] = {}
+        chunks = 0
+
+        for name, raw_path in files:
+            path = Path(raw_path)
+            ext = path.suffix.lower()
+            if ext not in SUPPORTED_EXTS:
+                # Named rather than counted: "nothing happened" with no reason
+                # is the failure mode this module exists to avoid.
+                skipped.append({"name": name,
+                                "reason": f"unsupported format '{ext or path.name}'"
+                                          if ext else "the file has no extension, so "
+                                                      "there is no way to tell what it is"})
+                continue
+            try:
+                size = path.stat().st_size
+            except OSError as exc:
+                skipped.append({"name": name, "reason": f"unreadable: {exc.strerror or exc}"})
+                continue
+            if max_bytes and size > max_bytes:
+                skipped.append({"name": name,
+                                "reason": f"{size / 1048576:.1f} MB exceeds the "
+                                          f"{max_bytes / 1048576:.0f} MB per-file limit"})
+                continue
+            try:
+                text = self._read_document(path, ext)
+            except MissingExtractor as exc:
+                # The honest skip: the format IS supported, the parser simply
+                # is not installed, and saying so is the difference between a
+                # fixable message and a mysteriously empty knowledge base.
+                missing[ext] = exc.package
+                skipped.append({"name": name,
+                                "reason": f"{ext} needs a parser that is not installed — "
+                                          f"pip install {exc.package}"})
+                continue
+            if text is None:
+                skipped.append({"name": name, "reason": "the file could not be read"})
+                continue
+            if not text.strip():
+                skipped.append({"name": name, "reason": "no extractable text"})
+                continue
+
+            doc, outcome = self.upsert_external(
+                scope, f"{source_type}:{name}", title=name, content=text,
+                tags=[source_type],
+                source={"type": source_type, "name": name,
+                        "ingested_at": time.time()},
+                path=name)
+            counts[outcome] += 1
+            chunks += int(doc.get("chunk_count") or 0)
+            indexed.append(name)
+
+        if missing:
+            log.warning("skipped %s because their parser is not installed: pip install %s",
+                        ", ".join(sorted(missing)), " ".join(sorted(set(missing.values()))))
+        return {"scope": scope, "added": len(indexed), "chunks": chunks,
+                "files": indexed, "skipped": skipped,
+                "updated": counts["updated"], "unchanged": counts["unchanged"],
                 "missing_parsers": {ext: pkg for ext, pkg in sorted(missing.items())},
                 "install_hint": ("pip install " + " ".join(sorted(set(missing.values()))))
                                 if missing else ""}
