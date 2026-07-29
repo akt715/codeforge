@@ -36,7 +36,7 @@ EDITABLE_BACKEND_FIELDS = frozenset({
     "embedding_dim", "embedding_cache", "openai_base_url", "gemini_base_url",
     "embedding_rpm", "embedding_tpm", "ollama_url",
     "document_backend", "cache_backend", "storage_purposes",
-    "neo4j_uri", "neo4j_user", "neo4j_password",
+    "neo4j_uri", "neo4j_user", "neo4j_password", "vector_chroma_path",
 })
 # Retrieval tuning. Hot-applied: the knowledge service and retriever read these
 # at query time, so a change takes effect on the next search. Chunking knobs are
@@ -101,9 +101,15 @@ SECRET_FIELDS = frozenset({
 # Only IMPLEMENTED backends belong here — this list feeds the settings UI
 # dropdowns, and a name without a registered implementation would fail at the
 # next restart. (Qdrant/Postgres/Redis register here when they land.)
+#
+# "chroma" is implemented (codeforge/vector/chroma.py) but needs the optional
+# `chromadb` package — selecting it without installing `codeforge[chroma]`
+# fails loudly at Container startup with the pip install command, not with a
+# missing-backend error, because the name IS registered (see
+# codeforge.vector.base.create_vector_store).
 BACKEND_CHOICES = {
     "graph_backend": ("sqlite", "neo4j", "memgraph"),
-    "vector_backend": ("sqlite", "sqlite-hybrid"),
+    "vector_backend": ("sqlite", "sqlite-hybrid", "chroma"),
     "embedding_provider": ("local", "ollama", "openai", "gemini"),
     "document_backend": ("sqlite",),
     "cache_backend": ("memory", "sqlite"),
@@ -117,13 +123,18 @@ class Settings(BaseSettings):
     # --- storage -------------------------------------------------------
     data_dir: Path = Path("./data")
     graph_backend: str = "sqlite"          # sqlite | neo4j | memgraph
-    vector_backend: str = "sqlite"         # sqlite | qdrant (plugin)
+    vector_backend: str = "sqlite"         # sqlite | sqlite-hybrid | chroma | qdrant (plugin)
     document_backend: str = "sqlite"       # sqlite | postgres/mongo (plugins)
     cache_backend: str = "memory"          # memory | sqlite | redis (plugin)
     storage_purposes: str = ""             # per-purpose overrides, "memory=postgres,cache=redis"
     neo4j_uri: str = "bolt://localhost:7687"
     neo4j_user: str = "neo4j"
     neo4j_password: str = ""
+    # Only read when vector_backend == "chroma" (codeforge/vector/chroma.py).
+    # "" = persistent client at <data_dir>/chroma; ":memory:" forces an
+    # ephemeral in-process client (what the test suite uses) even with a real
+    # data_dir configured.
+    vector_chroma_path: str = ""
 
     # --- embeddings ----------------------------------------------------
     # `ollama` reuses `ollama_url` below — if you already run Ollama it is the

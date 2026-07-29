@@ -181,9 +181,12 @@ class ReferenceResolver:
             m = _TITLE_RE.search(text)
             if m:
                 title = html_to_text(m.group(1))[:120] or url
-            # `resp.url` rather than the pasted one: after a redirect the final
-            # address is what this page's relative links are relative to.
-            text = html_to_text(text, base_url=str(resp.url))
+            # Prefer the response's own address over the pasted one: after a
+            # redirect the *final* URL is what this page's relative links are
+            # relative to. Falls back to the requested URL, which is both the
+            # right answer when nothing redirected and the only answer a
+            # response object that does not expose `url` can give.
+            text = html_to_text(text, base_url=str(getattr(resp, "url", "") or url))
         if not text.strip():
             raise ValueError(f"no readable text at {url}")
         doc, outcome = self.knowledge.upsert_external(

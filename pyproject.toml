@@ -33,6 +33,13 @@ gcp = ["google-auth>=2.20"]
 # tiktoken chunk sizing uses a chars/4 estimate instead of real token counts.
 # Install them for the `sqlite-hybrid` vector backend to reach full speed.
 rag = ["sqlite-vec>=0.1.6", "tiktoken>=0.7"]
+# Alternate vector backend for the `chroma` vector_backend choice. Genuinely
+# optional the same way rag/pdf/office are: the package registers its
+# VectorStore either way (see codeforge/vector/chroma.py), but constructing it
+# without chromadb installed raises a clear "install chromadb" error instead of
+# the server refusing to boot. Not part of `rag` — sqlite-hybrid remains the
+# default/recommended backend and most installs never need this.
+chroma = ["chromadb>=0.5"]
 pdf = ["pypdf>=4.0"]
 # Office formats. Optional for the same reason as pdf: each parser is only
 # needed if the corpus contains that format, and a missing one degrades to

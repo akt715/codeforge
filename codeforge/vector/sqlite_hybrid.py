@@ -36,6 +36,7 @@ Both fallbacks are reported on `self.status` and logged once at startup.
 from __future__ import annotations
 
 import array
+import json
 import logging
 import re
 import sqlite3
@@ -43,7 +44,9 @@ import struct
 import threading
 
 from codeforge.db import Database
-from codeforge.vector.base import VectorHit, VectorStore, register_vector_store
+from codeforge.vector.base import (VectorHit, VectorStore,
+                                   normalize_upsert_items, parse_metadata_json,
+                                   register_vector_store)
 
 log = logging.getLogger("codeforge.vector.hybrid")
 
@@ -59,10 +62,17 @@ CREATE TABLE IF NOT EXISTS embeddings (
     repo_id TEXT NOT NULL,
     text TEXT NOT NULL,
     vector BLOB NOT NULL,
-    dim INTEGER NOT NULL
+    dim INTEGER NOT NULL,
+    metadata TEXT NOT NULL DEFAULT '{}'
 );
 CREATE INDEX IF NOT EXISTS idx_emb_repo ON embeddings(repo_id);
 """
+
+# `metadata` was added after this table's original CREATE TABLE shipped, so
+# `CREATE TABLE IF NOT EXISTS` above only guards fresh installs — an existing
+# DB file needs the column added explicitly. Same idiom as `db.py`'s
+# `_ADDED_COLUMNS`: try the ALTER, swallow "duplicate column" once it exists.
+_ADDED_COLUMNS = [("embeddings", "metadata", "TEXT NOT NULL DEFAULT '{}'")]
 
 # `content=''` would save space but makes BM25 snippets unavailable; we keep the
 # text so the lexical leg can return hit text without a join back to embeddings.
@@ -181,6 +191,11 @@ class SqliteHybridVectorStore(VectorStore):
 
         conn = self.db.conn()
         conn.executescript(BASE_SCHEMA)
+        for table, col, coltype in _ADDED_COLUMNS:
+            try:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {coltype}")
+            except sqlite3.OperationalError:
+                pass  # column already exists
         conn.commit()
 
         self.fts_enabled = self._init_fts()
@@ -310,16 +325,19 @@ class SqliteHybridVectorStore(VectorStore):
             return False
 
     # ---- writes -----------------------------------------------------------
-    def upsert(self, repo_id: str, items: list[tuple[str, str, list[float]]]) -> None:
+    def upsert(self, repo_id: str, items: list) -> None:
         if not items:
             return
-        rows = [(nid, repo_id, (text or "")[:MAX_INDEXED_CHARS], _pack(vec), len(vec))
-                for nid, text, vec in items]
+        normalized = normalize_upsert_items(items)
+        rows = [(nid, repo_id, (text or "")[:MAX_INDEXED_CHARS], _pack(vec), len(vec),
+                 json.dumps(meta))
+                for nid, text, vec, meta in normalized]
         self.db.executemany(
-            """INSERT INTO embeddings (node_id, repo_id, text, vector, dim) VALUES (?,?,?,?,?)
+            """INSERT INTO embeddings (node_id, repo_id, text, vector, dim, metadata)
+               VALUES (?,?,?,?,?,?)
                ON CONFLICT(node_id) DO UPDATE SET
                  repo_id=excluded.repo_id, text=excluded.text,
-                 vector=excluded.vector, dim=excluded.dim""", rows)
+                 vector=excluded.vector, dim=excluded.dim, metadata=excluded.metadata""", rows)
 
         node_ids = [r[0] for r in rows]
         if self.fts_enabled:
@@ -332,7 +350,7 @@ class SqliteHybridVectorStore(VectorStore):
                 [(r[0], r[1], r[2]) for r in rows])
             conn.commit()
 
-        dim = len(items[0][2])
+        dim = len(normalized[0][2])
         if self._ensure_vec_table(dim):
             conn = self._conn()
             try:
@@ -341,7 +359,7 @@ class SqliteHybridVectorStore(VectorStore):
                 conn.executemany(
                     "INSERT INTO embeddings_vec (node_id, repo_id, embedding) VALUES (?,?,?)",
                     [(nid, repo_id, struct.pack(f"{len(vec)}f", *vec))
-                     for nid, _t, vec in items if len(vec) == dim])
+                     for nid, _t, vec, _m in normalized if len(vec) == dim])
                 conn.commit()
             except sqlite3.OperationalError as exc:
                 log.warning("vec0 write failed (%s); dense leg falls back to brute force", exc)
@@ -405,13 +423,14 @@ class SqliteHybridVectorStore(VectorStore):
             try:
                 conn = self._conn()
                 rows = conn.execute(
-                    """SELECT v.node_id, v.distance, e.text
+                    """SELECT v.node_id, v.distance, e.text, e.metadata
                        FROM embeddings_vec v JOIN embeddings e ON e.node_id = v.node_id
                        WHERE v.embedding MATCH ? AND v.repo_id = ? AND k = ?""",
                     (struct.pack(f"{len(vector)}f", *vector), repo_id, k)).fetchall()
                 # vec0 cosine distance = 1 - cosine similarity
                 return [VectorHit(node_id=r[0], score=1.0 - float(r[1]), text=r[2] or "",
-                                  dense_score=1.0 - float(r[1])) for r in rows]
+                                  dense_score=1.0 - float(r[1]),
+                                  metadata=parse_metadata_json(r[3])) for r in rows]
             except sqlite3.OperationalError as exc:
                 log.warning("vec0 KNN failed (%s); brute-force for this query", exc)
         return self._dense_bruteforce(repo_id, vector, k)
@@ -420,13 +439,15 @@ class SqliteHybridVectorStore(VectorStore):
         q = array.array("f", vector)
         hits: list[VectorHit] = []
         for row in self.db.query(
-                "SELECT node_id, text, vector FROM embeddings WHERE repo_id=?", (repo_id,)):
+                "SELECT node_id, text, vector, metadata FROM embeddings WHERE repo_id=?",
+                (repo_id,)):
             v = _unpack(row["vector"])
             if len(v) != len(q):
                 continue
             score = sum(a * b for a, b in zip(q, v))   # vectors are L2-normalized
             hits.append(VectorHit(node_id=row["node_id"], score=score,
-                                  text=row["text"], dense_score=score))
+                                  text=row["text"], dense_score=score,
+                                  metadata=parse_metadata_json(row["metadata"])))
         hits.sort(key=lambda h: h.score, reverse=True)
         return hits[:k]
 
@@ -435,17 +456,25 @@ class SqliteHybridVectorStore(VectorStore):
         if not match:
             return []
         try:
+            # `bm25(embeddings_fts)` must reference the FTS5 table by its real
+            # name (the auxiliary function resolves it through the virtual
+            # table's own schema entry), so the join partner is aliased instead
+            # of the FTS5 table itself — swapping that around silently breaks
+            # bm25() on some SQLite builds.
             rows = self.db.query(
-                """SELECT node_id, text, bm25(embeddings_fts) AS score
+                """SELECT embeddings_fts.node_id, embeddings_fts.text,
+                          bm25(embeddings_fts) AS score, e.metadata
                    FROM embeddings_fts
-                   WHERE embeddings_fts MATCH ? AND repo_id = ?
+                   JOIN embeddings e ON e.node_id = embeddings_fts.node_id
+                   WHERE embeddings_fts MATCH ? AND embeddings_fts.repo_id = ?
                    ORDER BY score LIMIT ?""", (match, repo_id, k))
         except sqlite3.OperationalError as exc:
             log.warning("FTS5 query failed (%s) for %r", exc, match[:120])
             return []
         # bm25() is negative, more-negative = better; flip for readability.
         return [VectorHit(node_id=r["node_id"], score=-float(r["score"]),
-                          text=r["text"] or "", lexical_score=-float(r["score"]))
+                          text=r["text"] or "", lexical_score=-float(r["score"]),
+                          metadata=parse_metadata_json(r["metadata"]))
                 for r in rows]
 
     # ---- deletes / stats --------------------------------------------------

@@ -104,6 +104,168 @@ CREATE TABLE IF NOT EXISTS kv_settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+-- ==================== website crawler / RAG ingestion =====================
+-- A "knowledge source" is an addressable body of external content (a site, a
+-- sitemap, an uploaded document set) that we crawl, chunk and embed into the
+-- knowledge base. Ownership is deliberately NOT a users table: CodeForge
+-- authenticates with API keys carrying roles (see codeforge/security.py), so a
+-- source is owned by the key that created it (owner_key_id) and made visible
+-- through kb_scope, the same personal|team|org triple knowledge.py already
+-- uses. See codeforge/crawl/models.py for the full rationale.
+CREATE TABLE IF NOT EXISTS knowledge_sources (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,               -- website|pdf|docx|markdown|sitemap|api_docs|text|git
+    name TEXT NOT NULL,
+    root_url TEXT,
+    kb_scope TEXT NOT NULL DEFAULT 'team',   -- personal|team|org (knowledge.SCOPES)
+    owner_key_id TEXT,                -- api_keys.key_id; NULL = created by the legacy admin token
+    config_json TEXT,                 -- max_depth, max_pages, follow_subdomains, respect_robots,
+                                      -- include_patterns, exclude_patterns, strategy(bfs|dfs), …
+    embedding_model TEXT,             -- model the current chunks were built with
+    status TEXT NOT NULL DEFAULT 'new',      -- new|ready|syncing|error|disabled
+    error TEXT,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    last_sync_at REAL,
+    page_count INTEGER DEFAULT 0,
+    chunk_count INTEGER DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_sources_scope ON knowledge_sources(kb_scope, status);
+
+-- One row per URL we actually fetched. normalized_url is the dedupe key: the
+-- crawler collapses tracking params / fragments / trailing slashes so that the
+-- same page reached by three different links is stored once.
+CREATE TABLE IF NOT EXISTS crawl_pages (
+    id TEXT PRIMARY KEY,
+    source_id TEXT NOT NULL REFERENCES knowledge_sources(id) ON DELETE CASCADE,
+    url TEXT NOT NULL,                -- as discovered
+    normalized_url TEXT NOT NULL,     -- dedupe key (see UNIQUE index below)
+    canonical_url TEXT,               -- <link rel=canonical>, if the page declares one
+    depth INTEGER DEFAULT 0,
+    http_status INTEGER,
+    content_type TEXT,
+    content_hash TEXT,                -- hash of extracted text: cheap "did it change?"
+    etag TEXT,
+    last_modified TEXT,               -- HTTP header, kept verbatim for If-Modified-Since
+    title TEXT,
+    description TEXT,
+    lang TEXT,
+    raw_html_path TEXT,               -- spill file for large payloads …
+    raw_html TEXT,                    -- … or the payload inline when it is small
+    markdown TEXT,
+    word_count INTEGER,
+    bytes_fetched INTEGER,
+    fetched_at REAL,
+    error TEXT,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_pages_source_url
+    ON crawl_pages(source_id, normalized_url);
+CREATE INDEX IF NOT EXISTS idx_pages_source_hash
+    ON crawl_pages(source_id, content_hash);
+
+-- The crawl frontier. This table IS the resumability guarantee: everything a
+-- restarted process needs to continue a half-finished crawl is here, so a
+-- SIGKILLed worker loses at most the in-flight fetches (their leases expire and
+-- the rows return to 'queued').
+CREATE TABLE IF NOT EXISTS crawl_queue (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_id TEXT NOT NULL REFERENCES knowledge_sources(id) ON DELETE CASCADE,
+    job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+    url TEXT NOT NULL,
+    normalized_url TEXT NOT NULL,
+    depth INTEGER NOT NULL DEFAULT 0,
+    state TEXT NOT NULL DEFAULT 'queued',    -- queued|leased|done|failed|skipped
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at REAL NOT NULL DEFAULT 0, -- exponential backoff lands here
+    lease_expires_at REAL,
+    lease_token TEXT,                 -- unique per lease() call, so a worker can
+                                      -- read back exactly the rows it just claimed
+    worker_id TEXT,
+    discovered_from TEXT,             -- referrer URL, for debugging link graphs
+    priority INTEGER NOT NULL DEFAULT 0,     -- higher first
+    error TEXT,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+-- Dedupe is per *job* (one frontier per crawl); cross-crawl dedupe belongs to
+-- crawl_pages, which is per source and holds the content hashes.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_queue_job_url
+    ON crawl_queue(job_id, normalized_url);
+-- The lease hot path: "next ready row for this job".
+CREATE INDEX IF NOT EXISTS idx_queue_ready
+    ON crawl_queue(job_id, state, next_attempt_at);
+CREATE INDEX IF NOT EXISTS idx_queue_lease
+    ON crawl_queue(state, lease_expires_at);
+CREATE INDEX IF NOT EXISTS idx_queue_source_url
+    ON crawl_queue(source_id, normalized_url);
+
+-- Long-running work against a source. Modelled on pipeline_runs: state lives in
+-- SQLite so it survives a restart, pause/cancel are *requests* a worker observes
+-- at a safe point rather than thread kills, and heartbeat_at makes a job
+-- orphaned by a killed process detectable from outside the process.
+CREATE TABLE IF NOT EXISTS jobs (
+    id TEXT PRIMARY KEY,
+    source_id TEXT NOT NULL REFERENCES knowledge_sources(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,               -- crawl|sync|reindex
+    state TEXT NOT NULL,              -- pending|running|paused|completed|failed|cancelled
+    pages_done INTEGER NOT NULL DEFAULT 0,
+    pages_total_estimate INTEGER NOT NULL DEFAULT 0,
+    chunks_written INTEGER NOT NULL DEFAULT 0,
+    bytes_fetched INTEGER NOT NULL DEFAULT 0,
+    eta_seconds REAL,                 -- from measured throughput; NULL when unknown
+    error TEXT,
+    retry_count INTEGER NOT NULL DEFAULT 0,
+    checkpoint_json TEXT,             -- worker-defined resume cursor
+    cancel_requested INTEGER NOT NULL DEFAULT 0,
+    pause_requested INTEGER NOT NULL DEFAULT 0,
+    worker_id TEXT,
+    heartbeat_at REAL,                -- liveness; stale + running == crashed
+    created_at REAL NOT NULL,
+    started_at REAL,
+    finished_at REAL,
+    log_seen INTEGER NOT NULL DEFAULT 0,      -- log lines offered
+    log_written INTEGER NOT NULL DEFAULT 0,   -- log rows actually stored
+    log_dropped INTEGER NOT NULL DEFAULT 0    -- sampled away or evicted (shown in the UI)
+);
+CREATE INDEX IF NOT EXISTS idx_jobs_source ON jobs(source_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_jobs_state ON jobs(state, heartbeat_at);
+
+-- Bounded per job — see JobService.log() for the sampling + hard-cap policy. A
+-- 100k-page crawl must not write 100k rows here.
+CREATE TABLE IF NOT EXISTS job_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+    ts REAL NOT NULL,
+    level TEXT NOT NULL,              -- debug|info|warn|error
+    message TEXT NOT NULL,
+    url TEXT,
+    detail_json TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_job_logs_job ON job_logs(job_id, id);
+CREATE INDEX IF NOT EXISTS idx_job_logs_level ON job_logs(job_id, level);
+
+-- Chunk → page provenance. Chunks themselves live in the pluggable vector store
+-- (opaque ids) and their parent document in the pluggable DocumentStore, so
+-- neither can answer "which page produced this citation?" — this join table is
+-- the only place that can, and it is per-chunk because one page yields many
+-- chunks and one document may cover several pages.
+CREATE TABLE IF NOT EXISTS crawl_page_chunks (
+    chunk_id TEXT PRIMARY KEY,        -- vector-store id, e.g. '<doc_id>#c3'
+    page_id TEXT NOT NULL REFERENCES crawl_pages(id) ON DELETE CASCADE,
+    source_id TEXT NOT NULL REFERENCES knowledge_sources(id) ON DELETE CASCADE,
+    job_id TEXT,                      -- job that wrote it (no FK: jobs are prunable)
+    document_id TEXT,                 -- knowledge document holding this chunk
+    kb_scope TEXT,                    -- scope the document lives in
+    chunk_index INTEGER DEFAULT 0,
+    content_hash TEXT,                -- page hash at embed time: stale ⇒ re-embed
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_page_chunks_page ON crawl_page_chunks(page_id);
+CREATE INDEX IF NOT EXISTS idx_page_chunks_source ON crawl_page_chunks(source_id);
+CREATE INDEX IF NOT EXISTS idx_page_chunks_doc ON crawl_page_chunks(document_id);
 """
 
 # Columns added after a table's original CREATE TABLE shipped. `CREATE TABLE
@@ -115,6 +277,11 @@ _ADDED_COLUMNS = [
     # Nullable and JSON rather than a table: it is display-only provenance
     # attached to exactly one message, never queried across messages.
     ("messages", "steps_json", "TEXT"),
+    # The crawler tables (knowledge_sources, crawl_pages, crawl_queue, jobs,
+    # job_logs, crawl_page_chunks) ship complete, so CREATE TABLE IF NOT EXISTS
+    # is enough for both fresh and existing DB files and nothing is listed here
+    # yet. Any column added to them *after* this point must be appended below —
+    # an existing DB will never re-run their CREATE TABLE.
 ]
 
 
