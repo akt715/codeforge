@@ -164,7 +164,8 @@ class ReferenceResolver:
         title = page.get("title", f"page {page_id}")
         body = ((page.get("body") or {}).get("storage") or {}).get("value", "")
         doc, outcome = self.knowledge.upsert_external(
-            scope, f"confluence:{page_id}", title, html_to_text(body)[:MAX_PAGE_CHARS],
+            scope, f"confluence:{page_id}", title,
+            html_to_text(body, base_url=url)[:MAX_PAGE_CHARS],
             tags=["confluence"], source={"type": "confluence", "url": url})
         return {"kind": "doc", "ref": doc["id"], "label": title, "url": url,
                 "origin": "confluence", "status": outcome}
@@ -180,7 +181,9 @@ class ReferenceResolver:
             m = _TITLE_RE.search(text)
             if m:
                 title = html_to_text(m.group(1))[:120] or url
-            text = html_to_text(text)
+            # `resp.url` rather than the pasted one: after a redirect the final
+            # address is what this page's relative links are relative to.
+            text = html_to_text(text, base_url=str(resp.url))
         if not text.strip():
             raise ValueError(f"no readable text at {url}")
         doc, outcome = self.knowledge.upsert_external(

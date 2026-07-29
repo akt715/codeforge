@@ -30,6 +30,7 @@ from collections.abc import Callable
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
+from urllib.parse import urljoin
 
 from codeforge.storage.base import DocumentStore
 from codeforge.vector.base import EmbeddingModel, VectorStore
@@ -133,30 +134,72 @@ def _extract_pptx(path: Path) -> str:
 
 class _TextFromHTML(HTMLParser):
     """Stdlib-only tag stripper — no extra dependency for a format that is
-    mostly exported wikis and saved pages."""
+    mostly exported wikis and saved pages.
 
-    SKIP = {"script", "style", "head", "noscript"}
-    BREAK = {"p", "br", "div", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6"}
+    Two behaviours here are about retrieval quality rather than tidiness:
 
-    def __init__(self):
+    **Page furniture is dropped.** `nav`, `header`, `footer` and `aside` mark
+    the parts of a page that are the same on every page of a site. Kept, they
+    become chunks — fifty ingested pages yield fifty near-identical copies of a
+    navigation menu, which then compete with real content in search. Dropping
+    them is tag-based, so it works on sites that mark up semantically and does
+    nothing for one that builds its sidebar out of `<div class="sidebar">`; a
+    real improvement, not a complete one.
+
+    **Link targets are kept, as markdown.** The address in an `href` is often
+    the answer to the question being asked ("where do I find the leave
+    policy?"), and text is the only thing that survives into a chunk — so a
+    stripped `<a>` throws the answer away while keeping the words that promise
+    it. Anchors become `[text](url)`, resolved against `base_url` because a
+    root-relative path means nothing once the text is sitting in a knowledge
+    base that has forgotten which host it came from.
+    """
+
+    SKIP = {"script", "style", "head", "noscript",
+            # page furniture — see the class docstring
+            "nav", "header", "footer", "aside"}
+    BREAK = {"p", "br", "div", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6",
+             "blockquote", "pre"}
+
+    def __init__(self, base_url: str = ""):
         super().__init__(convert_charrefs=True)
+        self.base_url = base_url
         self._parts: list[str] = []
         self._skipping = 0
+        self._link: str | None = None      # href of the anchor being read
+        self._link_text: list[str] = []
 
     def handle_starttag(self, tag, attrs):
         if tag in self.SKIP:
             self._skipping += 1
+        elif tag == "a" and not self._skipping:
+            # Nested anchors are invalid HTML but do occur; the outer one wins
+            # rather than the inner one silently replacing it.
+            if self._link is None:
+                self._link = dict(attrs).get("href") or ""
+                self._link_text = []
         elif tag in self.BREAK:
             self._parts.append("\n")
 
     def handle_endtag(self, tag):
         if tag in self.SKIP and self._skipping:
             self._skipping -= 1
+        elif tag == "a" and self._link is not None:
+            text = " ".join(self._link_text).strip()
+            href = _absolute_href(self._link, self.base_url)
+            self._link, self._link_text = None, []
+            if text:
+                self._parts.append(f"[{text}]({href})" if _link_adds_information(text, href)
+                                   else text)
         elif tag in self.BREAK:
             self._parts.append("\n")
 
     def handle_data(self, data):
-        if not self._skipping and data.strip():
+        if self._skipping or not data.strip():
+            return
+        if self._link is not None:
+            self._link_text.append(data.strip())
+        else:
             self._parts.append(data.strip())
 
     def text(self) -> str:
@@ -165,10 +208,47 @@ class _TextFromHTML(HTMLParser):
         return re.sub(r"\n\s*\n\s*", "\n\n", re.sub(r"[ \t]+", " ", joined)).strip()
 
 
-def _extract_html(path: Path) -> str:
-    parser = _TextFromHTML()
-    parser.feed(path.read_text(encoding="utf-8", errors="replace"))
+def _link_adds_information(text: str, href: str) -> bool:
+    """Whether an anchor is worth keeping its address for.
+
+    A link whose visible text is already the address, an in-page `#jump`, and a
+    `javascript:`/`data:` handler all cost tokens in every chunk they land in
+    and answer no question, so they flatten to their text. Everything else —
+    including `mailto:`, which is frequently the answer to "who do I ask?" —
+    keeps its target.
+    """
+    if not href or href.startswith(("#", "javascript:", "data:")):
+        return False
+    return text.rstrip("/") != href.rstrip("/")
+
+
+def _absolute_href(href: str, base_url: str) -> str:
+    """Resolve `href` against the page it came from, when that is known.
+
+    Uploaded files have no source URL, so their relative links stay relative:
+    a wrong absolute address would be worse than an honest partial one.
+    """
+    href = (href or "").strip()
+    if not href or not base_url or href.startswith(("#", "javascript:", "data:", "mailto:")):
+        return href
+    return urljoin(base_url, href)
+
+
+def html_to_markdown_text(markup: str, base_url: str = "") -> str:
+    """HTML → plain text with link targets preserved as markdown.
+
+    The single implementation behind every HTML path in the product — uploaded
+    `.html` files, Confluence storage format, Drive/SharePoint exports and
+    pasted URLs — so that what a page becomes does not depend on which door it
+    came through.
+    """
+    parser = _TextFromHTML(base_url=base_url)
+    parser.feed(markup)
     return parser.text()
+
+
+def _extract_html(path: Path) -> str:
+    return html_to_markdown_text(path.read_text(encoding="utf-8", errors="replace"))
 
 
 # ext -> extractor. Anything absent is read as text with a lenient decode.

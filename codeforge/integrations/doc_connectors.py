@@ -22,19 +22,21 @@ import httpx
 from codeforge.integrations.base import DocConnector, register_doc_connector
 from codeforge.integrations.manifest import (ConfigField, ConnectorManifest,
                                              connector, register_manifest)
-from codeforge.knowledge import DOC_EXTRACTORS, MissingExtractor
-
-_TAG_BREAKS = re.compile(r"</?(?:p|div|br|li|tr|h[1-6]|blockquote|pre)[^>]*>", re.I)
-_TAGS = re.compile(r"<[^>]+>")
+from codeforge.knowledge import (DOC_EXTRACTORS, MissingExtractor,
+                                 html_to_markdown_text)
 
 
-def html_to_text(markup: str) -> str:
-    """Confluence 'storage format' is XHTML; flatten it to readable plain text."""
-    text = re.sub(r"<(script|style)[^>]*>.*?</\1>", "", markup, flags=re.I | re.S)
-    text = _TAG_BREAKS.sub("\n", text)
-    text = _TAGS.sub("", text)
-    text = html_lib.unescape(text)
-    return re.sub(r"\n{3,}", "\n\n", text).strip()
+def html_to_text(markup: str, base_url: str = "") -> str:
+    """Confluence 'storage format' is XHTML; flatten it to readable plain text.
+
+    Delegates to `html_to_markdown_text`, which is the single HTML-to-text
+    implementation in the product. This was previously a second, regex-based
+    stripper, and the two drifted: only one of them dropped page furniture and
+    kept link targets, so what a page became depended on whether it arrived as
+    a Confluence sync or as an uploaded file. `base_url` is the page's own
+    address, used to make its relative links absolute.
+    """
+    return html_to_markdown_text(markup, base_url=base_url)
 
 
 @register_doc_connector("confluence")
@@ -66,11 +68,15 @@ class ConfluenceConnector(DocConnector):
             data = resp.json()
             for page in data.get("results", []):
                 body = ((page.get("body") or {}).get("storage") or {}).get("value", "")
+                # The page's own address doubles as the base for its relative
+                # links — Confluence bodies are full of them, and a bare
+                # /wiki/spaces/... is unusable once it is sitting in a chunk.
+                url = self.base + ((page.get("_links") or {}).get("webui") or "")
                 pages.append({
                     "external_id": f"confluence:{page['id']}",
                     "title": page.get("title", f"page {page['id']}"),
-                    "content": html_to_text(body),
-                    "url": self.base + ((page.get("_links") or {}).get("webui") or ""),
+                    "content": html_to_text(body, base_url=url or self.base),
+                    "url": url,
                 })
             if start + data.get("size", 0) >= data.get("totalSize", 0) or not data.get("results"):
                 break

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import {
-  api, Connector, KnowledgeEntry, KnowledgeHit, KnowledgeUploadResult,
+  api, Connector, KnowledgeEntry, KnowledgeHit, KnowledgeUploadResult, ResolveResult,
 } from "../api";
 import { Icon } from "./ui";
 
@@ -45,6 +45,7 @@ export default function Knowledge() {
   const [docConnectors, setDocConnectors] = useState<Connector[]>([]);
 
   // upload
+  const [url, setUrl] = useState("");
   const [uploads, setUploads] = useState<UploadItem[]>([]);
   const [dragging, setDragging] = useState(false);
   const [uploading, setUploading] = useState(false);
@@ -100,6 +101,34 @@ export default function Knowledge() {
 
   const patchUpload = (id: number, patch: Partial<UploadItem>) =>
     setUploads((cur) => cur.map((u) => (u.id === id ? { ...u, ...patch } : u)));
+
+  /* Ingest a web or Confluence page by URL.
+     `/api/resolve` is the smart-paste endpoint the Studio context picker uses;
+     it fetches the page, extracts the text and upserts it as `url:<address>`.
+     Nothing about it was Studio-specific — it was simply the only screen that
+     called it, which made URLs look unsupported from the one page devoted to
+     knowledge. The scope comes from this page's selector rather than the
+     endpoint's `org` default, so a URL lands where the user is looking. */
+  const ingestUrl = async () => {
+    const input = url.trim();
+    if (!input || busy) return;
+    setBusy(true);
+    try {
+      const r = await api.post<ResolveResult>("/api/resolve",
+        { input, ingest: true, scope });
+      if (r.kind !== "doc") {
+        // resolve() also matches repos, tickets and kb scopes. Those are valid
+        // references but they did not put a document in this scope, and saying
+        // "ingested" would be a lie.
+        flash(`That resolved to a ${r.kind}, not a document — nothing added to ${scope}.`);
+      } else {
+        flash(`${r.status === "unchanged" ? "Already indexed" : r.status === "updated"
+          ? "Updated" : "Added"}: ${r.label || input} → ${scope}`);
+        setUrl("");
+        refresh();
+      }
+    } catch (e) { alert(e); } finally { setBusy(false); }
+  };
 
   /* Upload one request per file rather than one request for the batch: a
      document the server rejects then fails on its own row instead of taking
@@ -289,6 +318,16 @@ export default function Knowledge() {
         )}
 
         <div className="row" style={{ marginTop: 10 }}>
+          <input style={{ flex: 1 }} type="url"
+            placeholder="https://… — a web or Confluence page"
+            value={url} onChange={(e) => setUrl(e.target.value)}
+            onKeyDown={(e) => e.key === "Enter" && ingestUrl()} />
+          <button disabled={busy || !url.trim()} onClick={ingestUrl}>
+            Fetch into {scope}
+          </button>
+        </div>
+
+        <div className="row" style={{ marginTop: 8 }}>
           <input style={{ flex: 1 }} placeholder="/path/to/docs — server-side folder"
             value={folder} onChange={(e) => setFolder(e.target.value)} />
           <button disabled={busy || !folder.trim()} onClick={ingest}>
