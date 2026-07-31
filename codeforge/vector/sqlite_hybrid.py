@@ -183,6 +183,9 @@ class SqliteHybridVectorStore(VectorStore):
         self.db = db or Database(settings.db_path if settings else ":memory:")
         self._tl = threading.local()
         self._vec_dim: int | None = None
+        #: Partitions already reported as holding a foreign embedding space, so
+        #: the diagnosis in `_explain_empty_dense` is logged once, not per query.
+        self._warned_dims: set[str] = set()
         self.rrf_k = int(getattr(settings, "hybrid_rrf_k", RRF_K) or RRF_K) if settings else RRF_K
         self.dense_weight = float(getattr(settings, "hybrid_dense_weight", 1.0) or 1.0) \
             if settings else 1.0
@@ -248,21 +251,24 @@ class SqliteHybridVectorStore(VectorStore):
         The dimension is persisted in `kv_settings` at build time and read back
         here.
         """
-        row = self.db.query_one("SELECT value FROM kv_settings WHERE key=?",
-                                (VEC_DIM_KEY,))
-        if not row:
-            return
-        try:
-            dim = int(row["value"])
-        except (TypeError, ValueError):
-            return
         if not self.vec_enabled:
             self._vec_dim = None
             return
-        try:                              # confirm the table really is there
-            self._conn().execute("SELECT node_id FROM embeddings_vec LIMIT 1").fetchone()
+        try:
+            conn = self._conn()
+            # The table's own DDL is authoritative; `kv_settings` is only a
+            # fallback for an index built before the width was read back.
+            dim = self._declared_vec_dim(conn)
+            if not dim:
+                row = self.db.query_one("SELECT value FROM kv_settings WHERE key=?",
+                                        (VEC_DIM_KEY,))
+                dim = int(row["value"]) if row else 0
+            if not dim:
+                self._vec_dim = None
+                return
+            conn.execute("SELECT node_id FROM embeddings_vec LIMIT 1").fetchone()
             self._vec_dim = dim
-        except sqlite3.OperationalError:
+        except (sqlite3.OperationalError, TypeError, ValueError):
             self._vec_dim = None
 
     @staticmethod
@@ -295,14 +301,48 @@ class SqliteHybridVectorStore(VectorStore):
                 self.status["dense"] = "brute-force cosine"
         return conn
 
+    def _declared_vec_dim(self, conn: sqlite3.Connection) -> int:
+        """The width `embeddings_vec` was actually created with, or 0 if absent.
+
+        Read back from the stored DDL rather than trusted from `kv_settings`,
+        because those two can disagree and only one of them is the truth. A
+        vec0 table is dimension-typed at creation and `CREATE TABLE IF NOT
+        EXISTS` does *not* re-type an existing one — it silently succeeds — so
+        recording the requested dimension without checking is how the key ends
+        up claiming 768 over a table that is still 256.
+        """
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE name='embeddings_vec'").fetchone()
+        if not row or not row[0]:
+            return 0
+        match = re.search(r"float\s*\[\s*(\d+)\s*\]", row[0], re.IGNORECASE)
+        return int(match.group(1)) if match else 0
+
     def _ensure_vec_table(self, dim: int) -> bool:
-        """Create the vec0 virtual table for `dim` if it does not exist yet."""
+        """Create the vec0 virtual table for `dim`, rebuilding it if it exists
+        at a different width.
+
+        Changing embedding model changes the width, and one ANN table can only
+        hold one embedding space — vectors from two models are not comparable
+        even when they happen to be the same length, so there is nothing to
+        preserve by keeping both. Dropping is safe because `embeddings` is the
+        source of truth and `reindex_vectors` rebuilds from it; the alternative
+        (leaving the old table) makes every query take the ANN path, fail on
+        the width mismatch, and fall back to brute force one query at a time.
+        """
         if not self.vec_enabled:
             return False
         conn = self._conn()
         if not self.vec_enabled:
             return False
         try:
+            existing = self._declared_vec_dim(conn)
+            if existing and existing != dim:
+                log.warning("ANN index was built for dim=%d but the active embedding "
+                            "space is dim=%d — rebuilding it. Vectors of the old size "
+                            "stay in `embeddings` and are simply not ANN-indexed.",
+                            existing, dim)
+                conn.execute("DROP TABLE IF EXISTS embeddings_vec")
             conn.execute(f"""CREATE VIRTUAL TABLE IF NOT EXISTS embeddings_vec USING vec0(
                 node_id TEXT PRIMARY KEY,
                 repo_id TEXT PARTITION KEY,
@@ -428,12 +468,45 @@ class SqliteHybridVectorStore(VectorStore):
                        WHERE v.embedding MATCH ? AND v.repo_id = ? AND k = ?""",
                     (struct.pack(f"{len(vector)}f", *vector), repo_id, k)).fetchall()
                 # vec0 cosine distance = 1 - cosine similarity
-                return [VectorHit(node_id=r[0], score=1.0 - float(r[1]), text=r[2] or "",
+                hits = [VectorHit(node_id=r[0], score=1.0 - float(r[1]), text=r[2] or "",
                                   dense_score=1.0 - float(r[1]),
                                   metadata=parse_metadata_json(r[3])) for r in rows]
+                if not hits:
+                    self._explain_empty_dense(repo_id, len(vector))
+                return hits
             except sqlite3.OperationalError as exc:
                 log.warning("vec0 KNN failed (%s); brute-force for this query", exc)
-        return self._dense_bruteforce(repo_id, vector, k)
+        hits = self._dense_bruteforce(repo_id, vector, k)
+        if not hits:
+            self._explain_empty_dense(repo_id, len(vector))
+        return hits
+
+    def _explain_empty_dense(self, repo_id: str, query_dim: int) -> None:
+        """Say why a partition answered nothing, when the reason is a stale
+        embedding space.
+
+        A dense leg that returns zero because the stored vectors are the wrong
+        width is indistinguishable at the call site from a partition that
+        genuinely has no match, and under hybrid fusion the BM25 leg keeps
+        answering — so the symptom is search that quietly went keyword-only.
+        The check costs one indexed count and is only reached on an empty
+        result, and it is logged once per partition so a busy server does not
+        repeat it per query.
+        """
+        if repo_id in self._warned_dims:
+            return
+        self._warned_dims.add(repo_id)
+        row = self.db.query_one(
+            "SELECT COUNT(*) c FROM embeddings WHERE repo_id=? AND dim<>?",
+            (repo_id, query_dim))
+        stale = int(row["c"]) if row else 0
+        if stale:
+            log.warning(
+                "dense retrieval returned nothing for %r: it holds %d chunk(s) embedded "
+                "at another dimension than the active model's %d, and vectors from two "
+                "models cannot be compared. Reindex this partition to restore semantic "
+                "search; until then only the BM25 leg can match it.",
+                repo_id, stale, query_dim)
 
     def _dense_bruteforce(self, repo_id: str, vector: list[float], k: int) -> list[VectorHit]:
         q = array.array("f", vector)
@@ -542,26 +615,67 @@ class SqliteHybridVectorStore(VectorStore):
         log.info("rebuilt BM25 index over %d chunks", len(rows))
         return len(rows)
 
-    def reindex_vectors(self, repo_id: str = "") -> int:
-        """Rebuild the ANN index from `embeddings` (same upgrade rationale)."""
+    def dimensions(self, repo_id: str = "") -> dict[int, int]:
+        """`{dim: chunk count}` across the index — the mixed-space check.
+
+        More than one entry means the table holds vectors from more than one
+        embedding model. Those are not comparable to each other and only one of
+        them can be the space queries are asked in, so this is what a caller
+        inspects before deciding what to rebuild.
+        """
+        rows = (self.db.query("SELECT dim, COUNT(*) c FROM embeddings WHERE repo_id=? "
+                              "GROUP BY dim", (repo_id,)) if repo_id else
+                self.db.query("SELECT dim, COUNT(*) c FROM embeddings GROUP BY dim"))
+        return {int(r["dim"]): int(r["c"]) for r in rows}
+
+    def reindex_vectors(self, repo_id: str = "", dim: int = 0) -> int:
+        """Rebuild the ANN index from `embeddings`. Returns rows indexed.
+
+        `dim` names the embedding space to build for, and callers that have an
+        embedder should pass its width. One vec0 table holds exactly one width,
+        so on a mixed index some rows are always excluded — and *which* ones is
+        a correctness decision, not an implementation detail. Passing the
+        active embedder's dimension is the only choice that guarantees the ANN
+        index covers the space queries actually arrive in; without it this
+        falls back to the most common width, which is deterministic but is only
+        a guess about what the caller meant.
+
+        Excluded rows are left in `embeddings` and stay reachable through the
+        brute-force scan and the BM25 leg, so this narrows the ANN index rather
+        than dropping data.
+        """
         rows = (self.db.query("SELECT node_id, repo_id, vector, dim FROM embeddings "
                               "WHERE repo_id=?", (repo_id,)) if repo_id else
                 self.db.query("SELECT node_id, repo_id, vector, dim FROM embeddings"))
         if not rows:
             return 0
-        if not self._ensure_vec_table(rows[0]["dim"]):
+        if not dim:
+            counts: dict[int, int] = {}
+            for r in rows:
+                counts[r["dim"]] = counts.get(r["dim"], 0) + 1
+            # Ties broken by the larger dimension so the choice is total and
+            # repeatable; `max` over an unordered dict alone would not be.
+            dim = max(counts, key=lambda d: (counts[d], d))
+        if not self._ensure_vec_table(dim):
             return 0
         conn = self._conn()
         if repo_id:
             conn.execute("DELETE FROM embeddings_vec WHERE repo_id=?", (repo_id,))
         else:
             conn.execute("DROP TABLE IF EXISTS embeddings_vec")
-            self._ensure_vec_table(rows[0]["dim"])
+            self._ensure_vec_table(dim)
             conn = self._conn()
+        indexed = [r for r in rows if r["dim"] == dim]
         conn.executemany(
             "INSERT INTO embeddings_vec (node_id, repo_id, embedding) VALUES (?,?,?)",
-            [(r["node_id"], r["repo_id"], bytes(r["vector"])) for r in rows
-             if r["dim"] == rows[0]["dim"]])
+            [(r["node_id"], r["repo_id"], bytes(r["vector"])) for r in indexed])
         conn.commit()
-        log.info("rebuilt ANN index over %d chunks", len(rows))
-        return len(rows)
+        skipped = len(rows) - len(indexed)
+        if skipped:
+            log.warning("ANN index built for dim=%d over %d chunks; %d chunk(s) of "
+                        "another dimension were excluded — they remain searchable by "
+                        "brute force and BM25, but reindex them to restore ANN.",
+                        dim, len(indexed), skipped)
+        else:
+            log.info("rebuilt ANN index over %d chunks (dim=%d)", len(indexed), dim)
+        return len(indexed)

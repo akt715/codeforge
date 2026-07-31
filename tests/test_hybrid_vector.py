@@ -259,3 +259,73 @@ def test_store_behaves_as_dense_only_without_fts(store, embedder):
 def test_status_reports_the_active_strategy(store):
     assert set(store.status) == {"dense", "lexical", "fusion"}
     assert store.supports_hybrid is True
+
+
+# ---------------- mixed embedding spaces -----------------------------------
+def test_changing_embedding_model_rebuilds_the_ann_index(tmp_path):
+    """A vec0 table is dimension-typed at creation and `CREATE TABLE IF NOT
+    EXISTS` will not re-type one, so switching model has to drop it. Recording
+    the new width over a table that is still the old one is worse than either:
+    every query then takes the ANN path and fails on the mismatch."""
+    store = SqliteHybridVectorStore(db=Database(tmp_path / "v.db"))
+    if not store.vec_enabled:
+        pytest.skip("sqlite-vec not installed")
+
+    _seed(store, LocalHashEmbedder(dim=64))
+    assert store._vec_dim == 64
+
+    wide = LocalHashEmbedder(dim=128)
+    store.upsert("kb:org", [(k, v, wide.embed([v])[0]) for k, v in DOCS.items()])
+
+    assert store._vec_dim == 128
+    assert store._declared_vec_dim(store._conn()) == 128
+    q = "chain rule"
+    hits = store.query("kb:org", wide.embed([q])[0], k=2)
+    assert hits and hits[0].node_id in DOCS
+
+
+def test_reindex_builds_for_the_requested_space_and_reports_the_rest(tmp_path):
+    """One ANN table holds one embedding space, so on a mixed index some rows
+    are always excluded — and which ones is a correctness decision. The caller's
+    dimension wins even when it is the smaller group, because it is the space
+    queries actually arrive in."""
+    store = SqliteHybridVectorStore(db=Database(tmp_path / "v.db"))
+    if not store.vec_enabled:
+        pytest.skip("sqlite-vec not installed")
+
+    old = LocalHashEmbedder(dim=64)
+    store.upsert("repo:legacy", [(f"old{i}", t, old.embed([t])[0])
+                                 for i, t in enumerate(DOCS.values())])
+    new = LocalHashEmbedder(dim=128)
+    store.upsert("kb:org", [("new1", "Iceberg tables", new.embed(["Iceberg tables"])[0])])
+
+    assert store.dimensions() == {64: len(DOCS), 128: 1}
+
+    # The 64-dim rows are the majority; the active model's 128 still wins.
+    assert store.reindex_vectors(dim=128) == 1
+    assert store._declared_vec_dim(store._conn()) == 128
+
+    hits = store.query("kb:org", new.embed(["Iceberg tables"])[0], k=3)
+    assert [h.node_id for h in hits] == ["new1"]
+
+
+def test_a_partition_in_a_stale_space_answers_nothing_and_says_so(tmp_path, caplog):
+    """Silence is the failure mode that matters here: under hybrid fusion the
+    BM25 leg keeps answering, so a stale partition looks like working search
+    that has quietly gone keyword-only."""
+    store = SqliteHybridVectorStore(db=Database(tmp_path / "v.db"))
+    _seed(store, LocalHashEmbedder(dim=64), repo="repo:legacy")
+
+    import logging
+    with caplog.at_level(logging.WARNING, logger="codeforge.vector.hybrid"):
+        hits = store.query("repo:legacy", LocalHashEmbedder(dim=128).embed(["gradients"])[0], k=3)
+
+    assert hits == []
+    assert "another dimension" in caplog.text
+    assert str(len(DOCS)) in caplog.text
+
+    # Logged once per partition, not once per query.
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="codeforge.vector.hybrid"):
+        store.query("repo:legacy", LocalHashEmbedder(dim=128).embed(["gradients"])[0], k=3)
+    assert "another dimension" not in caplog.text

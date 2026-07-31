@@ -19,8 +19,20 @@ must be enqueued transactionally with nothing else, and making the worker do it
 would mean handing back a list of URLs plus their depths and trusting every
 caller to re-apply the filters.
 
-Three decisions that need stating, because each has a losing alternative
+Four decisions that need stating, because each has a losing alternative
 -----------------------------------------------------------------------
+**A root URL with a path scopes the crawl to that path.** `https://h/docs/` is
+a request to crawl the docs, not the host, and `same_site` alone reads that path
+as decoration. It is not a cosmetic distinction: a site-wide sitemap seeds the
+frontier at depth 0, `_enforce_page_cap` trims whatever exceeds `max_pages`, and
+so a 30-page crawl of a docs URL is decided entirely by the order of an XML file
+that lists the blog first. `urls.path_scope` derives the subtree,
+`Crawler.path_scope` holds it, and `in_scope` enforces it everywhere the
+frontier grows. A bare-host root derives no subtree and still crawls site-wide;
+an operator who supplies `include_patterns` has stated the scope themselves, so
+no subtree is derived and `include_patterns=["*"]` is the opt-out.
+
+
 **`rel=canonical`: a page that canonicalises elsewhere is not indexed, and its
 target is enqueued instead.** Sites emit the same article under
 `/blog/post`, `/blog/post?page=1` and `/2024/03/post`, all declaring one
@@ -191,6 +203,15 @@ class Crawler:
         self.policy = policy or urlpolicy.DEFAULT_POLICY
         self.clock = clock
         self.pages = pages if pages is not None else self._default_pages(queue)
+        #: The path subtree the root URL confines this crawl to (see
+        #: `urls.path_scope`). Empty means no path constraint — either because
+        #: the root is a bare host, or because the operator supplied
+        #: `include_patterns` and an explicit scope outranks a derived one.
+        #: That second case is also the opt-out: `include_patterns=["*"]` on a
+        #: deep root URL restores host-wide crawling.
+        self.path_scope = ("" if self.config.include_patterns
+                           else urlpolicy.path_scope(self.source.root_url,
+                                                     policy=self.policy))
 
     # ------------------------------------------------------------- helpers
     @staticmethod
@@ -204,16 +225,44 @@ class Crawler:
     def in_scope(self, url: str) -> bool:
         """Same-site + include/exclude + scheme, with no network involved.
 
-        Passed to `SitemapFetcher` and usable as `Fetcher.hop_predicate`, so the
-        same rule governs discovery, redirects and link expansion. Robots is
-        *not* part of this: it costs a fetch, so it is applied separately and
-        later, once a URL has already survived the free checks.
+        The rule that governs everything which *grows the frontier*: sitemap
+        seeding (`SitemapFetcher.url_filter`), link expansion and canonical
+        targets. Robots is *not* part of this: it costs a fetch, so it is
+        applied separately and later, once a URL has already survived the free
+        checks.
+
+        Not the redirect rule — see `on_site`.
         """
         normalized = self.normalize(url)
-        if not normalized:
-            return False
+        return bool(normalized) and self._passes(normalized)
+
+    def on_site(self, url: str) -> bool:
+        """`in_scope` minus the root's path subtree — the *redirect* rule.
+
+        Used as `Fetcher.hop_predicate`, and deliberately looser than
+        `in_scope`. A rejected hop is a hard, non-retryable fetch error, so
+        applying the path subtree here would turn a site that redirects the
+        pasted URL out of its own subtree (`/docs/` → `/en/docs/`, routine on
+        versioned documentation) into a crawl that fetches nothing at all.
+        Letting the hop through costs at most one out-of-subtree page per
+        in-scope URL and cannot cascade: the links *that* page contributes are
+        filtered by `in_scope` like everything else.
+        """
+        normalized = self.normalize(url)
+        return bool(normalized) and self._passes(normalized, path_scope=False)
+
+    def _passes(self, normalized: str, *, path_scope: bool = True) -> bool:
+        """The scope filters, over an already-normalized URL.
+
+        One definition, four call sites (`in_scope`, `on_site`, `_expand`,
+        `_canonical_target`) — the alternative is re-listing three predicates at
+        each of them, which is how a scope rule ends up enforced in three places
+        and forgotten in the fourth.
+        """
         if not urlpolicy.same_site(normalized, self.source.root_url,
                                    self.config.follow_subdomains):
+            return False
+        if path_scope and not urlpolicy.under_path_scope(normalized, self.path_scope):
             return False
         return urlpolicy.is_allowed(normalized, self.config.include_patterns,
                                     self.config.exclude_patterns)
@@ -410,8 +459,7 @@ class Crawler:
                                    self.config.follow_subdomains):
             log.debug("ignoring cross-site canonical %s on %s", canonical, item.url)
             return ""
-        if not urlpolicy.is_allowed(canonical, self.config.include_patterns,
-                                    self.config.exclude_patterns):
+        if not self._passes(canonical):
             return ""
         if not self.robots_allows(canonical):
             return ""
@@ -499,11 +547,7 @@ class Crawler:
             if not normalized or normalized in seen:
                 continue
             seen.add(normalized)
-            if not urlpolicy.same_site(normalized, self.source.root_url,
-                                       self.config.follow_subdomains):
-                continue
-            if not urlpolicy.is_allowed(normalized, self.config.include_patterns,
-                                        self.config.exclude_patterns):
+            if not self._passes(normalized):
                 continue
             if not self.robots_allows(normalized):
                 continue

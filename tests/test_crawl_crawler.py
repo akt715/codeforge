@@ -750,6 +750,120 @@ def test_a_non_html_body_is_stored_without_markdown(db, queue):
 # ==========================================================================
 
 
+DOCS_ROOT = "https://docs.example/documentation/"
+
+
+def _sitemap_serving(*locs: str):
+    """A fetch callable that answers every request with a sitemap of `locs`."""
+    body = ('<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+            + "".join(f"<url><loc>{loc}</loc></url>" for loc in locs)
+            + "</urlset>")
+
+    def fetch(url: str, **kw) -> FetchResult:
+        return FetchResult(url=url, status=200, body=body.encode(),
+                           content_type="application/xml")
+    return fetch
+
+
+def _seeded(crawler: Crawler, queue: CrawlQueue, db) -> list[str]:
+    job_id = make_job(db, crawler.source.id)
+    crawler.seed(job_id)
+    return sorted(i.normalized_url for i in queue.items(job_id))
+
+
+def test_a_root_url_with_a_path_does_not_seed_outside_that_path(db, queue):
+    """The reported bug. A site-wide sitemap seeds every section at depth 0,
+    `_enforce_page_cap` trims whatever exceeds `max_pages`, and so a crawl of
+    `/documentation/` came back holding one documentation page and 29 blog
+    posts — the frontier having been decided by the order of an XML file."""
+    crawler = make_crawler(db, queue, FakeSite(), root=DOCS_ROOT)
+    crawler.sitemaps = SitemapFetcher(
+        _sitemap_serving("https://docs.example/documentation/triggers",
+                         "https://docs.example/documentation/windowing",
+                         "https://docs.example/blog/release-2.62.0",
+                         "https://docs.example/case-studies/acme",
+                         "https://docs.example/categories/blog"),
+        url_filter=crawler.in_scope)
+    assert _seeded(crawler, queue, db) == [
+        "https://docs.example/documentation",
+        "https://docs.example/documentation/triggers",
+        "https://docs.example/documentation/windowing",
+    ]
+
+
+def test_a_bare_host_root_still_seeds_the_whole_site(db, queue):
+    """The other half of the default: ticking "crawl the whole site" on a bare
+    host must keep crawling the whole host, sitemap and all."""
+    crawler = make_crawler(db, queue, FakeSite())          # ROOT is a bare host
+    crawler.sitemaps = SitemapFetcher(
+        _sitemap_serving("https://docs.example/documentation/triggers",
+                         "https://docs.example/blog/release-2.62.0"),
+        url_filter=crawler.in_scope)
+    assert _seeded(crawler, queue, db) == [
+        "https://docs.example/",
+        "https://docs.example/blog/release-2.62.0",
+        "https://docs.example/documentation/triggers",
+    ]
+
+
+def test_links_out_of_the_root_path_are_not_followed(db, queue):
+    """Scope has to hold on the link-expansion path too, not only at seeding —
+    otherwise the first documentation page walks straight back into the blog."""
+    site = FakeSite({
+        DOCS_ROOT: page("Docs", "/documentation/triggers", "/blog/release"),
+        "https://docs.example/documentation/triggers": page("Triggers"),
+        "https://docs.example/blog/release": page("Release notes"),
+    })
+    crawler = make_crawler(db, queue, site, root=DOCS_ROOT)
+    job_id = make_job(db, crawler.source.id)
+    crawler.seed(job_id)
+    rows = drain(crawler, queue, job_id)
+    assert sorted(r["normalized_url"] for r in rows) == [
+        "https://docs.example/documentation",
+        "https://docs.example/documentation/triggers",
+    ]
+
+
+def test_a_sibling_path_sharing_a_prefix_is_out_of_scope(db, queue):
+    crawler = make_crawler(db, queue, FakeSite(), root=DOCS_ROOT)
+    assert crawler.in_scope("https://docs.example/documentation/triggers")
+    assert not crawler.in_scope("https://docs.example/documentation-archive/x")
+
+
+def test_explicit_include_patterns_replace_the_derived_path_scope(db, queue):
+    """An operator who states the scope owns it — which makes `["*"]` the
+    opt-out that restores host-wide crawling from a deep root URL."""
+    crawler = make_crawler(db, queue, FakeSite(), root=DOCS_ROOT,
+                           config=CrawlConfig(include_patterns=["*"]))
+    assert crawler.path_scope == ""
+    assert crawler.in_scope("https://docs.example/blog/release")
+
+
+def test_a_redirect_out_of_the_root_path_is_still_followed(db, queue):
+    """Redirects are gated by `on_site`, not `in_scope`. A rejected hop is a
+    hard, non-retryable fetch error, so applying the subtree here would turn a
+    site that redirects the pasted URL out of its own subtree (`/docs/` →
+    `/en/docs/`) into a crawl that fetches nothing at all."""
+    crawler = make_crawler(db, queue, FakeSite(), root=DOCS_ROOT)
+    assert not crawler.in_scope("https://docs.example/en/documentation/x")
+    assert crawler.on_site("https://docs.example/en/documentation/x")
+    assert not crawler.on_site("https://evil.example/x")
+
+
+def test_a_canonical_pointing_out_of_the_root_path_is_ignored(db, queue):
+    """Otherwise a page opts itself — and the crawl — out of the subtree."""
+    site = FakeSite({
+        DOCS_ROOT: page("Docs", canonical="https://docs.example/blog/release"),
+    })
+    crawler = make_crawler(db, queue, site, root=DOCS_ROOT)
+    job_id = make_job(db, crawler.source.id)
+    crawler.seed(job_id)
+    outcome = crawler.process(lease_one(queue, job_id))
+    assert outcome.page is not None, "the page should be indexed as itself"
+    assert "https://docs.example/blog/release" not in {
+        i.normalized_url for i in queue.items(job_id)}
+
+
 def test_in_scope_is_usable_as_the_fetchers_hop_predicate(db, queue):
     crawler = make_crawler(db, queue, FakeSite(),
                            config=CrawlConfig(exclude_patterns=["/private/*"]))

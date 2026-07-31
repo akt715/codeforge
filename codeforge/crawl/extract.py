@@ -509,6 +509,11 @@ class ExtractedPage:
     outline: list[Heading] = field(default_factory=list)
     #: Set when a limit was hit; the content is partial but usable.
     truncated: bool = False
+    #: Set when the speculative boilerplate passes were rolled back because they
+    #: had discarded most of the page (see `_SALVAGE_RATIO`). The markdown is
+    #: real content that would otherwise have been lost, but it may carry
+    #: furniture the heuristics would normally have removed.
+    salvaged: bool = False
     #: Fingerprints of this page's blocks, already folded into the profile when
     #: one was passed. Exposed so a caller doing a two-pass crawl can persist
     #: them without re-parsing.
@@ -521,6 +526,7 @@ class ExtractedPage:
             "language": self.language, "last_modified": self.last_modified,
             "author": self.author, "links": list(self.links),
             "images": list(self.images), "truncated": self.truncated,
+            "salvaged": self.salvaged,
             "outline": [{"level": h.level, "text": h.text, "anchor": h.anchor}
                         for h in self.outline],
         }
@@ -1307,6 +1313,62 @@ def _fingerprint_blocks(root: _Node, policy: BoilerplatePolicy,
 
 
 # --------------------------------------------------------------------------
+# Salvage: rolling back a boilerplate pass that ate the page
+# --------------------------------------------------------------------------
+
+#: Below this share of the content subtree's own plain text, a render is poor
+#: enough to be worth investigating. Only a gate, not the decision — a page can
+#: legitimately be mostly furniture, and `_dominant_attribute_drop` is what
+#: separates those from the misclassified ones. Kept cheap and generous because
+#: its only job is to keep the subtree walk below off the healthy path: a page
+#: the heuristics handle correctly renders to *more* characters than its plain
+#: text (markdown adds `#`, `|` and `[text](href)`), so healthy pages sit above
+#: 1.0 and nothing near this bound.
+_SALVAGE_RATIO = 0.5
+
+#: Share of the content subtree's text that a single rejected element must hold
+#: for its rejection to be treated as a misclassification. The reasoning is
+#: structural rather than statistical: furniture sits *beside* an article, it
+#: does not *contain* one, so an element that holds most of the page and was
+#: called furniture on the strength of its `class` attribute was called wrong.
+#: At a half or more there is not enough page left outside it for the strict
+#: reading to be the true one.
+_DOMINANT_SHARE = 0.5
+
+
+def _dominant_attribute_drop(root: _Node, policy: BoilerplatePolicy,
+                             available_chars: int) -> bool:
+    """Whether the *attribute* heuristics rejected an element holding the bulk
+    of the content subtree.
+
+    Deliberately scoped to the attribute pass. The other two strippers are not
+    guesses in the same way and are left alone: `drop_tags` reads what an
+    element structurally *is* from markup the author chose deliberately, and
+    `BoilerplateProfile` has cross-page evidence that a block actually repeats.
+    Only `looks_like_furniture` infers meaning from a `class` string, and only
+    it is rolled back here.
+    """
+    if available_chars <= 0:
+        return False
+    threshold = _DOMINANT_SHARE * available_chars
+    for node in root.elements():
+        if node is root or node.tag in policy.drop_tags:
+            continue
+        if not policy.looks_like_furniture(node.attrs):
+            continue
+        if len(_collapse(node.text(skip=policy.drop_tags))) >= threshold:
+            return True
+    return False
+
+
+def _structural_policy(policy: BoilerplatePolicy) -> BoilerplatePolicy:
+    """`policy` with the attribute heuristics removed, tag dropping kept."""
+    return BoilerplatePolicy(patterns=(), drop_tags=policy.drop_tags,
+                             extra_pattern="",
+                             match_attributes=policy.match_attributes)
+
+
+# --------------------------------------------------------------------------
 # Public API
 # --------------------------------------------------------------------------
 
@@ -1378,6 +1440,44 @@ def extract_page(html: str, url: str = "", *,
         page.outline = renderer.outline
         page.images = renderer.images
         page.truncated = page.truncated or renderer.truncated
+
+        # `_select_main` says plainly that nothing in it detects having got the
+        # content wrong. This is the one place that *can*, because by here we
+        # know both what the content subtree held and what survived rendering.
+        #
+        # The real case this was written for: Apache Beam's docs wrap the whole
+        # article in `<div class="body__contained body__section-nav ...">`. The
+        # `site-chrome` pattern matches the bare token `nav` in that class — the
+        # page is *described as having* a section nav, not as *being* one — so
+        # those pages extracted to zero words while 16k characters of prose sat
+        # one node below. 24 of 30 crawled pages were lost that way, silently,
+        # with http 200 and no error recorded anywhere.
+        #
+        # Two conditions, because "little output" alone cannot tell a page whose
+        # content was eaten from a page that really is mostly furniture — a
+        # link farm or a cookie-policy page renders to very little and is
+        # *correct* to. The second condition is the one carrying the argument:
+        # an element holding most of the page is not furniture, whatever its
+        # class attribute says.
+        #
+        # Re-rendering re-admits blocks the attribute patterns would strip, so
+        # some furniture can reach the index. That is the deliberate trade: it
+        # only happens once the strict pass has already produced almost nothing,
+        # and a chunk with a nav bar glued to it is worth immeasurably more to
+        # retrieval than no chunk at all. The longer result wins, so this can
+        # never return less than the strict pass did.
+        available = len(_collapse(content_root.text(skip=policy.drop_tags)))
+        if (available > 0 and len(page.markdown) < _SALVAGE_RATIO * available
+                and _dominant_attribute_drop(content_root, policy, available)):
+            fallback = _Renderer(url, _structural_policy(policy), profile, limits,
+                                 content_root)
+            markdown = fallback.render()
+            if len(markdown) > len(page.markdown):
+                page.markdown = markdown
+                page.outline = fallback.outline
+                page.images = fallback.images
+                page.truncated = page.truncated or fallback.truncated
+                page.salvaged = True
 
         if profile is not None:
             # Recorded after stripping so a block that was stripped on this page

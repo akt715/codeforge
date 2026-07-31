@@ -490,3 +490,71 @@ def test_both_extractors_make_the_same_call_about_a_link():
     for text in (crawled, uploaded):
         assert "](#faq)" not in text and "the FAQ" in text
         assert "[HR](mailto:hr@acme.com)" in text
+
+
+# --------------------------------------------------------------------------
+# Salvage: rolling back an attribute rule that fired on the article
+# --------------------------------------------------------------------------
+
+
+def test_article_wrapped_in_a_furniture_named_class_is_not_lost():
+    """The bug this exists for, reduced to its shape.
+
+    Apache Beam's documentation wraps every article in
+    `<div class="body__contained body__section-nav ...">`. The `site-chrome`
+    pattern matches the bare token `nav` there, so the whole page was dropped
+    and 24 of 30 crawled pages indexed as zero words — http 200, no error, no
+    log line. Furniture sits beside an article; it does not contain one.
+    """
+    body = " ".join(f"Iceberg tables are read by IcebergIO sentence {i}."
+                    for i in range(40))
+    page = extract_page(
+        f'<body><div class="container-main-content">'
+        f'<div class="body__contained body__section-nav">'
+        f"<h1>Apache Iceberg I/O connector</h1><p>{body}</p>"
+        f"</div></div></body>", BASE)
+
+    assert "# Apache Iceberg I/O connector" in page.markdown
+    assert "IcebergIO sentence 39." in page.markdown
+    assert page.salvaged is True
+
+
+def test_a_page_that_really_is_mostly_furniture_is_still_stripped():
+    """The other half of the trade: little output is not on its own evidence of
+    a misclassification, so salvage must not fire on a page whose furniture is
+    many small blocks that were each correctly rejected."""
+    page = extract_page("""
+        <body>
+          <div id="cookie-banner"><p>We use cookies to improve your experience here.</p></div>
+          <div class="newsletter"><p>Subscribe to our mailing list for weekly updates.</p></div>
+          <div class="related-posts"><p>You may also like our holiday pay explainer.</p></div>
+          <div class="share-buttons"><p>Tweet this article to your followers now.</p></div>
+          <div class="content"><h1>Leave</h1><p>Staff get 25 days.</p></div>
+        </body>""", BASE)
+
+    assert "Staff get 25 days." in page.markdown
+    assert page.salvaged is False
+    for furniture in ("cookies", "Subscribe", "You may also like", "Tweet"):
+        assert furniture not in page.markdown
+
+
+def test_salvage_leaves_the_repeated_block_profile_in_force():
+    """Salvage rolls back the `class`-attribute guess only. A block the profile
+    has watched repeat across the host has real evidence behind it, so it stays
+    stripped even when the attribute pass is stood down."""
+    def article(page: int) -> str:
+        return " ".join(f"Body sentence {n} of page {page} about widgets."
+                        for n in range(40))
+
+    footer = ("<div class=\"col-3\"><p>Acme Corp. Registered in England no. 12345. "
+              "All rights reserved. Contact the helpdesk on extension 400.</p></div>")
+    pages = [f'<body><div class="wrapper__section-nav"><h1>Page {i}</h1>'
+             f"<p>{article(i)}</p></div>{footer}</body>" for i in range(6)]
+
+    extractor = PageExtractor(profile=BoilerplateProfile(min_pages=3, strip_ratio=0.6))
+    rendered = [extractor.extract(html, f"https://acme.com/p{i}")
+                for i, html in enumerate(pages)]
+
+    assert rendered[-1].salvaged is True
+    assert "Body sentence 39 of page 5" in rendered[-1].markdown
+    assert "Registered in England" not in rendered[-1].markdown

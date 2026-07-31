@@ -12,8 +12,8 @@ import pytest
 from codeforge.crawl.urls import (DEFAULT_POLICY, MAX_URL_LENGTH,
                                   NormalizationPolicy, host_of, is_allowed,
                                   make_normalizer, matches_any, normalize_url,
-                                  registrable_suffix, same_site,
-                                  strip_credentials)
+                                  path_scope, registrable_suffix, same_site,
+                                  strip_credentials, under_path_scope)
 
 # ------------------------------------------------------- rule 1: scheme gate
 
@@ -334,6 +334,65 @@ def test_follow_subdomains_admits_subdomains_and_the_apex():
 def test_registrable_suffix_drops_a_leading_www_only():
     assert registrable_suffix("www.example.com") == "example.com"
     assert registrable_suffix("docs.example.com") == "docs.example.com"
+
+
+# -------------------------------------------------------------- path scope
+
+
+@pytest.mark.parametrize("root", [
+    "https://example.com", "https://example.com/", "https://example.com/index.html",
+    "https://example.com/?utm_source=x",
+])
+def test_a_bare_host_root_has_no_path_scope_so_the_whole_site_is_crawled(root):
+    """The "crawl the whole site" gesture. Every one of these normalizes to the
+    host root, and a path scope derived from it would be a scope of nothing."""
+    assert path_scope(root) == ""
+
+
+def test_a_section_root_scopes_the_crawl_to_that_section():
+    assert path_scope("https://beam.apache.org/documentation/") == "/documentation"
+    assert path_scope("https://beam.apache.org/documentation") == "/documentation"
+    assert path_scope("https://h.example/docs/guide/") == "/docs/guide"
+
+
+def test_a_document_root_scopes_the_crawl_to_its_directory():
+    """Pasting a page means "this section", not "this one file" — scoping to
+    the file itself would produce a one-page crawl."""
+    assert path_scope("https://h.example/docs/guide.html") == "/docs"
+    assert path_scope("https://h.example/docs/guide.PDF") == "/docs"
+    # A document at the host root: its directory *is* the whole site.
+    assert path_scope("https://h.example/about.html") == ""
+
+
+def test_a_versioned_directory_whose_name_contains_a_dot_scopes_to_itself():
+    """Guards the exact-suffix rule against the tempting "a dot means a file"
+    heuristic, which would silently widen versioned docs roots — the single most
+    common reason to paste a deep URL — back to the whole host."""
+    assert path_scope("https://docs.python.org/3.12/") == "/3.12"
+    assert path_scope("https://h.example/en/v2.0/") == "/en/v2.0"
+
+
+@pytest.mark.parametrize("root", ["", "javascript:alert(1)", "not a url"])
+def test_an_unusable_root_has_no_path_scope(root):
+    assert path_scope(root) == ""
+
+
+def test_under_path_scope_matches_whole_segments_only():
+    """`startswith` would swallow `/documentation-archive`, which is a different
+    section of the site and not what the operator pointed at."""
+    assert under_path_scope("https://h.example/documentation", "/documentation")
+    assert under_path_scope("https://h.example/documentation/", "/documentation")
+    assert under_path_scope("https://h.example/documentation/triggers", "/documentation")
+    assert not under_path_scope("https://h.example/documentation-archive", "/documentation")
+    assert not under_path_scope("https://h.example/blog/x", "/documentation")
+
+
+def test_an_empty_path_scope_admits_everything():
+    assert under_path_scope("https://h.example/anything/at/all", "")
+
+
+def test_path_scope_is_case_sensitive_because_paths_are():
+    assert not under_path_scope("https://h.example/Documentation/x", "/documentation")
 
 
 # ------------------------------------------------------- include/exclude

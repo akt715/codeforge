@@ -84,8 +84,8 @@ is no module-level mutable state and no singleton; `DEFAULT_POLICY` is an
 immutable value, and `make_normalizer()` builds the `Callable[[str], str]` that
 `CrawlQueue` takes.
 
-Scope and filtering (`same_site`, `is_allowed`) live here too, because they
-operate on the same parsed representation and share the host rules.
+Scope and filtering (`same_site`, `path_scope`, `is_allowed`) live here too,
+because they operate on the same parsed representation and share the host rules.
 """
 
 from __future__ import annotations
@@ -98,10 +98,11 @@ from dataclasses import dataclass, field
 from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlsplit, urlunsplit
 
 __all__ = [
-    "DEFAULT_POLICY", "INDEX_FILENAMES", "MAX_URL_LENGTH",
+    "DEFAULT_POLICY", "INDEX_FILENAMES", "MAX_URL_LENGTH", "PAGE_SUFFIXES",
     "NormalizationPolicy", "TRACKING_PARAMS", "TRACKING_PARAM_PREFIXES",
     "host_of", "is_allowed", "make_normalizer", "matches_any", "normalize_url",
-    "registrable_suffix", "same_site", "strip_credentials",
+    "path_scope", "registrable_suffix", "same_site", "strip_credentials",
+    "under_path_scope",
 ]
 
 #: Query parameters removed wholesale. Campaign/click identifiers only: each one
@@ -438,6 +439,78 @@ def same_site(url: str, root: str, follow_subdomains: bool = False) -> bool:
         return False
     suffix = registrable_suffix(base)
     return target == suffix or target.endswith("." + suffix)
+
+
+#: Final path segments that name a *document* rather than a directory. A root
+#: URL ending in one of these scopes the crawl to its containing directory:
+#: someone who pastes `https://h/docs/guide.html` means "the docs", not "that
+#: one file", and scoping to the file itself would produce a one-page crawl.
+#:
+#: The list is exact and short for the same reason `INDEX_FILENAMES` is: the
+#: tempting heuristic — "a last segment containing a dot is a file" — silently
+#: destroys the versioned-docs roots that are the single most common reason to
+#: paste a deep URL at all (`/3.12/`, `/v2.0/`, `/en/2.4/`). Those must scope to
+#: themselves, and under an exact-suffix rule they do.
+PAGE_SUFFIXES = (".html", ".htm", ".php", ".asp", ".aspx", ".jsp", ".shtml",
+                 ".md", ".txt", ".pdf", ".xml", ".json")
+
+
+def path_scope(root_url: str, *,
+               policy: NormalizationPolicy | None = None) -> str:
+    """The path subtree `root_url` confines a crawl to, or `""` for none.
+
+    This is the rule that makes pasting `https://beam.apache.org/documentation/`
+    crawl the documentation rather than the site. `same_site` answers "same
+    host?", which for a root URL carrying a real path is only half the question
+    the operator asked: they pointed at a *section*, and a host-only scope reads
+    that path as decoration.
+
+    `""` — meaning "no path constraint, crawl the whole host" — is returned for
+    exactly the cases where the root names no subtree:
+
+      * a bare host (`https://h`, `https://h/`), which is the explicit
+        "crawl the whole site" gesture and must keep working;
+      * a host root spelled with a directory index (`https://h/index.html`),
+        which rule 10 of normalization has already reduced to `/`;
+      * a document at the host root (`https://h/about.html`) — its containing
+        directory *is* the whole site;
+      * anything that does not normalize at all.
+
+    Otherwise the subtree is the normalized path with any `PAGE_SUFFIXES`
+    document name stripped: `/documentation/` → `/documentation`,
+    `/docs/guide.html` → `/docs`, `/3.12/` → `/3.12`.
+
+    Returned without a trailing slash, so it is directly comparable with the
+    paths `normalize_url` produces. Pair it with `under_path_scope`.
+    """
+    normalized = normalize_url(root_url, policy=policy)
+    if not normalized:
+        return ""
+    path = urlsplit(normalized).path or "/"
+    if path.lower().endswith(PAGE_SUFFIXES):
+        path = path.rsplit("/", 1)[0]
+    path = path.rstrip("/")
+    return path if path and path != "/" else ""
+
+
+def under_path_scope(url: str, scope: str) -> bool:
+    """Is `url` inside the `scope` subtree returned by `path_scope`?
+
+    An empty `scope` admits everything, so a bare-host root imposes no path
+    constraint at all and the whole-site crawl is unchanged.
+
+    Matching is on whole path segments, never on the raw string: `/documentation`
+    admits `/documentation` and `/documentation/triggers` but **not**
+    `/documentation-archive`, which a `startswith` would wrongly swallow. Case is
+    significant, because paths are (see `matches_any`).
+
+    Says nothing about the host — compose it with `same_site`, which owns that
+    question.
+    """
+    if not scope:
+        return True
+    path = (urlsplit(url).path or "/").rstrip("/") or "/"
+    return path == scope or path.startswith(scope + "/")
 
 
 # --------------------------------------------------------------------------

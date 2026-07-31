@@ -109,9 +109,19 @@ def main(argv: list[str] | None = None) -> int:
     store = SqliteHybridVectorStore(settings=settings, db=db)
     fts_rows = store.reindex_fts()
     print(f"  keyword index   {fts_rows:,} chunks")
-    vec_rows = store.reindex_vectors()
+    # One vec0 table holds one embedding space. On a mixed index the width to
+    # build for is the *active embedder's*, because that is the only space a
+    # query is ever expressed in — the largest group of rows can easily be a
+    # retired model's. Resolving the embedder can fail (a provider that needs a
+    # key, or a local server that is down), and that must not stop the keyword
+    # leg from being backfilled, so it degrades to the store's own choice.
+    vec_rows = store.reindex_vectors(dim=_active_dim(settings))
     print(f"  ANN index       {vec_rows:,} chunks"
           + ("" if vec_rows else "  (skipped — sqlite-vec unavailable)"))
+    if total > vec_rows and vec_rows:
+        print(f"                  {total - vec_rows:,} chunk(s) of another dimension "
+              f"excluded — still\n                  searchable by brute force and BM25; "
+              f"reindex them for ANN.")
 
     if not args.no_persist and settings.vector_backend != "sqlite-hybrid":
         save_overrides(settings.data_dir, {"vector_backend": "sqlite-hybrid"})
@@ -126,6 +136,22 @@ def main(argv: list[str] | None = None) -> int:
     print("  3. Later, for the rest of the gain: set a real embedding provider in")
     print("     Settings → Embeddings, restart, then POST /api/knowledge/reindex.")
     return 0
+
+
+def _active_dim(settings) -> int:
+    """Vector width of the configured embedder, or 0 if it cannot be resolved."""
+    from codeforge.vector.base import create_embedder
+
+    try:
+        embedder = create_embedder(settings)
+    except Exception as exc:                        # noqa: BLE001 — informational
+        print(f"  (could not resolve the active embedder: {exc})")
+        return 0
+    dim = int(getattr(embedder, "dim", 0) or 0)
+    if not dim:
+        resolve = getattr(embedder, "resolve_dim", None)
+        dim = int(resolve() or 0) if callable(resolve) else 0
+    return dim
 
 
 def _has_table(db: Database, name: str) -> bool:

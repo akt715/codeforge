@@ -391,8 +391,12 @@ class CrawlService:
         crawler = Crawler(fetcher, queue, source,
                           extractor=PageExtractor(profile=profile), profile=profile,
                           robots=gate, policy=self.policy)
-        # Phase two: close the cycle.
-        fetcher.hop_predicate = crawler.in_scope
+        # Phase two: close the cycle. The two predicates differ on purpose:
+        # sitemap seeding grows the frontier and gets the full rule including
+        # the root URL's path subtree, while a redirect only re-points a fetch
+        # we already decided to make and gets the host-level one. See
+        # `Crawler.on_site` for why the strict rule must not gate hops.
+        fetcher.hop_predicate = crawler.on_site
         crawler.sitemaps = SitemapFetcher(fetcher.fetch, max_depth=config.max_depth,
                                           url_filter=crawler.in_scope)
 

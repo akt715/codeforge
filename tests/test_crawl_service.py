@@ -136,6 +136,16 @@ PAGES = {
     "guide.html": ("<title>Guide</title><p>Transforms read and write "
                    "collections.</p><a href='/deep.html'>Deeper</a>"),
     "deep.html": "<title>Deep</title><p>Only reachable through the guide.</p>",
+    # A section plus a sibling section, for the root-path scope test below.
+    # Nothing above links into `docs/`, so the link-following tests are
+    # unaffected by their presence.
+    "docs/index.html": ("<title>Docs</title><p>The documentation index.</p>"
+                        "<a href='/docs/triggers.html'>Triggers</a>"
+                        "<a href='/blog/release.html'>Release notes</a>"),
+    "docs/triggers.html": ("<title>Triggers</title><p>Triggers decide when a "
+                           "window emits results after the watermark passes.</p>"),
+    "blog/release.html": ("<title>Release notes</title><p>Version 2.62.0 is "
+                          "now available for download.</p>"),
 }
 
 
@@ -150,7 +160,9 @@ def crawl_site(tmp_path: Path):
     root = tmp_path / "site"
     root.mkdir()
     for name, html in PAGES.items():
-        (root / name).write_text(f"<!doctype html><html><body>{html}</body></html>")
+        target = root / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(f"<!doctype html><html><body>{html}</body></html>")
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), partial(_Quiet, directory=str(root)))
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     try:
@@ -198,6 +210,34 @@ def test_a_crawl_follows_links_and_indexes_what_it_finds(crawls, crawl_site, wai
     hits = crawls.knowledge.search("only reachable through the guide",
                                    scopes=["team"], k=3)
     assert hits and hits[0]["title"] == "Deep"
+
+
+def test_a_crawl_rooted_in_a_subdirectory_stays_in_that_subdirectory(
+        crawls, crawl_site, wait_until, allow_localhost):
+    """The reported bug, end to end.
+
+    Pasting a section URL and crawling it must index that section. Before the
+    root URL's path was part of the scope rule, `same_site` read `/docs/` as
+    decoration and the crawl happily followed the link into `/blog/`, which on a
+    real site with a site-wide sitemap is how a documentation crawl comes back
+    holding release notes and case studies.
+    """
+    base, _ = crawl_site
+    started = crawls.crawl_url(base + "docs/", kb_scope="team", name="Docs only",
+                               config={"max_depth": 3, "max_pages": 10,
+                                       "respect_robots": False})
+    job_id = started["job"]["id"]
+    wait_until(lambda: crawls.job(job_id)["state"] == "completed", timeout=60)
+
+    pages = crawls.pages(started["source"]["id"], limit=20)
+    assert {p["title"] for p in pages} == {"Docs", "Triggers"}
+    assert not any("/blog/" in p["url"] for p in pages), \
+        "a link out of the pasted subtree was followed"
+    # The point of the whole exercise: the section's own content is what the
+    # knowledge base answers from.
+    hits = crawls.knowledge.search("when does a window emit after the watermark",
+                                   scopes=["team"], k=3)
+    assert hits and hits[0]["title"] == "Triggers"
 
 
 def test_a_second_crawl_of_the_same_url_syncs_instead_of_duplicating(crawls, crawl_site,
