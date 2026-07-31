@@ -25,8 +25,18 @@ class LLMProvider(ABC):
 
     @abstractmethod
     def complete(self, system: str, messages: list[dict[str, str]],
-                 max_tokens: int = 4096, temperature: float = 0.2) -> str:
-        """messages: [{role: user|assistant, content: str}] → assistant text."""
+                 max_tokens: int = 4096, temperature: float = 0.2,
+                 conversation_id: str = "") -> str:
+        """messages: [{role: user|assistant, content: str}] → assistant text.
+
+        `conversation_id` is an optional affinity hint, not part of the
+        model contract: stateless HTTP providers ignore it. A provider that
+        backs onto a long-lived local process (see `ClaudeLocalProvider`)
+        uses it to reuse that process across turns of the same conversation
+        instead of paying its full startup cost on every message. Passing ""
+        (the default) always means "no session affinity" — safe for any
+        one-off call that has no real conversation behind it.
+        """
 
     def probe(self) -> str:
         """One-shot connectivity check used by the settings 'Test' button.
@@ -39,11 +49,13 @@ class LLMProvider(ABC):
             [{"role": "user", "content": "ping"}], max_tokens=16)
 
     def stream(self, system: str, messages: list[dict[str, str]],
-              max_tokens: int = 4096, temperature: float = 0.2) -> Iterator[str]:
+              max_tokens: int = 4096, temperature: float = 0.2,
+              conversation_id: str = "") -> Iterator[str]:
         """Yield the reply incrementally. Default: no real streaming support —
         yield the full completion as a single chunk. Providers override this
         with a real token/SSE stream where the underlying transport allows it."""
-        yield self.complete(system, messages, max_tokens=max_tokens, temperature=temperature)
+        yield self.complete(system, messages, max_tokens=max_tokens,
+                            temperature=temperature, conversation_id=conversation_id)
 
     def complete_json(self, system: str, messages: list[dict[str, str]],
                       max_tokens: int = 4096, retries: int = 2) -> Any:

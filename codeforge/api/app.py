@@ -181,6 +181,67 @@ class DocSyncBody(BaseModel):
     options: dict[str, str] = {}
 
 
+class CrawlKnobs(BaseModel):
+    """The crawl policy a caller may set, as optional fields.
+
+    All None-defaulted and emitted through `config_dict()`, which drops the
+    unset ones. That distinction is the whole point: on a PATCH, "don't follow
+    subdomains" and "I didn't mention subdomains" are different instructions,
+    and a model with `False` defaults cannot tell them apart. The service
+    clamps whatever survives against its own ceilings — these bounds are here to
+    reject nonsense early with a readable error, not to be the last word.
+    """
+
+    max_depth: int | None = Field(None, ge=0, le=10)
+    #: A *soft* cap. `Crawler._enforce_page_cap` trims queued URLs but leaves
+    #: leased ones alone — a fetch already in flight has been paid for — so a
+    #: crawl can finish up to `concurrency * lease_batch` pages past this line.
+    #: Stated here because a caller who reads "max" as "never more than" will
+    #: eventually file a bug about it.
+    max_pages: int | None = Field(None, ge=1, le=20_000)
+    follow_subdomains: bool | None = None
+    respect_robots: bool | None = None
+    include_patterns: list[str] | None = None
+    exclude_patterns: list[str] | None = None
+    strategy: str | None = Field(None, pattern="^(bfs|dfs)$")
+    request_delay_seconds: float | None = Field(None, ge=0, le=60)
+    concurrency: int | None = Field(None, ge=1, le=16)
+
+    def config_dict(self) -> dict:
+        return {k: v for k, v in self.model_dump().items()
+                if v is not None and k in CrawlKnobs.model_fields}
+
+
+class CrawlSourceCreate(CrawlKnobs):
+    root_url: str
+    name: str = ""
+    kind: str = "website"
+    scope: str = Field("team", pattern="^(personal|team|org)$")
+
+
+class CrawlConfigPatch(CrawlKnobs):
+    """Merge-patch of a source's crawl knobs; every field optional."""
+
+
+class CrawlSiteBody(CrawlKnobs):
+    """Paste-a-URL-and-crawl-it. `respect_robots` is intentionally *not*
+    defaulted to False here — the default lives in `CrawlConfig` and says True,
+    and an endpoint that quietly overrode it would make ignoring robots.txt the
+    easy path."""
+
+    url: str
+    name: str = ""
+    scope: str = Field("team", pattern="^(personal|team|org)$")
+
+
+class CrawlStartBody(BaseModel):
+    kind: str = Field("crawl", pattern="^(crawl|sync)$")
+    #: 0 = use the source's own `max_pages`. A per-run override, not a config
+    #: change, so "just grab 20 pages to see if this site is worth indexing"
+    #: does not permanently shrink the source.
+    max_pages: int = Field(0, ge=0, le=20_000)
+
+
 class PromptCreate(BaseModel):
     name: str
     template: str
@@ -395,7 +456,24 @@ def create_app(container: Container | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_: FastAPI):
         c.start_background()
+        # A crawl that was running when the process died left its frontier in
+        # the database and its job row marked `running` with a heartbeat that
+        # will never beat again. Picking those up here is the difference
+        # between "resume where you left off" and a job that is stuck forever.
+        try:
+            resumed = c.crawls.recover_interrupted()
+            if resumed:
+                log.info("resumed %d interrupted crawl job(s)", len(resumed))
+        except Exception:                    # noqa: BLE001 — never block boot
+            log.exception("could not resume interrupted crawls")
         yield
+        # claude_local/codex_local keep live CLI child processes running
+        # across chat turns (see _cli_session_pool in codeforge/llm/
+        # providers.py) — without this they'd survive the server that spawned
+        # them.
+        from codeforge.llm.providers import _cli_session_pool
+        _cli_session_pool.close_all()
+        c.crawls.close()
 
     app = FastAPI(title="CodeForge", version=__version__,
                   description="Embeddable coding-agent platform", lifespan=lifespan)
@@ -1097,6 +1175,132 @@ def create_app(container: Container | None = None) -> FastAPI:
         if not c.knowledge.delete(scope, entry_id):
             raise HTTPException(404, f"knowledge entry {entry_id} not found in {scope}")
         return {"deleted": entry_id, "scope": scope}
+
+    # ---------------- website crawling ----------------------------------------
+    # Deliberately under /api/crawl rather than /api/knowledge: the latter ends
+    # in the catch-all `/{scope}` and `/{scope}/{entry_id}` routes above, and a
+    # literal segment registered after them would be shadowed. Its own prefix
+    # costs nothing and removes a whole class of ordering bug.
+    def _crawl_errors(fn):
+        """Map the service's exception vocabulary onto status codes once.
+
+        `BlockedURL` is a 422 and not a 502 on purpose — a URL pointing at link-
+        local metadata is a bad *request*, and reporting it as an upstream
+        failure would send the user looking at the wrong end of the problem.
+        """
+        from codeforge.crawl.fetcher import BlockedURL, ResolutionError
+        try:
+            return fn()
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except (ValueError, BlockedURL) as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except ResolutionError as exc:
+            raise HTTPException(502, f"could not resolve the host: {exc}") from exc
+
+    @app.post("/api/crawl/sources", dependencies=dep, status_code=201)
+    def crawl_source_create(body: CrawlSourceCreate) -> dict:
+        """Register a site as a crawlable knowledge source (does not crawl it)."""
+        return _crawl_errors(lambda: c.crawls.create_source(
+            body.name, body.root_url, kind=body.kind, kb_scope=body.scope,
+            config=body.config_dict()).to_dict())
+
+    @app.get("/api/crawl/sources", dependencies=dep)
+    def crawl_sources_list(scope: str | None = None) -> list[dict]:
+        """Every registered source, each with its most relevant job attached —
+        the running one if there is one, otherwise the last one — because a list
+        of sources with no progress on it is a list the UI has to poll N times."""
+        return c.crawls.list_sources(kb_scope=scope)
+
+    @app.get("/api/crawl/sources/{source_id}", dependencies=dep)
+    def crawl_source_get(source_id: str) -> dict:
+        return _crawl_errors(lambda: c.crawls.get_source(source_id))
+
+    @app.patch("/api/crawl/sources/{source_id}", dependencies=dep)
+    def crawl_source_update(source_id: str, body: CrawlConfigPatch) -> dict:
+        """Merge-patch the crawl knobs. Takes effect on the next crawl, not the
+        running one — changing max_depth mid-crawl would mean a frontier built
+        under two different policies."""
+        return _crawl_errors(lambda: c.crawls.update_config(source_id, body.config_dict()))
+
+    @app.delete("/api/crawl/sources/{source_id}", dependencies=dep)
+    def crawl_source_delete(source_id: str) -> dict:
+        """Forget a source: its pages, its frontier, its jobs and its vectors."""
+        if not _crawl_errors(lambda: c.crawls.delete_source(source_id)):
+            raise HTTPException(404, f"crawl source {source_id} not found")
+        return {"deleted": source_id}
+
+    @app.get("/api/crawl/sources/{source_id}/pages", dependencies=dep)
+    def crawl_source_pages(source_id: str, limit: int = Query(100, ge=1, le=1000)) -> list[dict]:
+        return c.crawls.pages(source_id, limit=limit)
+
+    @app.post("/api/crawl/sources/{source_id}/start", dependencies=dep, status_code=202)
+    def crawl_source_start(source_id: str, body: CrawlStartBody) -> dict:
+        """Kick off a crawl or an incremental sync.
+
+        202, not 201: the job is accepted and seeded synchronously (so an
+        unreachable root URL fails *here*), but the crawl itself has only begun.
+        """
+        return _crawl_errors(lambda: c.crawls.start(
+            source_id, kind=body.kind, max_pages=body.max_pages))
+
+    @app.post("/api/crawl/site", dependencies=dep, status_code=202)
+    def crawl_site(body: CrawlSiteBody) -> dict:
+        """Paste a URL, crawl the site — the one call the Knowledge page makes.
+
+        Re-crawls rather than duplicating when the same root URL comes back,
+        because submitting a docs site twice means "refresh", not "index it
+        again under a second id".
+        """
+        return _crawl_errors(lambda: c.crawls.crawl_url(
+            body.url, kb_scope=body.scope, name=body.name,
+            config=body.config_dict()))
+
+    @app.get("/api/crawl/jobs", dependencies=dep)
+    def crawl_jobs_list(source_id: str | None = None,
+                        limit: int = Query(50, ge=1, le=500)) -> list[dict]:
+        return c.crawls.list_jobs(source_id=source_id, limit=limit)
+
+    @app.get("/api/crawl/jobs/{job_id}", dependencies=dep)
+    def crawl_job_get(job_id: str) -> dict:
+        return _crawl_errors(lambda: c.crawls.job(job_id))
+
+    @app.get("/api/crawl/jobs/{job_id}/logs", dependencies=dep)
+    def crawl_job_logs(job_id: str, level: str | None = None,
+                       limit: int = Query(200, ge=1, le=2000)) -> list[dict]:
+        """Per-job log tail. Bounded and sampled at write time by `JobService`,
+        so a 100k-page crawl cannot fill the database with one line per URL."""
+        return _crawl_errors(lambda: c.crawls.logs(job_id, level=level, limit=limit))
+
+    @app.post("/api/crawl/jobs/{job_id}/pause", dependencies=dep)
+    def crawl_job_pause(job_id: str) -> dict:
+        """Request a pause. The job stays `running` until a worker acknowledges
+        it at a page boundary — the UI should say "pausing…", not "paused"."""
+        return _crawl_errors(lambda: c.crawls.pause(job_id))
+
+    @app.post("/api/crawl/jobs/{job_id}/resume", dependencies=dep)
+    def crawl_job_resume(job_id: str) -> dict:
+        return _crawl_errors(lambda: c.crawls.resume(job_id))
+
+    @app.post("/api/crawl/jobs/{job_id}/cancel", dependencies=dep)
+    def crawl_job_cancel(job_id: str) -> dict:
+        return _crawl_errors(lambda: c.crawls.cancel(job_id))
+
+    @app.get("/api/crawl/jobs/{job_id}/events", dependencies=dep)
+    def crawl_job_events(job_id: str) -> StreamingResponse:
+        """NDJSON progress frames, matching the chat stream's framing.
+
+        Frames carry absolute counters, so a dropped one loses nothing the next
+        does not restate. The generator's `finally` unsubscribes — an abandoned
+        subscription pins a bounded queue in the broker forever.
+        """
+        def gen():
+            try:
+                for event in c.crawls.stream(job_id):
+                    yield json.dumps(event) + "\n"
+            except Exception as exc:  # noqa: BLE001 — don't 500 mid-stream
+                yield json.dumps({"type": "error", "error": str(exc)}) + "\n"
+        return StreamingResponse(gen(), media_type="application/x-ndjson")
 
     # ---------------- prompt library ------------------------------------------
     @app.get("/api/prompts", dependencies=dep)

@@ -1,10 +1,18 @@
 import { useEffect, useRef, useState } from "react";
 import {
-  api, Connector, KnowledgeEntry, KnowledgeHit, KnowledgeUploadResult, ResolveResult,
+  api, Connector, CrawlSource, KnowledgeEntry, KnowledgeHit, KnowledgeUploadResult,
+  ResolveResult,
 } from "../api";
 import { Icon } from "./ui";
 
 const SCOPES = ["personal", "team", "org"] as const;
+
+/* How often the crawl source list re-polls while anything is running. A crawl
+   is a background job with no push channel on this page (the NDJSON stream at
+   /api/crawl/jobs/{id}/events is per-job and belongs to a detail view), so the
+   list polls — but only while there is something to watch. */
+const CRAWL_POLL_MS = 1500;
+const ACTIVE_STATES = new Set(["pending", "running", "paused"]);
 
 /* One dropped/picked file on its way into a scope. `skipped` and `error` are
    terminal states the user must be able to see after the fact — a file the
@@ -51,15 +59,44 @@ export default function Knowledge() {
   const [uploading, setUploading] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
 
+  // crawl
+  const [crawlWholeSite, setCrawlWholeSite] = useState(false);
+  const [maxDepth, setMaxDepth] = useState(3);
+  const [maxPages, setMaxPages] = useState(500);
+  const [sources, setSources] = useState<CrawlSource[]>([]);
+
   const refresh = () =>
     api.get<KnowledgeEntry[]>(`/api/knowledge/${scope}`).then(setEntries).catch(() => {});
 
-  useEffect(() => { refresh(); }, [scope]);
+  const refreshSources = () =>
+    api.get<CrawlSource[]>(`/api/crawl/sources?scope=${scope}`)
+      .then(setSources).catch(() => {});
+
+  useEffect(() => { refresh(); refreshSources(); }, [scope]);
   useEffect(() => {
     api.get<Connector[]>("/api/connectors")
       .then((cs) => setDocConnectors(cs.filter((c) => c.kind === "docs" && c.id !== "local_docs")))
       .catch(() => {});
   }, []);
+
+  /* Poll only while a crawl is live, and stop the moment none is. A timer that
+     keeps firing against an idle server is the kind of thing nobody notices
+     until it is in a profile. The final tick after the last job leaves an
+     active state is what refreshes the knowledge list with the new pages. */
+  const anyActive = sources.some((s) => s.job && ACTIVE_STATES.has(s.job.state));
+  useEffect(() => {
+    if (!anyActive) return;
+    const t = setInterval(() => {
+      api.get<CrawlSource[]>(`/api/crawl/sources?scope=${scope}`)
+        .then((next) => {
+          setSources(next);
+          const stillActive = next.some((s) => s.job && ACTIVE_STATES.has(s.job.state));
+          if (!stillActive) refresh();
+        })
+        .catch(() => {});
+    }, CRAWL_POLL_MS);
+    return () => clearInterval(t);
+  }, [anyActive, scope]);
 
   const flash = (msg: string) => { setStatus(msg); setTimeout(() => setStatus(""), 4000); };
 
@@ -109,9 +146,45 @@ export default function Knowledge() {
      called it, which made URLs look unsupported from the one page devoted to
      knowledge. The scope comes from this page's selector rather than the
      endpoint's `org` default, so a URL lands where the user is looking. */
+  /* Crawl a whole site: register the source (or reuse it) and start a job.
+     Returns as soon as the frontier is seeded, so a bad root URL surfaces as an
+     error here rather than as a job that quietly fails in the background. */
+  const crawlSite = async () => {
+    const input = url.trim();
+    if (!input || busy) return;
+    setBusy(true);
+    try {
+      const r = await api.post<{ source: CrawlSource; seeded: number }>(
+        "/api/crawl/site",
+        { url: input, scope, max_depth: maxDepth, max_pages: maxPages });
+      flash(`Crawling ${r.source.name} — ${r.seeded} URL(s) seeded`);
+      setUrl("");
+      refreshSources();
+    } catch (e) { alert(e); } finally { setBusy(false); }
+  };
+
+  const jobAction = async (jobId: string, action: "pause" | "resume" | "cancel") => {
+    try { await api.post(`/api/crawl/jobs/${jobId}/${action}`, {}); refreshSources(); }
+    catch (e) { alert(e); }
+  };
+
+  const resync = async (sourceId: string) => {
+    /* A sync, not a fresh crawl: pages whose content hash has not moved skip
+       the embedder entirely, so re-checking a large docs site is cheap. */
+    try { await api.post(`/api/crawl/sources/${sourceId}/start`, { kind: "sync" }); refreshSources(); }
+    catch (e) { alert(e); }
+  };
+
+  const removeSource = async (sourceId: string, name: string) => {
+    if (!confirm(`Delete "${name}" and every page crawled from it?`)) return;
+    try { await api.del(`/api/crawl/sources/${sourceId}`); refreshSources(); refresh(); }
+    catch (e) { alert(e); }
+  };
+
   const ingestUrl = async () => {
     const input = url.trim();
     if (!input || busy) return;
+    if (crawlWholeSite) return crawlSite();
     setBusy(true);
     try {
       const r = await api.post<ResolveResult>("/api/resolve",
@@ -319,12 +392,42 @@ export default function Knowledge() {
 
         <div className="row" style={{ marginTop: 10 }}>
           <input style={{ flex: 1 }} type="url"
-            placeholder="https://… — a web or Confluence page"
+            placeholder={crawlWholeSite
+              ? "https://… — the site's docs root, links followed from there"
+              : "https://… — a web or Confluence page"}
             value={url} onChange={(e) => setUrl(e.target.value)}
             onKeyDown={(e) => e.key === "Enter" && ingestUrl()} />
-          <button disabled={busy || !url.trim()} onClick={ingestUrl}>
-            Fetch into {scope}
+          <button className={crawlWholeSite ? "primary" : ""}
+            disabled={busy || !url.trim()} onClick={ingestUrl}>
+            {crawlWholeSite ? `Crawl into ${scope}` : `Fetch into ${scope}`}
           </button>
+        </div>
+
+        <div className="row" style={{ marginTop: 6, alignItems: "center" }}>
+          <label className="small row" style={{ gap: 6, alignItems: "center" }}>
+            <input type="checkbox" checked={crawlWholeSite}
+              onChange={(e) => setCrawlWholeSite(e.target.checked)} />
+            Crawl the whole site
+          </label>
+          {crawlWholeSite && (
+            <>
+              <label className="small muted row" style={{ gap: 4, alignItems: "center" }}>
+                depth
+                <input type="number" min={0} max={10} value={maxDepth} style={{ width: 56 }}
+                  onChange={(e) => setMaxDepth(Number(e.target.value))} />
+              </label>
+              <label className="small muted row" style={{ gap: 4, alignItems: "center" }}>
+                max pages
+                <input type="number" min={1} max={20000} value={maxPages} style={{ width: 82 }}
+                  onChange={(e) => setMaxPages(Number(e.target.value))} />
+              </label>
+            </>
+          )}
+          <span className="small muted" style={{ flex: 1 }}>
+            {crawlWholeSite
+              ? "Follows links and the sitemap, same site only, respecting robots.txt."
+              : "Fetches this one page. A docs landing page is mostly a table of contents."}
+          </span>
         </div>
 
         <div className="row" style={{ marginTop: 8 }}>
@@ -347,6 +450,76 @@ export default function Knowledge() {
           </div>
         )}
       </div>
+
+      {sources.length > 0 && (
+        <div className="card">
+          <strong>Crawled sites</strong>
+          {sources.map((s) => {
+            const job = s.job;
+            const active = !!job && ACTIVE_STATES.has(job.state);
+            const badge = s.status === "error" ? "red"
+              : s.status === "syncing" ? "blue" : s.status === "ready" ? "green" : "";
+            return (
+              <div key={s.id} style={{ padding: "8px 0", borderTop: "1px solid var(--border, #333)" }}>
+                <div className="row spread">
+                  <span className="row" style={{ gap: 6, minWidth: 0 }}>
+                    <Icon name="cloud" />
+                    <strong style={{ overflow: "hidden", textOverflow: "ellipsis",
+                      whiteSpace: "nowrap" }}>{s.name}</strong>
+                    <a className="small muted" href={s.root_url} target="_blank"
+                      rel="noreferrer">{s.root_url}</a>
+                  </span>
+                  <span className="row" style={{ gap: 6 }}>
+                    <span className={`badge ${badge}`}>{s.status}</span>
+                    <span className="small muted">
+                      {s.page_count} page{s.page_count === 1 ? "" : "s"} · {s.chunk_count} chunks
+                    </span>
+                    {active ? (
+                      <>
+                        {job!.state === "paused"
+                          ? <button className="small" onClick={() => jobAction(job!.id, "resume")}>Resume</button>
+                          : <button className="small" onClick={() => jobAction(job!.id, "pause")}>
+                              {job!.pause_requested ? "Pausing…" : "Pause"}
+                            </button>}
+                        <button className="small" onClick={() => jobAction(job!.id, "cancel")}>Cancel</button>
+                      </>
+                    ) : (
+                      <button className="small" onClick={() => resync(s.id)}>Re-sync</button>
+                    )}
+                    <button className="small" onClick={() => removeSource(s.id, s.name)}>Delete</button>
+                  </span>
+                </div>
+
+                {active && (
+                  <div style={{ marginTop: 5 }}>
+                    <div style={{ height: 3, background: "var(--border, #ccc)", borderRadius: 2 }}>
+                      {/* percent is null until the frontier has an estimate; an
+                          indeterminate-looking sliver beats a bar pinned at 0. */}
+                      <div style={{ height: 3, borderRadius: 2,
+                        width: job!.percent === null ? "8%" : `${job!.percent}%`,
+                        opacity: job!.percent === null ? 0.5 : 1,
+                        background: "var(--accent, #4a8)" }} />
+                    </div>
+                    <div className="small muted" style={{ marginTop: 3 }}>
+                      {job!.state}
+                      {" · "}{job!.pages_done}
+                      {job!.pages_total_estimate > 0 && ` / ~${job!.pages_total_estimate}`} pages
+                      {" · "}{job!.chunks_written} chunks
+                      {job!.eta_seconds != null && ` · ~${Math.round(job!.eta_seconds)}s left`}
+                    </div>
+                  </div>
+                )}
+                {/* A failure the user cannot see is a knowledge base that is
+                    quietly incomplete — the same rule as skipped uploads. */}
+                {s.error && <div className="small" style={{ marginTop: 3 }}>{s.error}</div>}
+                {job?.state === "failed" && job.error && (
+                  <div className="small" style={{ marginTop: 3 }}>{job.error}</div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
 
       {entries.length === 0 && <div className="muted">No entries in {scope} yet.</div>}
       {entries.map((e) => (

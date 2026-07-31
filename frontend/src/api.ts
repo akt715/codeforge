@@ -292,6 +292,45 @@ export interface ResolveResult {
   origin?: string; number?: number; repo_id?: string; repo_url?: string;
 }
 
+/* /api/crawl/* — whole-site crawling.
+   Distinct from ResolveResult on purpose: /api/resolve fetches exactly one
+   page, while a crawl follows links and reports progress over time. Conflating
+   them in the UI is what made "ingest this docs site" silently index only the
+   table of contents. */
+export interface CrawlJob {
+  id: string; source_id: string; kind: string; state: string;
+  pages_done: number; pages_total_estimate: number; chunks_written: number;
+  bytes_fetched: number; eta_seconds: number | null;
+  /* null, not 0, when there is no estimate yet — render "…" rather than a bar
+     stuck at zero. */
+  percent: number | null;
+  error: string; pause_requested: boolean; cancel_requested: boolean;
+  started_at?: number | null; finished_at?: number | null;
+  queue?: Record<string, number>;
+  throughput_pages_per_sec?: number | null;
+}
+
+export interface CrawlConfig {
+  max_depth: number; max_pages: number; follow_subdomains: boolean;
+  respect_robots: boolean; include_patterns: string[]; exclude_patterns: string[];
+  strategy: string; request_delay_seconds: number; concurrency: number;
+}
+
+export interface CrawlSource {
+  id: string; kind: string; name: string; root_url: string; kb_scope: string;
+  status: string; error: string; page_count: number; chunk_count: number;
+  last_sync_at: number | null; created_at: number; updated_at: number;
+  config: CrawlConfig;
+  /* The running job if there is one, else the most recent — so a source list
+     renders progress without a second request per row. */
+  job: CrawlJob | null;
+}
+
+export interface CrawlJobLog {
+  id: number; job_id: string; ts: number; level: string;
+  message: string; url?: string; detail?: Record<string, unknown>;
+}
+
 export interface NodeTypeField {
   name: string; label: string; kind: string; default: unknown;
   required: boolean; help: string;

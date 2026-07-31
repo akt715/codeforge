@@ -22,10 +22,12 @@ class _CodexLikeToolProvider(LLMProvider):
         self.replies = iter(replies)
         self.requests: list[list[dict]] = []
 
-    def complete(self, system, messages, max_tokens=4096, temperature=0.2) -> str:
+    def complete(self, system, messages, max_tokens=4096, temperature=0.2,
+                conversation_id: str = "") -> str:
         return next(self.replies)
 
-    def stream(self, system, messages, max_tokens=4096, temperature=0.2):
+    def stream(self, system, messages, max_tokens=4096, temperature=0.2,
+              conversation_id: str = ""):
         self.requests.append(messages)
         reply = next(self.replies)
         for i in range(0, len(reply), 24):

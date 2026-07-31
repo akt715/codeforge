@@ -6,9 +6,13 @@ from __future__ import annotations
 import json
 import os
 import platform
+import shutil
 import subprocess
 import tempfile
+import threading
+import time
 import uuid
+from collections import OrderedDict
 from typing import Iterator
 
 import httpx
@@ -60,7 +64,8 @@ class AnthropicProvider(LLMProvider):
         if not self.api_key:
             raise ValueError("CODEFORGE_ANTHROPIC_API_KEY required for the anthropic provider")
 
-    def complete(self, system, messages, max_tokens=4096, temperature=0.2) -> str:
+    def complete(self, system, messages, max_tokens=4096, temperature=0.2,
+                conversation_id: str = "") -> str:
         def call() -> str:
             resp = httpx.post(
                 "https://api.anthropic.com/v1/messages",
@@ -88,7 +93,8 @@ class OpenAIProvider(LLMProvider):
         if not self.api_key:
             raise ValueError("CODEFORGE_OPENAI_API_KEY required for the openai provider")
 
-    def complete(self, system, messages, max_tokens=4096, temperature=0.2) -> str:
+    def complete(self, system, messages, max_tokens=4096, temperature=0.2,
+                conversation_id: str = "") -> str:
         def call() -> str:
             resp = httpx.post(
                 "https://api.openai.com/v1/chat/completions",
@@ -117,7 +123,8 @@ class GeminiProvider(LLMProvider):
         if not self.api_key:
             raise ValueError("CODEFORGE_GEMINI_API_KEY required for the gemini provider")
 
-    def complete(self, system, messages, max_tokens=4096, temperature=0.2) -> str:
+    def complete(self, system, messages, max_tokens=4096, temperature=0.2,
+                conversation_id: str = "") -> str:
         contents = [{"role": "user" if m["role"] == "user" else "model",
                      "parts": [{"text": m["content"]}]} for m in messages]
 
@@ -158,7 +165,8 @@ class OllamaProvider(LLMProvider):
                 "messages": [{"role": "system", "content": system}, *messages],
                 "options": {"temperature": temperature, "num_predict": max_tokens}}
 
-    def complete(self, system, messages, max_tokens=4096, temperature=0.2) -> str:
+    def complete(self, system, messages, max_tokens=4096, temperature=0.2,
+                conversation_id: str = "") -> str:
         def call() -> str:
             resp = httpx.post(
                 f"{self.base_url}/api/chat",
@@ -169,7 +177,8 @@ class OllamaProvider(LLMProvider):
             return resp.json()["message"]["content"]
         return with_retries(call)
 
-    def stream(self, system, messages, max_tokens=4096, temperature=0.2) -> Iterator[str]:
+    def stream(self, system, messages, max_tokens=4096, temperature=0.2,
+              conversation_id: str = "") -> Iterator[str]:
         with httpx.stream(
             "POST", f"{self.base_url}/api/chat",
             json=self._payload(system, messages, max_tokens, temperature, True),
@@ -221,7 +230,8 @@ class BridgeProvider(LLMProvider):
                   f"[USER]\n{messages[-1]['content']}")
         return [{"role": "user", "content": merged}]
 
-    def complete(self, system, messages, max_tokens=4096, temperature=0.2) -> str:
+    def complete(self, system, messages, max_tokens=4096, temperature=0.2,
+                conversation_id: str = "") -> str:
         def call() -> str:
             resp = httpx.post(
                 f"{self.base_url}/v1/messages",
@@ -235,7 +245,8 @@ class BridgeProvider(LLMProvider):
             return "".join(b["text"] for b in blocks if b.get("type") == "text")
         return with_retries(call)
 
-    def stream(self, system, messages, max_tokens=4096, temperature=0.2) -> Iterator[str]:
+    def stream(self, system, messages, max_tokens=4096, temperature=0.2,
+              conversation_id: str = "") -> Iterator[str]:
         """Consume the bridge's SSE stream — real per-chunk token deltas as
         the CLI's --output-format stream-json emits them (claude_bridge.js
         translates the CLI's stream-json events into this Anthropic-shaped
@@ -389,6 +400,246 @@ def _run_cli_stream_json(binary: str, args: list[str], prompt: str,
         shutil.rmtree(sandbox_dir, ignore_errors=True)
 
 
+class _CliSession:
+    """One live `<cli> -p --input-format stream-json --output-format
+    stream-json` child process, kept open across turns of one conversation.
+
+    `_run_cli_stream_json` above spawns a fresh process per call: correct,
+    but every turn then pays the CLI's own startup (tool discovery, MCP
+    handshake, auth check) on top of the model call itself, which is most of
+    why a plain "hi" can take several seconds. `--input-format stream-json`
+    lets the same process accept a second turn without exiting — verified
+    against the real binary: the CLI keeps one `session_id` across turns fed
+    this way, and a later turn correctly recalls what an earlier one said,
+    with no need to resend it. So turn 2+ on a live session sends only the
+    newest message; the CLI already remembers the rest.
+
+    A session is reusable only while every argument that shaped it — model,
+    system prompt, disallowed tools, oauth token — is unchanged: `--system-
+    prompt` is a spawn-time flag with no way to update it mid-process, so a
+    system prompt that legitimately changes turn to turn (this codebase's
+    chat system prompt is rebuilt per turn from live connector config) means
+    the *caller* must detect that and treat the session as stale rather than
+    reuse it — see `spawn_key` and `_CliSessionPool.get`.
+    """
+
+    def __init__(self, binary: str, args: list[str], env: dict[str, str] | None,
+                sandbox_dir: str, spawn_key: tuple):
+        self.spawn_key = spawn_key
+        self.sandbox_dir = sandbox_dir
+        self.lock = threading.Lock()
+        self.last_used = time.monotonic()
+        self.proc = subprocess.Popen(
+            [binary, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, bufsize=1, cwd=sandbox_dir,
+            env=env, shell=_needs_shell(binary))
+
+    def alive(self) -> bool:
+        return self.proc.poll() is None
+
+    def turn(self, user_text: str, timeout_s: float) -> Iterator[str]:
+        """One turn on this live process. Raises `LLMError` on a protocol
+        failure, a dead pipe, or a timeout. The framing here mirrors
+        `_run_cli_stream_json` exactly (same event shapes, same delta
+        extraction) — it differs only in that it does NOT close stdin or
+        wait for the process to exit, since this same process is expected to
+        take another turn after this one returns.
+
+        Callers must not reuse a session after `turn` raises: a failure mid-
+        protocol leaves stdout framing in an unknown state, so the only safe
+        response is to close the process and start fresh next time (see
+        `ClaudeLocalProvider.stream`).
+        """
+        assert self.proc.stdin and self.proc.stdout
+        deadline = time.monotonic() + timeout_s
+        # Two signals, deliberately not one: `done` means "this turn is over,
+        # for any reason" and only ever tells the watchdog to stand down.
+        # `timed_out` means "the watchdog itself decided to kill the
+        # process" and is what `turn()` checks afterwards to raise the right
+        # error. Collapsing these into one Event was the bug during
+        # development: a session left alive after a *successful* turn (the
+        # whole point of a persistent session — the one-shot version this
+        # was adapted from always has an already-exited process by the time
+        # its `finally` runs, so it never had to make this distinction) made
+        # `self.proc.poll() is None` true on every clean finish, and the
+        # watchdog killed the very process it was meant to protect.
+        done = threading.Event()
+        timed_out = threading.Event()
+
+        def _watchdog():
+            remaining = deadline - time.monotonic()
+            finished_in_time = done.wait(remaining) if remaining > 0 else False
+            if not finished_in_time and self.proc.poll() is None:
+                timed_out.set()
+                self.proc.kill()
+
+        watchdog = threading.Thread(target=_watchdog, daemon=True)
+        watchdog.start()
+        try:
+            try:
+                self.proc.stdin.write(json.dumps(
+                    {"type": "user", "message": {"role": "user", "content": user_text}}) + "\n")
+                self.proc.stdin.flush()
+            except (BrokenPipeError, OSError) as exc:
+                raise LLMError(f"CLI session is no longer accepting input: {exc}") from exc
+
+            saw_result, is_error, error_detail = False, False, ""
+            for line in self.proc.stdout:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if event.get("type") == "stream_event":
+                    delta = (event.get("event") or {}).get("delta") or {}
+                    if delta.get("type") == "text_delta" and delta.get("text"):
+                        yield delta["text"]
+                elif event.get("type") == "result":
+                    saw_result = True
+                    is_error = bool(event.get("is_error"))
+                    result_text = event.get("result") or ""
+                    error_detail = result_text or event.get("subtype") or "unknown error"
+                    break  # this turn is over; leave the pipe open for the next one
+            if timed_out.is_set():
+                raise LLMError(f"CLI turn timed out after {timeout_s:.0f}s")
+            if not saw_result:
+                raise LLMError("CLI session closed mid-turn without a result event")
+            if is_error:
+                raise LLMError(f"CLI turn failed: {error_detail}")
+        finally:
+            done.set()  # release the watchdog — never touches the process
+            self.last_used = time.monotonic()
+
+    def close(self) -> None:
+        """Idempotent — safe to call from both the pool's eviction path and
+        a caller's own cleanup without coordinating who goes first."""
+        try:
+            if self.proc.stdin and not self.proc.stdin.closed:
+                self.proc.stdin.close()
+        except (BrokenPipeError, OSError):
+            pass
+        if self.proc.poll() is None:
+            self.proc.kill()
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        shutil.rmtree(self.sandbox_dir, ignore_errors=True)
+
+
+class _CliSessionPool:
+    """Bounded pool of live `_CliSession`s keyed by an opaque string (in
+    practice `"<provider>:<conversation_id>"`), so a chat turn reuses an
+    already-running CLI process instead of spawning and authenticating a new
+    one for every message.
+
+    A live `claude` process is meaningfully heavier than an idle socket —
+    its own tool registry, MCP connections, memory — so this is deliberately
+    bounded on two axes rather than left to grow with traffic: `max_sessions`
+    caps concurrent live processes, evicting the least-recently-used one when
+    full; a background daemon thread reaps sessions idle past `idle_ttl` on
+    a timer rather than only when the pool is next touched, so a burst of
+    chat traffic followed by silence doesn't leave processes running
+    unattended until someone happens to send another message.
+
+    Thread safety: the pool's own dict is guarded by `_lock` for the
+    get/put/evict bookkeeping; a `_CliSession`'s `turn()` is not itself
+    protected here; because `stream()`/`complete()` are called at most once
+    per in-flight chat turn, one conversation is expected to have at most
+    one turn in flight against its session — that invariant lives in the
+    caller (`ConversationManager`), not here.
+    """
+
+    def __init__(self, max_sessions: int = 6, idle_ttl: float = 600.0,
+                reap_interval: float = 60.0):
+        self._sessions: "OrderedDict[str, _CliSession]" = OrderedDict()
+        self._lock = threading.Lock()
+        self.max_sessions = max_sessions
+        self.idle_ttl = idle_ttl
+        self._reap_interval = reap_interval
+        self._reaper_started = False
+
+    def _ensure_reaper(self) -> None:
+        if self._reaper_started:
+            return
+        self._reaper_started = True
+
+        def _loop():
+            while True:
+                time.sleep(self._reap_interval)
+                self.reap_idle()
+
+        threading.Thread(target=_loop, daemon=True).start()
+
+    def reap_idle(self) -> None:
+        now = time.monotonic()
+        with self._lock:
+            stale = [k for k, s in self._sessions.items()
+                    if not s.alive() or now - s.last_used > self.idle_ttl]
+            evicted = [self._sessions.pop(k) for k in stale]
+        for session in evicted:
+            session.close()
+
+    def get(self, key: str, spawn_key: tuple) -> "_CliSession | None":
+        """A live, still-valid session for `key`, or None.
+
+        `spawn_key` is what the caller would spawn with right now (model,
+        system prompt, tools, credentials). A mismatch means the live
+        process was built for a turn that no longer applies — e.g. the
+        chat system prompt changed because a connector was configured mid-
+        conversation — so the session is closed and dropped here rather
+        than silently reused with stale instructions.
+        """
+        self._ensure_reaper()
+        with self._lock:
+            session = self._sessions.get(key)
+            if session is None:
+                return None
+            if not session.alive() or session.spawn_key != spawn_key:
+                del self._sessions[key]
+                stale_session = session
+                session = None
+            else:
+                self._sessions.move_to_end(key)
+        if session is None:
+            stale_session.close()
+            return None
+        return session
+
+    def put(self, key: str, session: _CliSession) -> None:
+        with self._lock:
+            self._sessions[key] = session
+            self._sessions.move_to_end(key)
+            overflow = []
+            while len(self._sessions) > self.max_sessions:
+                overflow.append(self._sessions.popitem(last=False)[1])
+        for evicted in overflow:
+            evicted.close()
+
+    def drop(self, key: str) -> None:
+        with self._lock:
+            session = self._sessions.pop(key, None)
+        if session:
+            session.close()
+
+    def close_all(self) -> None:
+        """Server shutdown: leaves no orphaned CLI processes behind."""
+        with self._lock:
+            sessions, self._sessions = list(self._sessions.values()), OrderedDict()
+        for session in sessions:
+            session.close()
+
+
+# One pool for the process — sessions are keyed by conversation id, so this
+# is shared safely across every ClaudeLocalProvider instance (settings
+# changes construct a new provider, but the live CLI processes it left
+# running are still real processes that need to be found again by the same
+# key, not orphaned).
+_cli_session_pool = _CliSessionPool()
+
+
 class _LocalCliProvider(LLMProvider):
     """Runs the coding-agent CLI as a direct child process — no bridge
     server, no port, no `bridge_url`. Each call is an isolated one-shot CLI
@@ -408,9 +659,11 @@ class _LocalCliProvider(LLMProvider):
             f"[{m['role'].upper()}]\n{m['content']}" for m in messages[:-1])
         return f"Conversation so far:\n\n{transcript}\n\n[USER]\n{messages[-1]['content']}"
 
-    def complete(self, system, messages, max_tokens=4096, temperature=0.2) -> str:
+    def complete(self, system, messages, max_tokens=4096, temperature=0.2,
+                conversation_id: str = "") -> str:
         chunks = list(self.stream(system, messages, max_tokens=max_tokens,
-                                   temperature=temperature))
+                                   temperature=temperature,
+                                   conversation_id=conversation_id))
         return "".join(chunks)
 
     def probe(self) -> str:
@@ -448,21 +701,70 @@ class ClaudeLocalProvider(_LocalCliProvider):
     def _find_binary(self) -> str | None:
         return find_claude_binary()
 
-    def stream(self, system, messages, max_tokens=4096, temperature=0.2) -> Iterator[str]:
+    def stream(self, system, messages, max_tokens=4096, temperature=0.2,
+              conversation_id: str = "") -> Iterator[str]:
         binary = self._find_binary()
         if not binary:
             raise LLMError("claude CLI not found on PATH. Install it "
                             "(https://claude.com/claude-code) and run `claude login`, "
                             "or install the Claude Code VS Code extension.")
-        args = ["-p", "--output-format", "stream-json", "--include-partial-messages",
-                "--verbose", "--model", self.model,
-                "--disallowed-tools", _DISALLOWED_CLAUDE_TOOLS]
-        if system:
-            args += ["--system-prompt", system]
         env = ({**os.environ, "CLAUDE_CODE_OAUTH_TOKEN": self.oauth_token}
                if self.oauth_token else None)
-        yield from _run_cli_stream_json(binary, args, self._flatten(messages),
-                                        env=env)
+
+        if not conversation_id:
+            # No conversation to key a live process on — the original
+            # one-shot turn, byte-for-byte unchanged. `probe()` and any
+            # caller outside real chat (prompts.py, generator.py) lands
+            # here: spawning a session for a call that will never see a
+            # second turn would only add process overhead, never save any.
+            args = ["-p", "--output-format", "stream-json", "--include-partial-messages",
+                    "--verbose", "--model", self.model,
+                    "--disallowed-tools", _DISALLOWED_CLAUDE_TOOLS]
+            if system:
+                args += ["--system-prompt", system]
+            yield from _run_cli_stream_json(binary, args, self._flatten(messages), env=env)
+            return
+
+        # `--input-format stream-json` is what makes the process reusable:
+        # verified against the real CLI, it accepts a second JSON-line turn
+        # on the same stdin without exiting, and keeps one session_id across
+        # turns — so a warm session already remembers everything sent to it.
+        session_args = ["-p", "--input-format", "stream-json", "--output-format", "stream-json",
+                        "--include-partial-messages", "--verbose", "--model", self.model,
+                        "--disallowed-tools", _DISALLOWED_CLAUDE_TOOLS]
+        if system:
+            session_args += ["--system-prompt", system]
+        spawn_key = (binary, tuple(session_args), self.oauth_token)
+        pool_key = f"claude_local:{conversation_id}"
+
+        session = _cli_session_pool.get(pool_key, spawn_key)
+        if session is None:
+            # Cold: first turn of this conversation, or the live process was
+            # reaped/evicted, or something that shapes the CLI invocation
+            # (model, system prompt, tools) changed since the last turn.
+            # Spawn fresh and send the full transcript once, exactly the
+            # context a one-shot call would have had — every later turn on
+            # this same process only needs to send what's new.
+            sandbox_dir = tempfile.mkdtemp(prefix="codeforge-claude-sandbox-")
+            try:
+                session = _CliSession(binary, session_args, env, sandbox_dir, spawn_key)
+            except OSError as exc:
+                shutil.rmtree(sandbox_dir, ignore_errors=True)
+                raise LLMError(f"failed to start claude CLI: {exc}") from exc
+            prompt = self._flatten(messages)
+        else:
+            prompt = messages[-1]["content"] if messages else ""
+
+        try:
+            yield from session.turn(prompt, timeout_s=_CLI_TIMEOUT_S)
+        except Exception:
+            # A failed turn leaves stdout framing in an unknown state — this
+            # process is never reused, warm or not.
+            _cli_session_pool.drop(pool_key)
+            session.close()
+            raise
+        else:
+            _cli_session_pool.put(pool_key, session)
 
 
 @register_llm("codex_local")
@@ -482,7 +784,8 @@ class CodexLocalProvider(_LocalCliProvider):
     def _find_binary(self) -> str | None:
         return find_codex_binary()
 
-    def stream(self, system, messages, max_tokens=4096, temperature=0.2) -> Iterator[str]:
+    def stream(self, system, messages, max_tokens=4096, temperature=0.2,
+              conversation_id: str = "") -> Iterator[str]:
         # codex exec has no usable token-streaming output mode here (see
         # _run_codex_exec) — the whole reply lands as one chunk once the
         # process exits, same as the old bridge's non-streaming codex path.
@@ -560,7 +863,8 @@ class MockProvider(LLMProvider):
     def probe(self) -> str:
         return "ok (mock provider — offline, no external calls)"
 
-    def complete(self, system, messages, max_tokens=4096, temperature=0.2) -> str:
+    def complete(self, system, messages, max_tokens=4096, temperature=0.2,
+                conversation_id: str = "") -> str:
         user_text = messages[-1]["content"] if messages else ""
         if "TASK:plan" in system:
             files = []

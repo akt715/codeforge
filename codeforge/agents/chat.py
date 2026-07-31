@@ -657,7 +657,8 @@ class ConversationManager:
         repo_id, messages = self._prepare(conversation_id, text, repo_id)
         self._progress(conversation_id, "asking the model…", kind="model")
         system = self._system_prompt()
-        reply = self.llm.complete(system, messages, max_tokens=4000)
+        reply = self.llm.complete(system, messages, max_tokens=4000,
+                                  conversation_id=conversation_id)
         reply = self._maybe_run_tool(conversation_id, repo_id, messages, reply, system)
         self._save(conversation_id, "assistant", reply)
         return {"conversation_id": conversation_id, "reply": reply}
@@ -689,7 +690,8 @@ class ConversationManager:
             chunks: list[str] = []
             pending = ""
             is_tool_call: bool | None = None
-            for chunk in self.llm.stream(system, messages, max_tokens=4000):
+            for chunk in self.llm.stream(system, messages, max_tokens=4000,
+                                         conversation_id=conversation_id):
                 chunks.append(chunk)
                 if is_tool_call is None:
                     pending += chunk
@@ -737,7 +739,8 @@ class ConversationManager:
             messages = messages[:-1] + [
                 {"role": "user", "content": messages[-1]["content"]
                  + " Do not request another tool."}]
-            final = self.llm.complete(system, messages, max_tokens=4000)
+            final = self.llm.complete(system, messages, max_tokens=4000,
+                                      conversation_id=conversation_id)
             reply = (final if self._parse_tool_call(final) is None else
                      "I hit the per-turn tool limit before I could summarize — "
                      "the last action did run. Ask me to continue if anything "
@@ -885,7 +888,8 @@ class ConversationManager:
                 {"role": "user", "content": f"TOOL RESULT:\n{result[:8000]}\n\n{demand}"},
             ]
             self._progress(conversation_id, "asking the model…", kind="model")
-            reply = self.llm.complete(system, messages, max_tokens=4000)
+            reply = self.llm.complete(system, messages, max_tokens=4000,
+                                      conversation_id=conversation_id)
         if self._parse_tool_call(reply) is not None:
             # Still asking for tools after the budget: never leak protocol
             # JSON into the chat.

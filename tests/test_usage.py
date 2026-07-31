@@ -19,7 +19,8 @@ class EchoLLM:
     name = "echo"
     model = "claude-sonnet-5"
 
-    def complete(self, system, messages, max_tokens=4096, temperature=0.2):
+    def complete(self, system, messages, max_tokens=4096, temperature=0.2,
+                conversation_id: str = ""):
         return "four".ljust(400)     # ~100 estimated completion tokens
 
 

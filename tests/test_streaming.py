@@ -21,10 +21,12 @@ class _FailingStream(LLMProvider):
     name = "boom"
     model = "boom-model"
 
-    def complete(self, system, messages, max_tokens=4096, temperature=0.2) -> str:
+    def complete(self, system, messages, max_tokens=4096, temperature=0.2,
+                conversation_id: str = "") -> str:
         return "unused"
 
-    def stream(self, system, messages, max_tokens=4096, temperature=0.2):
+    def stream(self, system, messages, max_tokens=4096, temperature=0.2,
+              conversation_id: str = ""):
         yield "partial "
         raise LLMError("connection dropped")
 
@@ -74,10 +76,12 @@ def test_cli_provider_mixed_prose_and_tool_json_is_recovered_not_leaked(containe
         def __init__(self):
             self.turn = 0
 
-        def complete(self, system, messages, max_tokens=4096, temperature=0.2):
+        def complete(self, system, messages, max_tokens=4096, temperature=0.2,
+                    conversation_id: str = ""):
             return "unused"
 
-        def stream(self, system, messages, max_tokens=4096, temperature=0.2):
+        def stream(self, system, messages, max_tokens=4096, temperature=0.2,
+                  conversation_id: str = ""):
             self.turn += 1
             if self.turn == 1:    # prose + protocol JSON mixed in one turn
                 yield "I'll pull up your boards first."

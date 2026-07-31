@@ -26,6 +26,7 @@ from codeforge.config import (BACKEND_CHOICES, EDITABLE_BACKEND_FIELDS,
                               SECRET_FIELDS, Settings, load_overrides, load_settings,
                               save_overrides)
 from codeforge.context_configs import ContextConfigService
+from codeforge.crawl.service import CrawlService
 from codeforge.db import Database
 from codeforge.events import EventBus
 from codeforge.flows.engine import FlowRunner, FlowServices
@@ -163,6 +164,11 @@ class Container:
                                           self.vectors, self.embedder,
                                           reranker=self.reranker,
                                           settings=self.settings)
+        # Website crawling. Holds the knowledge service rather than a scope: a
+        # source decides which scope its pages land in, so one crawler serves
+        # personal bookmarks and an org-wide docs site without either being able
+        # to see the other's pages.
+        self.crawls = CrawlService(self.db, self.knowledge, bus=self.bus)
         self.context_configs = ContextConfigService(self.storage.store("context_configs"))
         self.context_aggregator = ContextAggregator(self.retriever, self.knowledge)
         self.resolver = ReferenceResolver(
