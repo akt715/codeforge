@@ -41,8 +41,18 @@ and `busy_timeout=5000` (db.py). On top of that:
    surfacing after its lease was reclaimed cannot mark work that another worker
    has since redone.
 6. **Writers serialise, they do not fail.** Under contention SQLite returns
-   SQLITE_BUSY; `busy_timeout=5000` turns that into a wait. With WAL, readers
+   SQLITE_BUSY; `busy_timeout=5000` turns that into a wait, and `Database`
+   retries the handful of writes that still lose after it. With WAL, readers
    (counters, UI polling) never block writers at all.
+
+   The one way that guarantee can be broken is a *stale snapshot* rather than a
+   busy one: a connection left inside an open transaction reads at a snapshot
+   that other writers then move past, and its next write is refused with
+   SQLITE_BUSY_SNAPSHOT immediately, without the busy handler being consulted at
+   all — so no timeout and no retry can rescue it. Nothing in this module opens
+   a multi-statement transaction, and `Database.execute` rolls back on failure so
+   none is ever left open by accident; both halves of that are what keep this
+   point true. `codeforge.db.Database._write` carries the full argument.
 
 Under heavy fan-out the single-writer bottleneck is real: this design is good
 for a handful of worker threads/processes per DB, not for a hundred. When that

@@ -1,0 +1,457 @@
+2026-08-02 15:35:23,986 INFO    codeforge.vector.hybrid: hybrid vector store: dense=sqlite-vec ANN lexical=fts5 bm25
+INFO:     Started server process [6038]
+INFO:     Waiting for application startup.
+2026-08-02 15:35:24,114 INFO    codeforge.flows.scheduler: flow scheduler ticking every 30s
+INFO:     Application startup complete.
+INFO:     Uvicorn running on http://127.0.0.1:8100 (Press CTRL+C to quit)
+INFO:     127.0.0.1:50224 - "GET /api/health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50228 - "POST /knowledge HTTP/1.1" 201 Created
+2026-08-02 15:35:36,624 INFO    httpx: HTTP Request: GET https://beam.apache.org/robots.txt "HTTP/1.1 200 OK"
+2026-08-02 15:35:36,634 INFO    httpx: HTTP Request: GET https://beam.apache.org/sitemap.xml "HTTP/1.1 200 OK"
+2026-08-02 15:35:36,657 INFO    codeforge.crawl.crawler: job d7a838054427 hit max_pages=90; 138 queued URL(s) skipped
+INFO:     127.0.0.1:50230 - "POST /knowledge/crawl HTTP/1.1" 202 Accepted
+2026-08-02 15:35:36,674 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:36,723 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/sdks/yaml-providers/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:36,745 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/sdks/python-streaming/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:36,767 INFO    codeforge.crawl.crawler: job d7a838054427 hit max_pages=90; 1 queued URL(s) skipped
+2026-08-02 15:35:36,769 INFO    codeforge.crawl.crawler: job d7a838054427 hit max_pages=90; 2 queued URL(s) skipped
+2026-08-02 15:35:36,777 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/io/built-in/hcatalog/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:37,006 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/sdks/yaml-schema/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:37,084 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/io/built-in/iceberg/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:37,173 INFO    codeforge.crawl.crawler: job d7a838054427 hit max_pages=90; 2 queued URL(s) skipped
+2026-08-02 15:35:37,184 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/sdks/yaml-testing/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:37,402 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/runners/nemo/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:37,498 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/sdks/yaml-udf/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:37,584 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/io/built-in/parquet/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:37,747 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/io/developing-io-java/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:37,787 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/sdks/python-sdk-image-build/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:37,842 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/runners/samza/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:37,931 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/ml/about-ml/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:38,171 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/io/developing-io-python/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:38,545 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/runners/capability-matrix/additional-common-features-not-yet-part-of-the-beam-model/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:38,627 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/io/built-in/singlestore/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:38,658 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/patterns/ai-platform/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:38,777 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/io/built-in/snowflake/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:38,973 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/ml/anomaly-detection/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:39,480 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/runners/spark/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:39,664 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/runners/capability-matrix/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:39,906 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/transforms/java/aggregation/approximatequantiles/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:40,018 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/sdks/python/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:40,205 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/runners/flink/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:40,482 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/io/built-in/hadoop/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:40,653 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/sdks/java-thirdparty/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:40,834 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/extensions/windowing-and-triggering/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:40,895 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/glossary/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:40,975 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/calcite/aggregate-functions/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:41,083 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/sdks/scala/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:41,111 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/calcite/data-types/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:41,135 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/sdks/typescript/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:41,159 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/calcite/lexical-structure/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:41,213 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/sdks/yaml/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:41,356 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/calcite/overview/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:41,371 INFO    codeforge.crawl.crawler: job d7a838054427 hit max_pages=90; 3 queued URL(s) skipped
+2026-08-02 15:35:41,542 INFO    httpx: HTTP Request: POST http://localhost:11434/api/embed "HTTP/1.1 200 OK"
+2026-08-02 15:35:41,747 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/sdks/yaml-combine/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:42,499 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/sdks/yaml-errors/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:42,534 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/sdks/go/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:42,639 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/sdks/yaml-inline-python/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:42,666 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/sdks/java/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:42,727 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/sdks/yaml-join/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:42,787 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/sdks/java-extensions/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:42,852 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/extensions/joins/ "HTTP/1.1 200 OK"
+INFO:     127.0.0.1:50245 - "GET /knowledge/jobs/d7a838054427 HTTP/1.1" 200 OK
+2026-08-02 15:35:42,897 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/transforms/python/aggregation/approximatequantiles/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:42,959 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/extensions/set/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:42,982 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/transforms/java/aggregation/approximateunique/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:43,028 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/transforms/python/aggregation/approximateunique/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:43,063 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/extensions/user-defined-functions/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:43,084 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/ml/side-input-updates/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:43,219 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/calcite/query-syntax/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:43,367 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/overview/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:43,723 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/shell/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:43,724 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/calcite/scalar-functions/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:43,774 INFO    codeforge.crawl.crawler: job d7a838054427 hit max_pages=90; 1 queued URL(s) skipped
+2026-08-02 15:35:43,950 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/walkthrough/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:44,051 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/zetasql/aggregate-functions/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:44,127 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/zetasql/conditional-expressions/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:44,171 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/zetasql/conversion-rules/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:44,211 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/zetasql/data-types/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:44,381 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/zetasql/syntax/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:44,420 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/zetasql/lexical/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:44,608 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/zetasql/math-functions/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:44,679 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/programming-guide/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:45,051 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/zetasql/operators/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:45,514 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/dataframes/overview/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:45,800 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/zetasql/string-functions/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:45,828 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/zetasql/overview/ "HTTP/1.1 200 OK"
+INFO:     127.0.0.1:50248 - "GET /knowledge/jobs/d7a838054427 HTTP/1.1" 200 OK
+2026-08-02 15:35:45,996 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/patterns/bqml/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:46,067 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/zetasql/query-syntax/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:46,161 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/patterns/bigqueryio/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:46,271 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/basics/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:46,326 INFO    codeforge.crawl.crawler: job d7a838054427 hit max_pages=90; 1 queued URL(s) skipped
+2026-08-02 15:35:46,336 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/runners/capability-matrix/bounded-splittable-dofn-support-status/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:46,609 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/transforms/python/aggregation/cogroupbykey/ "HTTP/1.1 200 OK"
+INFO:     127.0.0.1:50250 - "GET /knowledge/jobs/d7a838054427 HTTP/1.1" 200 OK
+2026-08-02 15:35:51,077 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/ddl/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:51,242 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/extensions/create-external-table/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:51,747 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/transforms/java/aggregation/count/ "HTTP/1.1 200 OK"
+INFO:     127.0.0.1:50252 - "GET /knowledge/jobs/d7a838054427 HTTP/1.1" 200 OK
+2026-08-02 15:35:52,179 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/transforms/java/aggregation/batchelements/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:52,239 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/transforms/python/aggregation/batchelements/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:52,267 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/patterns/shared-class/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:52,367 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/io/built-in/cdap/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:52,423 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/transforms/java/aggregation/combine/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:52,627 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/runners/dataflow/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:52,719 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/transforms/python/aggregation/combineglobally/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:52,861 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/transforms/java/aggregation/cogroupbykey/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:52,968 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/transforms/python/aggregation/combineperkey/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:53,017 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/transforms/python/aggregation/combinevalues/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:53,134 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/transforms/java/aggregation/combinewithcontext/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:53,196 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/transforms/python/aggregation/combinewithcontext/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:53,247 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/runtime/environments/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:53,309 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/transforms/python/aggregation/count/ "HTTP/1.1 200 OK"
+2026-08-02 15:35:53,816 INFO    codeforge.crawl.worker: pool crawl-f25ad0 finished job d7a838054427: drained (90 pages, 786 chunks, 0 returned)
+INFO:     127.0.0.1:50254 - "GET /knowledge/jobs/d7a838054427 HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50265 - "GET /api/repos HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50266 - "GET /api/crawl/sources HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50265 - "GET / HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50266 - "GET /assets/index-BVrxGk7H.js HTTP/1.1" 200 OK
+2026-08-02 15:36:54,709 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/ "HTTP/1.1 200 OK"
+INFO:     127.0.0.1:50265 - "POST /api/resolve HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50266 - "DELETE /api/knowledge/personal/81421c6c230d HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50265 - "POST /api/shares HTTP/1.1" 201 Created
+INFO:     127.0.0.1:50266 - "DELETE /api/shares/996d54f1b0d0 HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50265 - "GET /s/cfs_tT0Pdbur-FJm3zbo9twKRhpqoNzldwZCnJVZiBwMmR0 HTTP/1.1" 404 Not Found
+INFO:     127.0.0.1:50269 - "POST /api/shares HTTP/1.1" 201 Created
+INFO:     127.0.0.1:50271 - "GET /s/cfs_GeOm7DFxQ3NXi41_a8J8E8xzPYuuO5yXfHRVbwCTMSU HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50273 - "GET /s/cfs_GeOm7DFxQ3NXi41_a8J8E8xzPYuuO5yXfHRVbwCTMSU HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50276 - "GET /api/health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50277 - "GET /api/repos HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50279 - "GET /api/crawl/sources HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50277 - "GET / HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50279 - "GET /assets/index-BVrxGk7H.js HTTP/1.1" 200 OK
+2026-08-02 15:38:08,930 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/ "HTTP/1.1 200 OK"
+INFO:     127.0.0.1:50277 - "POST /api/resolve HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50279 - "DELETE /api/knowledge/personal/2ecc0d554058 HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50277 - "POST /api/shares HTTP/1.1" 201 Created
+INFO:     127.0.0.1:50279 - "GET /s/cfs_ssE9bTDBRowVahp70nH7Wm_1GmjiPS9CiyjhavmujyY HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50277 - "DELETE /api/shares/fac7dc5b310e HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50287 - "GET /api/health HTTP/1.1" 200 OK
+2026-08-02 15:39:29,377 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/ "HTTP/1.1 200 OK"
+INFO:     127.0.0.1:50354 - "POST /api/resolve HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50357 - "POST /knowledge HTTP/1.1" 201 Created
+2026-08-02 15:39:29,692 INFO    httpx: HTTP Request: GET https://beam.apache.org/robots.txt "HTTP/1.1 200 OK"
+2026-08-02 15:39:29,705 INFO    httpx: HTTP Request: GET https://beam.apache.org/sitemap.xml "HTTP/1.1 200 OK"
+2026-08-02 15:39:29,727 INFO    codeforge.crawl.crawler: job 0d9003b362cb hit max_pages=90; 138 queued URL(s) skipped
+INFO:     127.0.0.1:50359 - "POST /knowledge/crawl HTTP/1.1" 202 Accepted
+2026-08-02 15:39:29,745 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:29,801 INFO    codeforge.crawl.crawler: job 0d9003b362cb hit max_pages=90; 1 queued URL(s) skipped
+2026-08-02 15:39:29,983 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/io/built-in/hcatalog/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:29,983 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/sdks/yaml-providers/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:29,983 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/sdks/python-streaming/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:30,045 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/sdks/python-sdk-image-build/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:30,075 INFO    codeforge.crawl.crawler: job 0d9003b362cb hit max_pages=90; 2 queued URL(s) skipped
+2026-08-02 15:39:30,191 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/sdks/yaml-schema/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:30,293 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/io/built-in/iceberg/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:30,441 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/ml/about-ml/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:30,553 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/sdks/scala/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:30,593 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/sdks/typescript/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:30,982 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/runners/capability-matrix/additional-common-features-not-yet-part-of-the-beam-model/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:31,026 INFO    codeforge.crawl.crawler: job 0d9003b362cb hit max_pages=90; 1 queued URL(s) skipped
+2026-08-02 15:39:31,027 INFO    codeforge.crawl.crawler: job 0d9003b362cb hit max_pages=90; 1 queued URL(s) skipped
+2026-08-02 15:39:31,037 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/patterns/ai-platform/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:31,236 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/sdks/yaml/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:31,237 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/ml/anomaly-detection/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:31,329 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/sdks/yaml-testing/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:31,653 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/sdks/yaml-combine/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:31,831 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/runners/capability-matrix/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:31,984 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/sdks/python/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:32,116 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/transforms/java/aggregation/approximatequantiles/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:32,237 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/sdks/yaml-udf/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:32,268 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/transforms/python/aggregation/approximatequantiles/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:32,441 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/io/developing-io-java/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:32,482 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/transforms/java/aggregation/approximateunique/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:32,716 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/io/developing-io-python/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:32,781 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/transforms/python/aggregation/approximateunique/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:32,981 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/runners/flink/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:33,037 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/sdks/yaml-errors/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:33,304 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/io/built-in/hadoop/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:33,495 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/sdks/yaml-inline-python/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:33,742 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/sdks/java-thirdparty/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:33,805 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/calcite/aggregate-functions/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:33,847 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/calcite/data-types/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:33,892 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/calcite/lexical-structure/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:34,162 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/runners/nemo/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:34,269 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/io/built-in/parquet/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:34,418 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/calcite/overview/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:34,433 INFO    codeforge.crawl.crawler: job 0d9003b362cb hit max_pages=90; 3 queued URL(s) skipped
+2026-08-02 15:39:34,443 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/ml/side-input-updates/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:34,573 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/calcite/query-syntax/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:34,711 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/basics/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:34,785 INFO    codeforge.crawl.crawler: job 0d9003b362cb hit max_pages=90; 1 queued URL(s) skipped
+2026-08-02 15:39:34,787 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/sdks/yaml-join/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:35,203 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/transforms/java/aggregation/batchelements/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:35,247 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/transforms/python/aggregation/batchelements/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:35,548 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/calcite/scalar-functions/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:35,580 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/extensions/windowing-and-triggering/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:35,641 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/extensions/joins/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:35,683 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/glossary/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:35,753 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/extensions/set/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:35,815 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/extensions/user-defined-functions/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:35,895 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/runners/samza/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:37,333 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/dataframes/overview/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:37,365 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/sdks/go/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:37,502 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/overview/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:37,533 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/sdks/java/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:37,601 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/shell/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:37,718 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/io/built-in/singlestore/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:37,741 INFO    codeforge.crawl.crawler: job 0d9003b362cb hit max_pages=90; 1 queued URL(s) skipped
+2026-08-02 15:39:38,077 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/walkthrough/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:38,236 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/zetasql/aggregate-functions/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:38,333 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/zetasql/conditional-expressions/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:38,386 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/zetasql/conversion-rules/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:38,448 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/zetasql/data-types/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:38,627 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/zetasql/string-functions/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:38,806 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/io/built-in/snowflake/ "HTTP/1.1 200 OK"
+INFO:     127.0.0.1:50378 - "GET /knowledge/jobs/0d9003b362cb HTTP/1.1" 200 OK
+2026-08-02 15:39:39,097 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/patterns/bqml/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:39,809 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/runners/spark/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:39,904 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/patterns/bigqueryio/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:40,201 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/transforms/python/aggregation/cogroupbykey/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:40,361 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/zetasql/syntax/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:40,401 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/transforms/java/aggregation/combine/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:40,455 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/zetasql/lexical/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:40,520 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/transforms/python/aggregation/combineglobally/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:40,683 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/zetasql/math-functions/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:40,721 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/transforms/python/aggregation/combineperkey/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:40,753 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/zetasql/operators/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:40,797 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/transforms/python/aggregation/combinevalues/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:40,927 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/zetasql/overview/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:41,236 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/transforms/java/aggregation/combinewithcontext/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:41,312 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/sdks/java-extensions/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:41,352 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/runners/capability-matrix/bounded-splittable-dofn-support-status/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:41,420 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/programming-guide/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:41,998 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/transforms/python/aggregation/combinewithcontext/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:42,161 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/patterns/shared-class/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:42,168 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/zetasql/query-syntax/ "HTTP/1.1 200 OK"
+INFO:     127.0.0.1:50408 - "GET /knowledge/jobs/0d9003b362cb HTTP/1.1" 200 OK
+2026-08-02 15:39:42,363 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/runtime/environments/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:42,543 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/io/built-in/cdap/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:42,720 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/transforms/java/aggregation/count/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:43,076 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/runners/dataflow/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:43,076 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/transforms/python/aggregation/count/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:43,603 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/transforms/java/aggregation/cogroupbykey/ "HTTP/1.1 200 OK"
+INFO:     127.0.0.1:50410 - "GET /knowledge/jobs/0d9003b362cb HTTP/1.1" 200 OK
+2026-08-02 15:39:48,274 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/ddl/ "HTTP/1.1 200 OK"
+INFO:     127.0.0.1:50412 - "GET /knowledge/jobs/0d9003b362cb HTTP/1.1" 200 OK
+2026-08-02 15:39:48,446 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/extensions/create-external-table/ "HTTP/1.1 200 OK"
+2026-08-02 15:39:49,200 INFO    codeforge.crawl.worker: pool crawl-8faf9c finished job 0d9003b362cb: drained (90 pages, 787 chunks, 0 returned)
+INFO:     127.0.0.1:50414 - "GET /knowledge/jobs/0d9003b362cb HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50416 - "POST /api/shares HTTP/1.1" 201 Created
+INFO:     127.0.0.1:50418 - "POST /api/public/share/cfs_mYD5C5Jtr6w-jm-3To-xgBKguN5xvaCBdHjJxSObBd4/message HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50428 - "POST /api/public/share/cfs_mYD5C5Jtr6w-jm-3To-xgBKguN5xvaCBdHjJxSObBd4/message HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50448 - "POST /api/public/share/cfs_mYD5C5Jtr6w-jm-3To-xgBKguN5xvaCBdHjJxSObBd4/message HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50485 - "POST /api/conversations HTTP/1.1" 201 Created
+2026-08-02 15:40:51,835 INFO    httpx: HTTP Request: POST http://localhost:11434/api/embed "HTTP/1.1 200 OK"
+INFO:     127.0.0.1:50486 - "POST /api/conversations/28b75f4baa53/messages HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50509 - "POST /api/conversations HTTP/1.1" 201 Created
+2026-08-02 15:40:57,793 INFO    httpx: HTTP Request: POST http://localhost:11434/api/embed "HTTP/1.1 200 OK"
+INFO:     127.0.0.1:50510 - "POST /api/conversations/01a1f31011f6/messages HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50527 - "POST /api/conversations HTTP/1.1" 201 Created
+2026-08-02 15:41:03,555 INFO    httpx: HTTP Request: POST http://localhost:11434/api/embed "HTTP/1.1 200 OK"
+INFO:     127.0.0.1:50528 - "POST /api/conversations/e67b2e01467b/messages HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50553 - "POST /api/conversations HTTP/1.1" 201 Created
+2026-08-02 15:41:57,235 INFO    httpx: HTTP Request: POST http://localhost:11434/api/embed "HTTP/1.1 200 OK"
+INFO:     127.0.0.1:50554 - "POST /api/conversations/729ba2aeb5d5/messages HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50571 - "POST /api/conversations HTTP/1.1" 201 Created
+2026-08-02 15:42:04,999 INFO    httpx: HTTP Request: POST http://localhost:11434/api/embed "HTTP/1.1 200 OK"
+INFO:     127.0.0.1:50572 - "POST /api/conversations/7426c8ec029b/messages HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50603 - "POST /api/conversations HTTP/1.1" 201 Created
+2026-08-02 15:42:08,740 INFO    httpx: HTTP Request: POST http://localhost:11434/api/embed "HTTP/1.1 200 OK"
+INFO:     127.0.0.1:50604 - "POST /api/conversations/dbfaee05960d/messages HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50626 - "GET /api/repos HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50627 - "GET /api/crawl/sources HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50626 - "GET / HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50627 - "GET /assets/index-BVrxGk7H.js HTTP/1.1" 200 OK
+2026-08-02 15:43:24,020 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/ "HTTP/1.1 200 OK"
+INFO:     127.0.0.1:50626 - "POST /api/resolve HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50627 - "DELETE /api/knowledge/personal/78589d3d53ee HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50626 - "POST /api/shares HTTP/1.1" 201 Created
+INFO:     127.0.0.1:50627 - "GET /s/cfs_UxXB9Fk5ODQCV-9N3F7qUEW0WltQKPuLhEq0czIj2P4 HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50626 - "DELETE /api/shares/cfff5f85f373 HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50629 - "GET /api/crawl/sources HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50630 - "GET /api/knowledge/personal HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50629 - "GET /api/shares HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50638 - "GET / HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50638 - "GET /assets/index-BVrxGk7H.js HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50639 - "GET /assets/index-CYvcptmz.css HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50638 - "GET /assets/inter-latin-wght-normal-Dx4kXJAl.woff2 HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50643 - "GET /api/branding HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50639 - "GET /api/settings HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50641 - "GET /api/flows HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50639 - "GET /favicon.ico HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50638 - "GET /api/attention HTTP/1.1" 200 OK
+2026-08-02 15:43:33,356 INFO    httpx: HTTP Request: GET http://localhost:3998 "HTTP/1.1 200 OK"
+INFO:     127.0.0.1:50640 - "GET /api/connectors HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50643 - "GET /api/repos HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50642 - "GET /api/org/overview HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50643 - "GET /api/knowledge/personal HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50642 - "GET /knowledge?kb_scope=personal&limit=200 HTTP/1.1" 200 OK
+2026-08-02 15:43:35,373 INFO    httpx: HTTP Request: GET http://localhost:3998 "HTTP/1.1 200 OK"
+INFO:     127.0.0.1:50640 - "GET /api/connectors HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50640 - "GET /api/attention HTTP/1.1" 200 OK
+2026-08-02 15:43:46,276 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/ "HTTP/1.1 200 OK"
+INFO:     127.0.0.1:50649 - "POST /api/resolve HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50649 - "GET /api/knowledge/personal HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50649 - "GET /api/attention HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50651 - "POST /api/shares HTTP/1.1" 201 Created
+INFO:     127.0.0.1:50652 - "GET /api/attention HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50652 - "GET /s/cfs_Jq62qUex6PwDIorBwPs5ALz13CpYrclRjSHcQ8W93Oc HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50652 - "POST /api/public/share/cfs_Jq62qUex6PwDIorBwPs5ALz13CpYrclRjSHcQ8W93Oc/message HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50664 - "POST /api/conversations HTTP/1.1" 201 Created
+2026-08-02 15:44:10,802 INFO    httpx: HTTP Request: POST http://localhost:11434/api/embed "HTTP/1.1 200 OK"
+INFO:     127.0.0.1:50665 - "POST /api/conversations/4f06c1c6e74b/messages HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50686 - "GET /api/branding HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50682 - "GET /api/settings HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50684 - "GET /api/flows HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50687 - "GET /api/attention HTTP/1.1" 200 OK
+2026-08-02 15:44:19,842 INFO    httpx: HTTP Request: GET http://localhost:3998 "HTTP/1.1 200 OK"
+INFO:     127.0.0.1:50683 - "GET /api/connectors HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50686 - "GET /api/repos HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50685 - "GET /api/org/overview HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50685 - "GET /knowledge?kb_scope=personal&limit=200 HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50686 - "GET /api/knowledge/personal HTTP/1.1" 200 OK
+2026-08-02 15:44:22,651 INFO    httpx: HTTP Request: GET http://localhost:3998 "HTTP/1.1 200 OK"
+INFO:     127.0.0.1:50683 - "GET /api/connectors HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50691 - "GET /api/attention HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50692 - "GET /api/attention HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50692 - "POST /knowledge HTTP/1.1" 201 Created
+2026-08-02 15:44:38,144 INFO    httpx: HTTP Request: GET https://beam.apache.org/robots.txt "HTTP/1.1 200 OK"
+2026-08-02 15:44:38,164 INFO    httpx: HTTP Request: GET https://beam.apache.org/sitemap.xml "HTTP/1.1 200 OK"
+2026-08-02 15:44:38,197 INFO    codeforge.crawl.crawler: job 73f5d5eb7c67 hit max_pages=90; 138 queued URL(s) skipped
+2026-08-02 15:44:38,219 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/ "HTTP/1.1 200 OK"
+INFO:     127.0.0.1:50692 - "POST /knowledge/crawl HTTP/1.1" 202 Accepted
+2026-08-02 15:44:38,266 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/sdks/python-streaming/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:38,266 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/io/built-in/hcatalog/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:38,266 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/sdks/yaml-providers/ "HTTP/1.1 200 OK"
+INFO:     127.0.0.1:50692 - "GET /knowledge/jobs/73f5d5eb7c67/stream HTTP/1.1" 200 OK
+2026-08-02 15:44:38,317 INFO    codeforge.crawl.crawler: job 73f5d5eb7c67 hit max_pages=90; 3 queued URL(s) skipped
+2026-08-02 15:44:38,501 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/io/built-in/iceberg/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:38,682 INFO    codeforge.crawl.crawler: job 73f5d5eb7c67 hit max_pages=90; 2 queued URL(s) skipped
+2026-08-02 15:44:38,684 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/sdks/python-sdk-image-build/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:38,809 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/sdks/scala/ "HTTP/1.1 200 OK"
+INFO:     127.0.0.1:50697 - "GET /api/crawl/sources HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50698 - "GET /api/crawl/jobs/73f5d5eb7c67 HTTP/1.1" 200 OK
+2026-08-02 15:44:39,054 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/runners/nemo/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:39,141 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/io/built-in/parquet/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:39,226 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/runners/samza/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:39,339 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/io/built-in/singlestore/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:39,481 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/io/built-in/snowflake/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:39,596 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/ml/about-ml/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:40,112 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/runners/spark/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:40,147 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/sdks/typescript/ "HTTP/1.1 200 OK"
+INFO:     127.0.0.1:50697 - "GET /api/crawl/jobs/73f5d5eb7c67 HTTP/1.1" 200 OK
+2026-08-02 15:44:40,773 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/runners/capability-matrix/additional-common-features-not-yet-part-of-the-beam-model/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:40,884 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/sdks/yaml-schema/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:40,933 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/patterns/ai-platform/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:41,000 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/sdks/yaml-testing/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:41,176 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/ml/anomaly-detection/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:41,515 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/runners/capability-matrix/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:41,674 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/sdks/python/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:41,797 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/sdks/yaml-udf/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:41,944 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/transforms/java/aggregation/approximatequantiles/ "HTTP/1.1 200 OK"
+INFO:     127.0.0.1:50697 - "GET /api/crawl/jobs/73f5d5eb7c67 HTTP/1.1" 200 OK
+2026-08-02 15:44:42,174 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/io/developing-io-java/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:42,426 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/io/developing-io-python/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:42,469 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/sdks/java-thirdparty/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:42,768 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/calcite/aggregate-functions/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:42,780 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/runners/flink/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:42,820 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/calcite/data-types/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:43,089 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/io/built-in/hadoop/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:43,160 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/transforms/python/aggregation/approximatequantiles/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:43,160 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/calcite/lexical-structure/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:43,376 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/extensions/windowing-and-triggering/ "HTTP/1.1 200 OK"
+INFO:     127.0.0.1:50697 - "GET /api/crawl/jobs/73f5d5eb7c67 HTTP/1.1" 200 OK
+2026-08-02 15:44:43,600 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/calcite/overview/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:43,636 INFO    codeforge.crawl.crawler: job 73f5d5eb7c67 hit max_pages=90; 3 queued URL(s) skipped
+2026-08-02 15:44:43,648 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/glossary/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:43,768 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/calcite/query-syntax/ "HTTP/1.1 200 OK"
+INFO:     127.0.0.1:50699 - "GET /api/attention HTTP/1.1" 200 OK
+2026-08-02 15:44:44,513 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/sdks/go/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:44,550 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/transforms/java/aggregation/approximateunique/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:44,595 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/transforms/python/aggregation/approximateunique/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:44,622 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/sdks/java/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:44,646 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/ml/side-input-updates/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:44,704 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/sdks/java-extensions/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:44,812 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/basics/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:44,887 INFO    codeforge.crawl.crawler: job 73f5d5eb7c67 hit max_pages=90; 1 queued URL(s) skipped
+2026-08-02 15:44:44,891 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/programming-guide/ "HTTP/1.1 200 OK"
+INFO:     127.0.0.1:50697 - "GET /api/crawl/jobs/73f5d5eb7c67 HTTP/1.1" 200 OK
+2026-08-02 15:44:45,661 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/sdks/yaml/ "HTTP/1.1 200 OK"
+INFO:     127.0.0.1:50697 - "GET /api/crawl/jobs/73f5d5eb7c67 HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50697 - "GET /api/crawl/jobs/73f5d5eb7c67 HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50697 - "GET /api/crawl/jobs/73f5d5eb7c67 HTTP/1.1" 200 OK
+2026-08-02 15:44:50,134 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/transforms/java/aggregation/batchelements/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:50,174 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/ddl/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:50,225 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/transforms/python/aggregation/batchelements/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:50,412 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/extensions/create-external-table/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:51,169 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/sdks/yaml-combine/ "HTTP/1.1 200 OK"
+INFO:     127.0.0.1:50697 - "GET /api/crawl/jobs/73f5d5eb7c67 HTTP/1.1" 200 OK
+2026-08-02 15:44:51,305 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/sdks/yaml-errors/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:51,370 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/extensions/joins/ "HTTP/1.1 200 OK"
+INFO:     127.0.0.1:50700 - "GET /api/repos HTTP/1.1" 200 OK
+2026-08-02 15:44:51,753 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/extensions/set/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:51,777 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/sdks/yaml-inline-python/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:51,792 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/calcite/scalar-functions/ "HTTP/1.1 200 OK"
+INFO:     127.0.0.1:50700 - "GET /api/attention HTTP/1.1" 200 OK
+2026-08-02 15:44:51,825 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/extensions/user-defined-functions/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:52,032 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/dataframes/overview/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:52,505 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/zetasql/conversion-rules/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:52,607 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/sdks/yaml-join/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:52,660 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/zetasql/data-types/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:52,758 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/zetasql/string-functions/ "HTTP/1.1 200 OK"
+INFO:     127.0.0.1:50697 - "GET /api/crawl/jobs/73f5d5eb7c67 HTTP/1.1" 200 OK
+2026-08-02 15:44:52,964 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/zetasql/syntax/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:53,010 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/zetasql/lexical/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:53,180 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/patterns/bqml/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:53,338 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/zetasql/math-functions/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:53,378 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/zetasql/operators/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:53,554 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/zetasql/overview/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:53,642 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/patterns/bigqueryio/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:53,705 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/zetasql/query-syntax/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:53,742 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/runners/capability-matrix/bounded-splittable-dofn-support-status/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:54,046 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/transforms/python/aggregation/cogroupbykey/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:54,218 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/overview/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:54,246 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/patterns/shared-class/ "HTTP/1.1 200 OK"
+INFO:     127.0.0.1:50697 - "GET /api/crawl/jobs/73f5d5eb7c67 HTTP/1.1" 200 OK
+2026-08-02 15:44:54,327 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/shell/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:54,347 INFO    codeforge.crawl.crawler: job 73f5d5eb7c67 hit max_pages=90; 1 queued URL(s) skipped
+2026-08-02 15:44:54,355 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/transforms/java/aggregation/combine/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:54,597 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/transforms/python/aggregation/combineglobally/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:54,613 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/walkthrough/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:54,747 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/transforms/java/aggregation/count/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:54,798 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/transforms/python/aggregation/count/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:54,836 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/transforms/python/aggregation/combineperkey/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:54,888 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/transforms/python/aggregation/combinevalues/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:55,003 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/zetasql/aggregate-functions/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:55,090 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/transforms/java/aggregation/combinewithcontext/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:55,160 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/dsls/sql/zetasql/conditional-expressions/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:55,207 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/transforms/python/aggregation/combinewithcontext/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:55,277 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/runtime/environments/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:55,646 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/io/built-in/cdap/ "HTTP/1.1 200 OK"
+INFO:     127.0.0.1:50697 - "GET /api/crawl/jobs/73f5d5eb7c67 HTTP/1.1" 200 OK
+2026-08-02 15:44:55,949 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/runners/dataflow/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:56,106 INFO    httpx: HTTP Request: GET https://beam.apache.org/documentation/transforms/java/aggregation/cogroupbykey/ "HTTP/1.1 200 OK"
+2026-08-02 15:44:56,221 INFO    codeforge.crawl.worker: pool crawl-929418 finished job 73f5d5eb7c67: drained (90 pages, 785 chunks, 0 returned)
+INFO:     127.0.0.1:50692 - "GET /knowledge?kb_scope=personal&limit=200 HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50700 - "GET /api/knowledge/personal HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50697 - "GET /api/crawl/jobs/73f5d5eb7c67 HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50702 - "GET /api/crawl/sources/e77e7fd5c844/pages?limit=1000 HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50700 - "GET /api/attention HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50703 - "GET /api/attention HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50703 - "GET /s/cfs_Jq62qUex6PwDIorBwPs5ALz13CpYrclRjSHcQ8W93Oc HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50703 - "POST /api/public/share/cfs_Jq62qUex6PwDIorBwPs5ALz13CpYrclRjSHcQ8W93Oc/message HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50724 - "POST /api/conversations HTTP/1.1" 201 Created
+2026-08-02 15:45:26,020 INFO    httpx: HTTP Request: POST http://localhost:11434/api/embed "HTTP/1.1 200 OK"
+INFO:     127.0.0.1:50725 - "POST /api/conversations/8f91deecaabc/messages HTTP/1.1" 200 OK

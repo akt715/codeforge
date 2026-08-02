@@ -43,7 +43,7 @@ import sqlite3
 import struct
 import threading
 
-from codeforge.db import Database
+from codeforge.db import Database, is_contention_error
 from codeforge.vector.base import (VectorHit, VectorStore,
                                    normalize_upsert_items, parse_metadata_json,
                                    register_vector_store)
@@ -55,6 +55,31 @@ RRF_K = 60          # the canonical constant; larger = flatter rank weighting
 CANDIDATE_MULTIPLIER = 5    # over-fetch depth per leg before fusing
 MIN_CANDIDATES = 30
 MAX_INDEXED_CHARS = 8000    # cap on stored/indexed text per chunk
+
+
+def _rollback(conn: sqlite3.Connection) -> None:
+    """Drop the implicit transaction a failed write left open.
+
+    The write paths below drive the connection directly rather than going
+    through `Database.execute`, because FTS5 has no upsert and the vec0 table is
+    a separate index — both need two statements to land as one unit. That means
+    they also own what `Database._write` does for everyone else: Python's
+    `sqlite3` BEGINs before any DML, so a statement that raises leaves this
+    thread's *cached* connection inside an open transaction. Every later read on
+    it then pins a stale snapshot and every later write fails instantly with
+    SQLITE_BUSY_SNAPSHOT — surfaced as "database is locked", and raised without
+    consulting the busy handler, because waiting cannot refresh a snapshot. See
+    `codeforge.db.Database._write` for the full argument.
+
+    It matters most in the handlers that *log and carry on*: those turn one
+    transient lock into a connection that is broken for the rest of the process,
+    and (here) into an ANN index that stays switched off until a restart.
+    """
+    try:
+        conn.rollback()
+    except sqlite3.Error:                   # pragma: no cover
+        pass                                # nothing was open
+
 
 BASE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS embeddings (
@@ -354,6 +379,7 @@ class SqliteHybridVectorStore(VectorStore):
             self._vec_dim = dim
             return True
         except sqlite3.OperationalError as exc:
+            _rollback(conn)
             # Almost always a dimension mismatch: the index was built for a
             # different embedding model. Loud, actionable, and non-fatal —
             # brute force still returns correct results.
@@ -382,13 +408,22 @@ class SqliteHybridVectorStore(VectorStore):
         node_ids = [r[0] for r in rows]
         if self.fts_enabled:
             conn = self.db.conn()
-            # FTS5 has no upsert: delete then insert.
-            conn.executemany("DELETE FROM embeddings_fts WHERE node_id=?",
-                             [(nid,) for nid in node_ids])
-            conn.executemany(
-                "INSERT INTO embeddings_fts (node_id, repo_id, text) VALUES (?,?,?)",
-                [(r[0], r[1], r[2]) for r in rows])
-            conn.commit()
+            try:
+                # FTS5 has no upsert: delete then insert.
+                conn.executemany("DELETE FROM embeddings_fts WHERE node_id=?",
+                                 [(nid,) for nid in node_ids])
+                conn.executemany(
+                    "INSERT INTO embeddings_fts (node_id, repo_id, text) VALUES (?,?,?)",
+                    [(r[0], r[1], r[2]) for r in rows])
+                conn.commit()
+            except sqlite3.OperationalError:
+                # Re-raised, not swallowed: the chunk is in `embeddings` but not
+                # in the BM25 index, and a caller told "indexed" would never
+                # come back to fix it. The rollback is still required — without
+                # it the caller's own error handling writes on a connection that
+                # can no longer commit anything.
+                _rollback(conn)
+                raise
 
         dim = len(normalized[0][2])
         if self._ensure_vec_table(dim):
@@ -402,9 +437,24 @@ class SqliteHybridVectorStore(VectorStore):
                      for nid, _t, vec, _m in normalized if len(vec) == dim])
                 conn.commit()
             except sqlite3.OperationalError as exc:
-                log.warning("vec0 write failed (%s); dense leg falls back to brute force", exc)
-                self.vec_enabled = False
-                self.status["dense"] = "brute-force cosine"
+                _rollback(conn)
+                if is_contention_error(exc):
+                    # A lost race for SQLite's single writer says nothing about
+                    # whether the ANN index *works*, so it must not switch it
+                    # off: `vec_enabled=False` is process-wide and sticky, and
+                    # one busy moment during a crawl would silently downgrade
+                    # every later query to brute force until a restart. These
+                    # chunks are still in `embeddings` — searchable by the exact
+                    # scan and by BM25 — and `reindex_vectors` puts them back in
+                    # the ANN index. Losing a few rows from an index is the
+                    # small failure; losing the index is the large one.
+                    log.warning("vec0 write lost the write lock (%s); %d chunk(s) are "
+                                "not ANN-indexed until the next reindex", exc, len(node_ids))
+                else:
+                    log.warning("vec0 write failed (%s); dense leg falls back to brute force",
+                                exc)
+                    self.vec_enabled = False
+                    self.status["dense"] = "brute-force cosine"
 
     # ---- reads ------------------------------------------------------------
     def query(self, repo_id: str, vector: list[float], k: int = 10) -> list[VectorHit]:
@@ -563,12 +613,13 @@ class SqliteHybridVectorStore(VectorStore):
                 f"DELETE FROM embeddings_fts WHERE repo_id=? AND node_id IN ({placeholders})",
                 (repo_id, *node_ids))
         if self.vec_enabled and self._vec_dim:
+            conn = self._conn()
             try:
-                conn = self._conn()
                 conn.executemany("DELETE FROM embeddings_vec WHERE node_id=?",
                                  [(nid,) for nid in node_ids])
                 conn.commit()
             except sqlite3.OperationalError as exc:
+                _rollback(conn)
                 log.warning("vec0 delete failed: %s", exc)
 
     def delete_repo(self, repo_id: str) -> None:
@@ -576,10 +627,12 @@ class SqliteHybridVectorStore(VectorStore):
         if self.fts_enabled:
             self.db.execute("DELETE FROM embeddings_fts WHERE repo_id=?", (repo_id,))
         if self.vec_enabled and self._vec_dim:
+            conn = self._conn()
             try:
-                self._conn().execute("DELETE FROM embeddings_vec WHERE repo_id=?", (repo_id,))
-                self.db.conn().commit()
+                conn.execute("DELETE FROM embeddings_vec WHERE repo_id=?", (repo_id,))
+                conn.commit()
             except sqlite3.OperationalError as exc:
+                _rollback(conn)
                 log.warning("vec0 repo delete failed: %s", exc)
 
     def delete_by_path_prefix(self, repo_id: str, node_id_prefix: str) -> None:

@@ -17,7 +17,7 @@ from fastapi import (Depends, FastAPI, File, Form, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from codeforge import __version__
 from codeforge.api import share_page
@@ -240,6 +240,61 @@ class CrawlStartBody(BaseModel):
     #: change, so "just grab 20 pages to see if this site is worth indexing"
     #: does not permanently shrink the source.
     max_pages: int = Field(0, ge=0, le=20_000)
+
+
+# --- knowledge-source platform bodies (the /knowledge surface) ---------------
+# `CrawlKnobs` above is the same policy expressed as *flat* fields, which is
+# what the older /api/crawl bodies accept. These take it as a nested `config`
+# object instead, because that is the shape `knowledge_sources.config_json`
+# actually has — a caller who reads back a source and posts it again should not
+# have to reshape it on the way in.
+
+class CrawlConfigIn(CrawlKnobs):
+    """`config` on a knowledge-source create, validated against `CrawlConfig`.
+
+    `extra="forbid"` is the whole point of declaring it: a typo'd knob
+    (`max_page`, `follow_subdomain`) silently ignored is a crawl that quietly
+    does something other than what was asked for, and the person who typed it
+    finds out an hour and 10,000 pages later. `CrawlConfig.extra` deliberately
+    round-trips unknown keys so the crawler can gain a knob without a
+    migration; that tolerance is right *inside* the system and wrong at its
+    edge, where the caller is a human who can still be told.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class KnowledgeSourceCreate(BaseModel):
+    """Register a knowledge source. Only `website` is crawlable today; the other
+    kinds are accepted as rows so a UI can list what is planned, and the crawl
+    endpoints refuse them with a reason rather than a stack trace.
+
+    `kind` and `kb_scope` are checked in the handler against `SOURCE_KINDS` and
+    `knowledge.SCOPES` rather than by a regex here: those tuples are the
+    vocabulary the rest of the platform validates against, and a pattern copied
+    into this file is a second source of truth that will eventually disagree
+    with them.
+    """
+
+    kind: str = "website"
+    name: str = ""
+    root_url: str = ""
+    kb_scope: str = "team"
+    config: CrawlConfigIn = Field(default_factory=CrawlConfigIn)
+
+
+class KnowledgeCrawlBody(BaseModel):
+    source_id: str
+    #: 0 = use the source's own `max_pages` (see `CrawlStartBody.max_pages`).
+    max_pages: int = Field(0, ge=0, le=20_000)
+
+
+class KnowledgeSyncBody(BaseModel):
+    """No `max_pages`: a sync's job is to make the index match the site, and a
+    cap silently truncating that would leave a source looking synced while a
+    section of it went stale. Use `/knowledge/crawl` for a bounded sample."""
+
+    source_id: str
 
 
 class PromptCreate(BaseModel):
@@ -1301,6 +1356,414 @@ def create_app(container: Container | None = None) -> FastAPI:
             except Exception as exc:  # noqa: BLE001 — don't 500 mid-stream
                 yield json.dumps({"type": "error", "error": str(exc)}) + "\n"
         return StreamingResponse(gen(), media_type="application/x-ndjson")
+
+    # ---------------- knowledge sources ---------------------------------------
+    # The knowledge-source platform: register a site, crawl it, watch the job,
+    # search what it produced, and delete it *including its vectors*.
+    #
+    # Why these live at `/knowledge` and not `/api/knowledge/...`. Both segments
+    # of that namespace are already taken by the knowledge-entry CRUD above:
+    # `POST /api/knowledge` creates a note (registering a second handler on the
+    # same method+path would shadow it outright), and `GET /api/knowledge/{scope}`
+    # swallows every literal child segment — `/jobs`, `/status`, `/search` would
+    # all arrive as `scope="jobs"`. That is the same collision the /api/crawl
+    # block above sidesteps with its own prefix. This surface is the *source*
+    # half of knowledge rather than a competing entry CRUD, so it gets its own
+    # root instead of being wedged into one that cannot hold it.
+    #
+    # Two consequences of sitting outside `/api/` are handled explicitly rather
+    # than inherited: the audit middleware only records mutations under `/api/`,
+    # so every mutating handler here records its own entry (`models.py` promises
+    # an audit trail for job creation and cancellation); and the SPA catch-all
+    # `GET /{full_path:path}` is registered last, so these routes win.
+    #
+    # Everything delegates to `c.crawls` — the one `CrawlService` the container
+    # builds — rather than composing a second crawl stack. A second stack would
+    # mean a second `ProgressBroker`, and this section's stream endpoint would
+    # then silently miss every event from a crawl started through /api/crawl.
+
+    def _source_errors(fn):
+        """Exception vocabulary → status codes for the knowledge-source routes.
+
+        Two mappings here are load-bearing and are the reason this is not just
+        `_crawl_errors` reused:
+
+        * `IllegalTransition` **is a `ValueError`**, so it has to be caught
+          first or a rejected pause/cancel would report 422 ("your request was
+          malformed") for what is really 409 ("the job moved on without you").
+        * `BlockedURL` stays a 422 for the reason `_crawl_errors` gives: a URL
+          pointing at link-local metadata is a bad request, not an upstream
+          failure.
+        """
+        from codeforge.crawl.fetcher import BlockedURL, ResolutionError
+        from codeforge.crawl.jobs import IllegalTransition
+        try:
+            return fn()
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except IllegalTransition as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except (ValueError, BlockedURL) as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except ResolutionError as exc:
+            raise HTTPException(502, f"could not resolve the host: {exc}") from exc
+
+    def _kb_scope(scope: str | None) -> str | None:
+        """Validate a knowledge scope against `knowledge.SCOPES` — the single
+        vocabulary the document store, the vector partitions and this API all
+        share. `models.KB_SCOPES` mirrors it for import-weight reasons; the
+        canonical one is imported here so the two can never drift apart in a way
+        the API would hide."""
+        from codeforge.knowledge import SCOPES
+        if scope in (None, ""):
+            return None
+        if scope not in SCOPES:
+            raise HTTPException(422, f"unknown kb_scope '{scope}'; allowed: {list(SCOPES)}")
+        return scope
+
+    def _source_kind(kind: str | None) -> str | None:
+        from codeforge.crawl.models import SOURCE_KINDS
+        if kind in (None, ""):
+            return None
+        if kind not in SOURCE_KINDS:
+            raise HTTPException(422, f"unknown kind '{kind}'; allowed: {list(SOURCE_KINDS)}")
+        return kind
+
+    def _audit(request: Request, action: str, **detail) -> None:
+        """Record a mutation the `/api/`-scoped audit middleware cannot see."""
+        c.audit.record(getattr(request.state, "actor", "unknown"), action,
+                       detail=detail or None)
+
+    def _active_job(source_id: str):
+        """The in-flight job for a source, or None. One at a time is the rule
+        `CrawlRunner` enforces (two pools draining one frontier double-lease and
+        double-count); asking here first is what turns that into a 409 with a
+        job id in it instead of a generic validation error."""
+        jobs = c.crawls.jobs.list(source_id=source_id, active_only=True, limit=1)
+        return jobs[0] if jobs else None
+
+    def _crawlable(source: dict) -> None:
+        """Refuse the kinds that have a row but no crawler yet.
+
+        Checked *before* a job is created: letting a `pdf` source seed an empty
+        frontier would leave a failed job and an `error` status behind for a
+        request that was never going to work, which reads like a broken crawler
+        rather than a missing feature.
+        """
+        if source["kind"] != "website":
+            raise HTTPException(
+                422, f"crawling a {source['kind']!r} source is not supported yet; "
+                     "only 'website' sources can be crawled today")
+
+    def _begin(source_id: str, kind: str, max_pages: int, request: Request) -> dict:
+        """Shared body of /knowledge/crawl and /knowledge/sync.
+
+        Returns `{job_id, seeded, job}` — the id and the seed count the contract
+        promises, plus the job row itself so a UI can render the progress card
+        from this response instead of immediately polling for it.
+        """
+        source = _source_errors(lambda: c.crawls.get_source(source_id))   # 404
+        _crawlable(source)
+        active = _active_job(source_id)
+        if active is not None:
+            raise HTTPException(
+                409, f"job {active.id} is already {active.state} for source "
+                     f"{source_id}; pause or cancel it before starting another")
+        try:
+            started = _source_errors(
+                lambda: c.crawls.start(source_id, kind=kind, max_pages=max_pages))
+        except HTTPException as exc:
+            # The runner enforces one-in-flight-per-source too, and it raises
+            # ValueError for it — which would otherwise surface as 422. A caller
+            # that lost the race to another request deserves the same 409 as one
+            # that arrived a moment later.
+            if exc.status_code == 422 and _active_job(source_id) is not None:
+                raise HTTPException(409, exc.detail) from exc
+            raise
+        job = started["job"]
+        _audit(request, f"POST /knowledge/{kind}", source_id=source_id,
+               job_id=job["id"], seeded=started["seeded"])
+        return {"job_id": job["id"], "seeded": started["seeded"], "job": job}
+
+    @app.post("/knowledge", dependencies=dep, status_code=201)
+    def knowledge_source_create(body: KnowledgeSourceCreate, request: Request) -> dict:
+        """Register a knowledge source. Does not crawl it — POST /knowledge/crawl does.
+
+        `website` sources go through `CrawlService.create_source`, which
+        normalises the URL, runs it past the SSRF policy at *registration* time
+        (a source pointing at 169.254.169.254 should fail the request that
+        created it, not a thread nobody is watching) and stamps the embedding
+        model. The other kinds have no crawler yet, so they are written straight
+        through `SourceService` — they have no URL to validate, and requiring
+        one would make an unimplemented kind impossible to even list.
+        """
+        kind = _source_kind(body.kind) or "website"
+        scope = _kb_scope(body.kb_scope) or "team"
+        config = body.config.config_dict()
+        if kind == "website":
+            source = _source_errors(lambda: c.crawls.create_source(
+                body.name, body.root_url, kind=kind, kb_scope=scope, config=config))
+        else:
+            source = _source_errors(lambda: c.crawls.sources.create(
+                kind=kind, name=body.name or body.root_url or kind,
+                root_url=body.root_url, kb_scope=scope, config=config))
+        _audit(request, "POST /knowledge", source_id=source.id, kind=kind,
+               kb_scope=scope)
+        return source.to_dict()
+
+    @app.get("/knowledge", dependencies=dep)
+    def knowledge_sources_list(kb_scope: str | None = None, kind: str | None = None,
+                               limit: int = Query(200, ge=1, le=500)) -> list[dict]:
+        """Registered sources, newest first, each with its most relevant job
+        attached — the running one if there is one, otherwise the last — so a
+        list of source cards costs one request rather than N+1.
+
+        `kind` is filtered here rather than pushed into the query because
+        `CrawlService.list_sources` is the only entry point that attaches the
+        job, and a source registry is a hundreds-of-rows table, not millions.
+        """
+        scope, kind = _kb_scope(kb_scope), _source_kind(kind)
+        rows = c.crawls.list_sources(kb_scope=scope)
+        if kind:
+            rows = [r for r in rows if r["kind"] == kind]
+        return rows[:limit]
+
+    @app.post("/knowledge/crawl", dependencies=dep, status_code=202)
+    def knowledge_crawl(body: KnowledgeCrawlBody, request: Request) -> dict:
+        """Start a crawl. 202: the job is created and its frontier seeded
+        synchronously (so an unreachable root URL fails *this* request), but the
+        crawl itself runs on a background thread and has only begun.
+
+        409, not 422, when a crawl is already in flight for the source — the
+        request was well-formed, it just conflicts with the state of the world,
+        and a UI can act on that ("a crawl is already running") without parsing
+        an error string.
+        """
+        return _begin(body.source_id, "crawl", body.max_pages, request)
+
+    @app.post("/knowledge/sync", dependencies=dep, status_code=202)
+    def knowledge_sync_source(body: KnowledgeSyncBody, request: Request) -> dict:
+        """Incremental re-crawl. Same response and error shape as /knowledge/crawl.
+
+        "Incremental" is a property of `PageIngestor`, not a second code path:
+        the frontier is rebuilt, but a page whose content hash has not moved
+        skips the embedder entirely, so a weekly sync costs what actually
+        changed.
+        """
+        return _begin(body.source_id, "sync", 0, request)
+
+    @app.get("/knowledge/jobs", dependencies=dep)
+    def knowledge_jobs_list(source_id: str | None = None,
+                            limit: int = Query(50, ge=1, le=500)) -> list[dict]:
+        """Jobs newest first, with progress, ETA, error and retry count.
+
+        `percent` and `eta_seconds` are null rather than 0 when they are not
+        knowable — a progress bar that invents a denominator is worse than one
+        that admits it does not have one.
+        """
+        return c.crawls.list_jobs(source_id=source_id, limit=limit)
+
+    @app.get("/knowledge/jobs/{job_id}", dependencies=dep)
+    def knowledge_job_get(job_id: str,
+                          logs: int = Query(50, ge=0, le=2000)) -> dict:
+        """One job in full, with its recent log tail inline.
+
+        The tail ships with the job because they are read together every single
+        time — a job that failed is only useful next to the lines explaining
+        why — and because `job_logs` is already bounded and sampled at write
+        time, so "the last 50" cannot be an expensive answer.
+        """
+        detail = _source_errors(lambda: c.crawls.job(job_id))
+        detail["logs"] = c.crawls.logs(job_id, limit=logs) if logs else []
+        return detail
+
+    def _control(job_id: str, action: str, request: Request) -> dict:
+        """Pause / resume / cancel, with the one HTTP-level decision this layer
+        owns: what a control click on a *finished* job means.
+
+        `JobService` treats it as a no-op — deliberately, because a control call
+        racing a worker's final write must never rewrite a terminal state. That
+        is right for the service and wrong for the wire: answering 200 to
+        "pause" a cancelled job tells a UI the pause worked, and it will render
+        "pausing…" over a job that will never move again. So a terminal job is a
+        409 here, with the actual state in the message.
+
+        Cancel is the one exception. Re-cancelling an already-cancelled job is
+        the same request arriving twice — the intent is satisfied — and a retry
+        after a dropped response must not turn into an error. Cancelling a
+        job that *completed* is still a 409: there was nothing to cancel.
+        """
+        from codeforge.crawl.models import CANCELLED
+        job = _source_errors(lambda: c.crawls.jobs.get(job_id))
+        if job.is_terminal and not (action == "cancel" and job.state == CANCELLED):
+            raise HTTPException(
+                409, f"job {job_id} is {job.state}; it cannot be {action}d")
+        verb = {"pause": c.crawls.pause, "resume": c.crawls.resume,
+                "cancel": c.crawls.cancel}[action]
+        _source_errors(lambda: verb(job_id))
+        _audit(request, f"POST /knowledge/jobs/{action}", job_id=job_id,
+               source_id=job.source_id)
+        # Re-read through `job()` rather than returning the service's bare job
+        # dict: the caller is refreshing a progress card, and this is the same
+        # payload GET /knowledge/jobs/{id} gives it.
+        return c.crawls.job(job_id)
+
+    @app.post("/knowledge/jobs/{job_id}/pause", dependencies=dep)
+    def knowledge_job_pause(job_id: str, request: Request) -> dict:
+        """Request a pause. The job stays `running` until a worker acknowledges
+        it at a page boundary, so a UI should render "pausing…" rather than
+        claiming a pause that has not happened yet."""
+        return _control(job_id, "pause", request)
+
+    @app.post("/knowledge/jobs/{job_id}/resume", dependencies=dep)
+    def knowledge_job_resume(job_id: str, request: Request) -> dict:
+        """Clear the pause and put a worker back on the frontier. A resume, never
+        a restart: `crawl_queue` still holds every URL that was not finished."""
+        return _control(job_id, "resume", request)
+
+    @app.post("/knowledge/jobs/{job_id}/cancel", dependencies=dep)
+    def knowledge_job_cancel(job_id: str, request: Request) -> dict:
+        """Ask the worker to abandon the job at its next safe point. A job with
+        no live worker is cancelled immediately, since nothing would ever
+        observe the flag."""
+        return _control(job_id, "cancel", request)
+
+    @app.get("/knowledge/jobs/{job_id}/stream", dependencies=dep)
+    def knowledge_job_stream(job_id: str) -> StreamingResponse:
+        """NDJSON progress frames for one job: `{"type":"progress", …}` lines
+        terminated by exactly one `{"type":"done"}` or `{"type":"error", …}`,
+        matching the chat stream's framing.
+
+        Three deliberate properties:
+
+        * **The first frame is a snapshot, sent immediately.** A subscription
+          only carries events published *after* it exists, so a client attaching
+          to a quiet job would otherwise stare at an empty socket while a
+          perfectly good progress figure sat in the database.
+        * **A job that is already finished terminates at once.** Waiting for a
+          `finished` event that was published before the client connected is how
+          a stream hangs for its full idle timeout on the most common case of
+          all — reopening a page after a crawl ended.
+        * **The subscription is always closed.** `CrawlService.stream` unsubscribes
+          in a `finally`; an abandoned subscriber pins a bounded queue in the
+          broker for the life of the process.
+
+        An unknown job is a 404 before the response starts, not an error frame
+        inside a 200 — a client should not have to parse a stream to find out it
+        asked for something that does not exist.
+        """
+        _source_errors(lambda: c.crawls.job(job_id))          # 404 before streaming
+
+        def frame(payload: dict) -> str:
+            return json.dumps(payload) + "\n"
+
+        def finished(state: str) -> bool:
+            from codeforge.crawl.models import TERMINAL_JOB_STATES
+            return state in TERMINAL_JOB_STATES
+
+        def gen():
+            try:
+                snapshot = c.crawls.job(job_id)
+                yield frame({"type": "progress", **snapshot})
+                if finished(snapshot["state"]):
+                    yield frame({"type": "done", "job_id": job_id,
+                                 "state": snapshot["state"]})
+                    return
+                for event in c.crawls.stream(job_id):
+                    yield frame({"type": "progress", **event})
+                    # Belt and braces: the runner's `finished` event and the
+                    # job's own terminal state are written by different steps,
+                    # and a stream that keeps waiting after either one has
+                    # landed is a socket held open for nothing.
+                    if event.get("event") == "finished" or finished(
+                            str(event.get("state", ""))):
+                        break
+                state = c.crawls.job(job_id)["state"]
+                yield frame({"type": "done", "job_id": job_id, "state": state})
+            except Exception as exc:                # noqa: BLE001 — never 500 mid-stream
+                log.exception("crawl progress stream failed for job %s", job_id)
+                yield frame({"type": "error", "job_id": job_id, "error": str(exc)})
+
+        return StreamingResponse(gen(), media_type="application/x-ndjson")
+
+    @app.get("/knowledge/status", dependencies=dep)
+    def knowledge_status(source_id: str) -> dict:
+        """Everything a source card renders, in one round trip: the source row,
+        its most relevant job, and live counts.
+
+        The counts are read from `crawl_pages` / `crawl_page_chunks` rather than
+        from `knowledge_sources.page_count`, which is only stamped when a sync
+        *completes*: mid-first-crawl the stamped value is 0, and a card that
+        says "0 pages" while the frontier is draining is the one moment a user
+        most wants a number.
+        """
+        snapshot = _source_errors(lambda: c.crawls.get_source(source_id))
+        job = snapshot.pop("job", None)
+        return {"source": snapshot, "job": job,
+                "counts": {"pages": c.crawl_counts.page_count(source_id),
+                           "chunks": c.crawl_counts.chunk_count(source_id),
+                           "queue": c.crawls.queue_counters(job["id"]) if job else {}}}
+
+    @app.get("/knowledge/search", dependencies=dep)
+    def knowledge_source_search(q: str, kb_scope: str | None = None,
+                                source_id: str = "",
+                                k: int = Query(8, ge=1, le=50)) -> list[dict]:
+        """Search *crawled* material.
+
+        This delegates to `KnowledgeService.search_chunks` — the same retrieval
+        stack, the same vector partitions, no second implementation — and then
+        keeps only crawl-origin hits (`source.type == "crawl"`, optionally one
+        `source_id`). That filter is the entire value-add, and it is why this
+        endpoint is not a competitor to `POST /api/knowledge/search-chunks`:
+        that one answers "what does the knowledge base know", this one answers
+        "what did *this site* say", which is what a source-browsing UI needs and
+        what a citation back to a page has to be built from.
+
+        It over-fetches and then trims, the way `KnowledgeService.search`
+        already does, so filtering shrinks the candidate pool rather than the
+        answer.
+        """
+        scope = _kb_scope(kb_scope)
+        hits = _source_errors(lambda: c.knowledge.search_chunks(
+            q, scopes=[scope] if scope else None, k=min(k * 3, 150)))
+        crawled = [h for h in hits
+                   if (h.get("source") or {}).get("type") == "crawl"
+                   and (not source_id
+                        or (h.get("source") or {}).get("source_id") == source_id)]
+        return crawled[:k]
+
+    @app.delete("/knowledge/{source_id}", dependencies=dep)
+    def knowledge_source_delete(source_id: str, request: Request) -> dict:
+        """Forget a source completely: its pages, its frontier, its jobs — and
+        its vectors and documents.
+
+        That last clause is the whole reason this endpoint does not just delete
+        a row. `ON DELETE CASCADE` reaches `crawl_pages`, `crawl_queue`,
+        `job_logs` and `crawl_page_chunks`, and it reaches *nothing else*: the
+        vector store and the document store are separately pluggable backends
+        that may not even live in this database, so a cascade cannot touch them.
+        Deleting only the relational rows leaves every embedded chunk of the
+        site still retrievable, still cited by the assistant, and now with no
+        provenance rows to find it by — which is exactly the mess that had to be
+        cleaned out of production by hand.
+
+        `CrawlService.delete_source` is the one implementation of that cleanup:
+        it cancels any in-flight job first (deleting rows out from under a live
+        worker pool is how you get a thread writing to a source that no longer
+        exists), then walks every page through `PageIngestor.forget_page`, which
+        drops the chunks from the vector store and the document from the
+        document store before the row goes.
+
+        The counts are read before the delete so the response can say what was
+        removed; afterwards there is nothing left to count.
+        """
+        pages = c.crawl_counts.page_count(source_id)
+        chunks = c.crawl_counts.chunk_count(source_id)
+        if not _source_errors(lambda: c.crawls.delete_source(source_id)):
+            raise HTTPException(404, f"knowledge source {source_id} not found")
+        _audit(request, "DELETE /knowledge", source_id=source_id, pages=pages,
+               chunks=chunks)
+        return {"deleted": source_id, "pages": pages, "chunks": chunks}
 
     # ---------------- prompt library ------------------------------------------
     @app.get("/api/prompts", dependencies=dep)

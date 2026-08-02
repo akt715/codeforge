@@ -12,6 +12,35 @@ export const setApiToken = (token: string) => {
   else localStorage.removeItem(TOKEN_KEY);
 };
 
+/**
+ * Turn an error body into something worth showing a person.
+ *
+ * FastAPI wraps every raised HTTPException as `{"detail": …}`, and the detail
+ * is the sentence the server actually wrote — "127.0.0.1 resolves to 127.0.0.1
+ * (loopback)" reads as an explanation, while the raw envelope around it reads
+ * as a crash. Validation errors arrive as a list of per-field objects, so those
+ * are flattened to `field: message`.
+ *
+ * The status prefix is kept: callers do match on it (Pipeline checks for 409),
+ * and it is the thing that distinguishes "you sent something wrong" from "the
+ * server fell over".
+ */
+function errorText(status: number, raw: string): string {
+  try {
+    const body = JSON.parse(raw);
+    const detail = body?.detail ?? body?.error ?? body;
+    if (typeof detail === "string") return `${status}: ${detail}`;
+    if (Array.isArray(detail)) {
+      const lines = detail.map((d: any) => {
+        const field = Array.isArray(d?.loc) ? d.loc.slice(1).join(".") : "";
+        return field ? `${field}: ${d?.msg ?? ""}` : String(d?.msg ?? JSON.stringify(d));
+      });
+      return `${status}: ${lines.join("; ")}`;
+    }
+  } catch { /* not JSON — the raw text is the best we have */ }
+  return `${status}: ${raw}`;
+}
+
 async function req<T>(method: string, path: string, body?: unknown): Promise<T> {
   const headers: Record<string, string> = { "Content-Type": "application/json" };
   const token = getApiToken();
@@ -21,7 +50,19 @@ async function req<T>(method: string, path: string, body?: unknown): Promise<T> 
     headers,
     body: body === undefined ? undefined : JSON.stringify(body),
   });
-  if (!resp.ok) throw new Error(`${resp.status}: ${await resp.text()}`);
+  if (!resp.ok) throw new Error(errorText(resp.status, await resp.text()));
+  /* A 200 that is not JSON means the SPA catch-all answered: the route is not
+     registered on the running server, usually because the backend gained it
+     but the process has not been restarted. Say that, because the alternative
+     is `Unexpected token '<'`, which sends people to look at the frontend for
+     what is a deployment problem. */
+  const type = resp.headers.get("content-type") ?? "";
+  if (!type.includes("json")) {
+    throw new Error(
+      `${path} did not return JSON — the server answered with `
+      + `${type || "an unknown content type"}. That route may not be registered `
+      + `on the running server yet.`);
+  }
   return resp.json();
 }
 
@@ -54,7 +95,7 @@ function postForm<T>(path: string, form: FormData,
     }
     xhr.onload = () => {
       if (xhr.status < 200 || xhr.status >= 300) {
-        reject(new Error(`${xhr.status}: ${xhr.responseText}`));
+        reject(new Error(errorText(xhr.status, xhr.responseText)));
         return;
       }
       try { resolve(JSON.parse(xhr.responseText) as T); }
@@ -64,6 +105,44 @@ function postForm<T>(path: string, form: FormData,
     xhr.onabort = () => reject(new Error("upload cancelled"));
     xhr.send(form);
   });
+}
+
+/**
+ * Drain an NDJSON response body: one JSON object per line, dispatched as it
+ * arrives. Shared by the POST (chat) and GET (crawl progress) stream helpers —
+ * the framing is identical and only the request differs.
+ *
+ * A malformed line is skipped rather than thrown: these streams carry progress,
+ * and one corrupt frame must not abort a crawl the user is watching. Frames
+ * carry absolute counters, so skipping one loses nothing the next does not
+ * restate.
+ */
+async function readNdjson(resp: Response, onEvent: (evt: any) => void) {
+  if (!resp.ok || !resp.body) throw new Error(errorText(resp.status, await resp.text()));
+  /* Same trap as `req`: an unregistered stream route is served by the SPA
+     catch-all as a 200 of HTML, which would otherwise be parsed line by line
+     as broken frames and look like a stream that produces nothing. Throwing
+     here is what lets a caller fall back to polling. */
+  const ctype = resp.headers.get("content-type") ?? "";
+  if (ctype.includes("html")) {
+    throw new Error("stream route not registered on the running server");
+  }
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder();
+  let buf = "";
+  const emit = (line: string) => {
+    if (!line.trim()) return;
+    try { onEvent(JSON.parse(line)); } catch { /* skip a torn frame */ }
+  };
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buf += decoder.decode(value, { stream: true });
+    const lines = buf.split("\n");
+    buf = lines.pop() ?? "";
+    for (const line of lines) emit(line);
+  }
+  emit(buf);
 }
 
 export const api = {
@@ -81,21 +160,18 @@ export const api = {
     const token = getApiToken();
     if (token) headers.Authorization = `Bearer ${token}`;
     const resp = await fetch(`${BASE}${path}`, { method: "POST", headers, body: JSON.stringify(body) });
-    if (!resp.ok || !resp.body) throw new Error(`${resp.status}: ${await resp.text()}`);
-    const reader = resp.body.getReader();
-    const decoder = new TextDecoder();
-    let buf = "";
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buf += decoder.decode(value, { stream: true });
-      const lines = buf.split("\n");
-      buf = lines.pop() ?? "";
-      for (const line of lines) {
-        if (line.trim()) onEvent(JSON.parse(line));
-      }
-    }
-    if (buf.trim()) onEvent(JSON.parse(buf));
+    await readNdjson(resp, onEvent);
+  },
+  /* Same framing over GET, for feeds that are subscriptions rather than
+     submissions (crawl progress). `signal` is not optional in practice: a
+     progress subscription holds a bounded queue open on the server until the
+     socket drops, so a caller that unmounts must be able to abort it. */
+  getStream: async (path: string, onEvent: (evt: any) => void, signal?: AbortSignal) => {
+    const headers: Record<string, string> = {};
+    const token = getApiToken();
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const resp = await fetch(`${BASE}${path}`, { method: "GET", headers, signal });
+    await readNdjson(resp, onEvent);
   },
 };
 
@@ -297,14 +373,28 @@ export interface ResolveResult {
    page, while a crawl follows links and reports progress over time. Conflating
    them in the UI is what made "ingest this docs site" silently index only the
    table of contents. */
+/** `state` ∈ pending | running | paused | completed | failed | cancelled. */
+export type CrawlJobState =
+  "pending" | "running" | "paused" | "completed" | "failed" | "cancelled";
+
+/** The four job states that mean "still going" — anything else is terminal. */
+export const CRAWL_ACTIVE_STATES: readonly string[] = ["pending", "running", "paused"];
+
+export const isCrawlActive = (job: CrawlJob | null | undefined) =>
+  !!job && CRAWL_ACTIVE_STATES.includes(job.state);
+
 export interface CrawlJob {
-  id: string; source_id: string; kind: string; state: string;
+  id: string; source_id: string; kind: string; state: CrawlJobState | string;
   pages_done: number; pages_total_estimate: number; chunks_written: number;
   bytes_fetched: number; eta_seconds: number | null;
   /* null, not 0, when there is no estimate yet — render "…" rather than a bar
      stuck at zero. */
   percent: number | null;
   error: string; pause_requested: boolean; cancel_requested: boolean;
+  /* Genuine retries of a *failed* job, not pages retried within one. Shown on
+     a failed card so "this has been failing all morning" is visible without a
+     log dig. */
+  retry_count?: number;
   started_at?: number | null; finished_at?: number | null;
   queue?: Record<string, number>;
   throughput_pages_per_sec?: number | null;
@@ -316,9 +406,22 @@ export interface CrawlConfig {
   strategy: string; request_delay_seconds: number; concurrency: number;
 }
 
+/* The kinds a source may declare. Only "website" has a crawler behind it
+   today; the rest are accepted by the schema so the picker can name them and
+   explain where to go instead, which beats hiding a capability the product
+   promises. Mirrors SOURCE_KINDS in codeforge/crawl/models.py. */
+export const SOURCE_KINDS = ["website", "pdf", "docx", "markdown", "sitemap",
+                             "api_docs", "text", "git"] as const;
+export type SourceKind = (typeof SOURCE_KINDS)[number];
+
 export interface CrawlSource {
-  id: string; kind: string; name: string; root_url: string; kb_scope: string;
+  id: string; kind: SourceKind | string; name: string; root_url: string;
+  kb_scope: string;
   status: string; error: string; page_count: number; chunk_count: number;
+  /* Stamped when a crawl completes, so a source indexed under an older
+     embedder is identifiable after a model change rather than silently
+     unsearchable alongside newer ones. */
+  embedding_model?: string;
   last_sync_at: number | null; created_at: number; updated_at: number;
   config: CrawlConfig;
   /* The running job if there is one, else the most recent — so a source list
@@ -330,6 +433,109 @@ export interface CrawlJobLog {
   id: number; job_id: string; ts: number; level: string;
   message: string; url?: string; detail?: Record<string, unknown>;
 }
+
+/* Response of starting a crawl or a sync. The frontier is seeded synchronously
+   — `seeded` is how many URLs made it in — so a root URL that resolves to
+   nothing fails at the button rather than as a job that dies in the
+   background. */
+/* POST /knowledge/crawl and /knowledge/sync. The frontier is seeded
+   synchronously — `seeded` is how many URLs made it in — so a root URL that
+   resolves to nothing fails at the button rather than as a job that dies in a
+   background thread. `job` ships with it so a card can render progress from
+   this response instead of immediately polling for it. */
+export interface CrawlStarted { job_id: string; seeded: number; job: CrawlJob }
+
+/* GET /knowledge/jobs/{id} — the job plus its recent log tail, which are read
+   together every time: a job that failed is only useful next to the lines
+   saying why. */
+export interface CrawlJobDetail extends CrawlJob { logs?: CrawlJobLog[] }
+
+/**
+ * GET /knowledge/status?source_id= — everything one source card renders, in a
+ * single round trip.
+ *
+ * `counts` is not redundant with `source.page_count`. The stamped counter on
+ * the source row is only written when a sync *completes*, so mid-first-crawl it
+ * reads 0 — which is the one moment a user most wants a number. Prefer
+ * `counts` whenever it is present.
+ */
+export interface KnowledgeSourceStatus {
+  source: CrawlSource;
+  job: CrawlJob | null;
+  counts: { pages: number; chunks: number; queue: Record<string, number> };
+}
+
+/* The knobs a caller may set on a source. Every field optional: on a patch,
+   "do not follow subdomains" and "I said nothing about subdomains" are
+   different instructions. */
+export interface CrawlKnobs {
+  max_depth?: number; max_pages?: number;
+  follow_subdomains?: boolean; respect_robots?: boolean;
+  include_patterns?: string[]; exclude_patterns?: string[];
+  strategy?: string;
+}
+
+/**
+ * One NDJSON frame from the crawl progress stream.
+ *
+ * Two framings are tolerated deliberately. The runner publishes
+ * `{event: "started" | "progress" | "finished", ...}` with absolute counters,
+ * while the route's own failure path emits `{type: "error", error}`. A reader
+ * that accepts only one of them silently stops updating, which looks exactly
+ * like a stalled crawl — so read both, and treat "finished"/"done" as terminal.
+ */
+export interface CrawlProgressFrame {
+  event?: string; type?: string; error?: string;
+  job_id?: string; source_id?: string; kind?: string; state?: string;
+  pages_done?: number; pages_total_estimate?: number; percent?: number | null;
+  chunks_written?: number; bytes_fetched?: number; eta_seconds?: number | null;
+  pause_requested?: boolean; cancel_requested?: boolean;
+  started_at?: number | null; finished_at?: number | null;
+}
+
+/**
+ * Every knowledge-source endpoint the UI calls, in one place.
+ *
+ * This surface is rooted at `/knowledge`, not `/api/knowledge`: both segments
+ * of that namespace are already taken by the knowledge-*entry* CRUD —
+ * `POST /api/knowledge` creates a note, and `GET /api/knowledge/{scope}`
+ * swallows every literal child segment, so `/jobs`, `/status` and `/search`
+ * would all arrive as `scope="jobs"`. Centralised here so that repointing the
+ * UI is one edit rather than a hunt through the components.
+ *
+ * An older, overlapping surface still exists at `/api/crawl/*` and is wired to
+ * the same `CrawlService`. Prefer these: `/knowledge/status` reports live page
+ * and chunk counts mid-crawl, and `/knowledge/jobs/{id}/stream` opens with an
+ * immediate snapshot and always terminates, neither of which the older routes
+ * do.
+ */
+export const knowledgeSourceApi = {
+  list: (scope: string, limit = 200) =>
+    `/knowledge?kb_scope=${encodeURIComponent(scope)}&limit=${limit}`,
+  create: () => "/knowledge",
+  remove: (id: string) => `/knowledge/${id}`,
+  status: (sourceId: string) =>
+    `/knowledge/status?source_id=${encodeURIComponent(sourceId)}`,
+  crawl: () => "/knowledge/crawl",
+  sync: () => "/knowledge/sync",
+  /* The log tail ships inline with the job rather than from a second endpoint,
+     so `logs` is a query parameter and not a path. */
+  job: (jobId: string, logs = 200) => `/knowledge/jobs/${jobId}?logs=${logs}`,
+  jobAction: (jobId: string, action: "pause" | "resume" | "cancel") =>
+    `/knowledge/jobs/${jobId}/${action}`,
+  jobStream: (jobId: string) => `/knowledge/jobs/${jobId}/stream`,
+  search: (q: string, scope: string, k = 8) =>
+    `/knowledge/search?q=${encodeURIComponent(q)}`
+    + `&kb_scope=${encodeURIComponent(scope)}&k=${k}`,
+};
+
+/* The create body nests the crawl knobs under `config`, which is the shape
+   `knowledge_sources.config_json` actually has — so a source read back and
+   posted again needs no reshaping. The endpoint rejects unknown knobs rather
+   than ignoring them, so this must not spread extra keys in. */
+export const knowledgeSourceBody = (args: {
+  name: string; root_url: string; kind: string; kb_scope: string; config: CrawlKnobs;
+}) => args;
 
 export interface NodeTypeField {
   name: string; label: string; kind: string; default: unknown;

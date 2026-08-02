@@ -26,6 +26,7 @@ from codeforge.config import (BACKEND_CHOICES, EDITABLE_BACKEND_FIELDS,
                               SECRET_FIELDS, Settings, load_overrides, load_settings,
                               save_overrides)
 from codeforge.context_configs import ContextConfigService
+from codeforge.crawl.ingest import PageIngestor
 from codeforge.crawl.service import CrawlService
 from codeforge.db import Database
 from codeforge.events import EventBus
@@ -169,6 +170,15 @@ class Container:
         # personal bookmarks and an org-wide docs site without either being able
         # to see the other's pages.
         self.crawls = CrawlService(self.db, self.knowledge, bus=self.bus)
+        # Live page/chunk counts for a source, built once and shared. The crawl
+        # package's own counter is `PageIngestor`, so this reuses it rather than
+        # writing a second pair of COUNT(*) statements that could disagree with
+        # it about which tables define "indexed". Reaching the same numbers
+        # through `CrawlService` would mean building that source's whole crawl
+        # stack — including an httpx client nobody would close — to answer a
+        # status poll. No scope is passed: counting is scope-independent, and
+        # anything that *writes* gets its scope from the source it belongs to.
+        self.crawl_counts = PageIngestor(self.db, self.knowledge)
         self.context_configs = ContextConfigService(self.storage.store("context_configs"))
         self.context_aggregator = ContextAggregator(self.retriever, self.knowledge)
         self.resolver = ReferenceResolver(

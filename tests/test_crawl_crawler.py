@@ -14,7 +14,8 @@ from codeforge.crawl.crawler import Crawler, PageStore
 from codeforge.crawl.extract import BoilerplateProfile
 from codeforge.crawl.fetcher import FetchResult
 from codeforge.crawl.jobs import JobService, SourceService
-from codeforge.crawl.models import QUEUED, SKIPPED, CrawlConfig, QueueItem
+from codeforge.crawl.models import (FAILED, QUEUED, SKIPPED, CrawlConfig,
+                                    QueueItem)
 from codeforge.crawl.queue import CrawlQueue
 from codeforge.crawl.robots import RobotsCache, RobotsGate
 from codeforge.crawl.sitemap import SitemapFetcher
@@ -475,6 +476,101 @@ def test_the_page_cap_cannot_be_raced_past_by_concurrent_workers(db, queue):
     counts = queue.counters(job_id)
     assert counts["total"] == 160, "every row was still recorded"
     assert counts[QUEUED] == 25, f"cap breached: {counts}"
+
+
+def test_a_lost_page_cap_write_does_not_poison_the_worker_connection(db, queue, monkeypatch):
+    """The crawl-killer, reproduced in the order it actually happened.
+
+    `_enforce_page_cap` is the only write in a crawl that logs its own failure
+    and lets the page carry on. `sqlite3` opens an implicit transaction before
+    any DML, so a swallowed SQLITE_BUSY used to leave this worker's *cached*
+    connection sitting inside one. The pool's next counter read then pinned a
+    snapshot, a concurrent worker committed past it, and the worker's
+    `crawl_pages` write — followed by the `CrawlQueue.fail` in the handler meant
+    to record that write's death — both failed instantly with
+    SQLITE_BUSY_SNAPSHOT, reported as "database is locked". Two locked writes
+    back to back, the second from the error path, and the pool logs "crawl
+    worker died" and fails the job at exactly the page cap.
+
+    Real `Crawler`, `CrawlQueue` and `CrawlPageWriter` over a real temp-file
+    database, and a real second connection holding the write lock — the bug only
+    exists between connections, so a fake of any of them would test nothing.
+    """
+    import sqlite3
+    import threading
+
+    import codeforge.db as db_module
+    from codeforge.crawl.worker import CrawlPageWriter
+
+    # The retry, without its wait: the point here is the connection's state
+    # after the write is finally given up on, not how long it waits first.
+    monkeypatch.setattr(db_module, "_BUSY_BACKOFF", 0.0)
+
+    crawler = make_crawler(db, queue, FakeSite(), config=CrawlConfig(max_pages=5))
+    source_id = crawler.source.id
+    job_id = make_job(db, source_id)
+    queue.enqueue(job_id, source_id, [f"{ROOT}/p{n}" for n in range(20)])
+    batch = queue.lease(1, "w1", job_id)
+    item = batch.items[0]
+
+    lock_held = threading.Event()
+    cap_attempted = threading.Event()
+    lock_released = threading.Event()
+    failures: list[BaseException] = []
+    observed: dict[str, object] = {}
+
+    def worker() -> None:
+        try:
+            conn = db.conn()                     # this thread's own connection
+            conn.execute("PRAGMA busy_timeout=0")    # lose the race immediately
+            assert lock_held.wait(10)
+
+            # 1. the swallowed failure
+            crawler._enforce_page_cap(job_id)
+            observed["in_transaction"] = conn.in_transaction
+
+            # 2. a read the pool does between every batch — this is what used to
+            #    pin a snapshot inside the leaked transaction
+            cap_attempted.set()
+            observed["counters"] = queue.counters(job_id)["total"]
+            assert lock_released.wait(10)
+
+            # 3. the two writes that died, in the order they died
+            observed["page"] = CrawlPageWriter(db).upsert(
+                {"source_id": source_id, "url": item.url,
+                 "normalized_url": item.normalized_url, "http_status": 200,
+                 "markdown": "hello", "content_hash": "h1"})
+            observed["failed"] = queue.fail(item.id, error="boom", retryable=False,
+                                            lease_token=batch.token)
+        except BaseException as exc:              # noqa: BLE001 — reported below
+            failures.append(exc)
+        finally:
+            cap_attempted.set()
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+
+    holder = sqlite3.connect(db.path)
+    holder.execute("PRAGMA busy_timeout=0")
+    try:
+        holder.execute("BEGIN IMMEDIATE")
+        holder.execute("UPDATE crawl_queue SET priority=1 WHERE job_id=?", (job_id,))
+        lock_held.set()
+        assert cap_attempted.wait(10)
+        # Commit while the worker holds its (formerly leaked) read snapshot: this
+        # is the concurrent write that made the snapshot stale.
+        holder.commit()
+    finally:
+        lock_released.set()
+        holder.close()
+    thread.join(timeout=20)
+
+    assert not failures, f"worker died: {failures[0]!r}"
+    assert observed["in_transaction"] is False, \
+        "a failed write must not leave the connection inside a transaction"
+    assert observed["page"], "the crawl_pages write must survive a swallowed lock"
+    assert observed["failed"] is True, "the error path's own write must survive too"
+    assert queue.get(item.id).state == FAILED
 
 
 def test_the_page_cap_never_cancels_work_already_in_flight(db, queue):

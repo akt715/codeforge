@@ -10,7 +10,10 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+import time
+from collections.abc import Callable
 from pathlib import Path
+from typing import TypeVar
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS repos (
@@ -285,6 +288,31 @@ _ADDED_COLUMNS = [
 ]
 
 
+_T = TypeVar("_T")
+
+#: Primary result codes that mean "another connection had the lock" —
+#: SQLITE_BUSY (5) and SQLITE_LOCKED (6), matched on the low byte so the
+#: extended codes (SQLITE_BUSY_SNAPSHOT = 517, SQLITE_LOCKED_SHAREDCACHE = 262…)
+#: are covered too.
+_CONTENTION_CODES = (5, 6)
+
+#: Extra attempts for a write that lost the race for SQLite's single writer.
+#: Deliberately few and short: this is the tail of the `busy_timeout` wait that
+#: already happened, not a replacement for it. Widening `busy_timeout` instead
+#: would make *every* contended write slower rather than only the ones that
+#: actually collide, and it would do nothing for SQLITE_BUSY_SNAPSHOT, which
+#: never consults the busy handler at all.
+_BUSY_RETRIES = 2
+_BUSY_BACKOFF = 0.2
+
+
+def is_contention_error(exc: sqlite3.OperationalError) -> bool:
+    code = getattr(exc, "sqlite_errorcode", 0) or 0
+    if code:
+        return (code & 0xFF) in _CONTENTION_CODES
+    return "is locked" in str(exc)          # pre-3.11: only the message exists
+
+
 class Database:
     """Thread-safe SQLite wrapper (WAL mode, one connection per thread)."""
 
@@ -315,16 +343,71 @@ class Database:
             self._local.conn = conn
         return conn
 
-    def execute(self, sql: str, params: tuple = ()) -> sqlite3.Cursor:
+    def _write(self, run: Callable[[sqlite3.Connection], _T]) -> _T:
+        """Run one write (statement or batch) as its own transaction, and leave
+        no transaction behind if it fails.
+
+        **Rollback on failure is the load-bearing half.** Python's `sqlite3`
+        opens an implicit transaction before any DML, so a statement that raises
+        — SQLITE_BUSY once `busy_timeout` is exhausted is the realistic case —
+        leaves this thread's *cached* connection sitting inside an open
+        transaction, because the `commit()` below never runs. From then on the
+        connection is poisoned for the life of the process: the next read joins
+        that transaction and pins a read snapshot, and the next write has to
+        upgrade the snapshot to a write lock. As soon as any other connection has
+        committed in between, SQLite refuses the upgrade with
+        SQLITE_BUSY_SNAPSHOT — reported as "database is locked", raised in
+        microseconds, and *deliberately without consulting the busy handler*,
+        because no amount of waiting makes a stale snapshot fresh.
+
+        That is invisible almost everywhere, because a write that raises normally
+        aborts whatever was running. It bites where a caller catches the error and
+        carries on: `Crawler._enforce_page_cap` swallows one transient BUSY, and
+        the worker's very next `PageStore.upsert` then dies instantly, and so does
+        the `CrawlQueue.fail` in the handler meant to record that death — which is
+        how one contended UPDATE killed a whole crawl. Rolling back here keeps the
+        contract this wrapper already advertised (one statement, one transaction)
+        true on the error path as well as the happy one.
+
+        **The bounded retry is the cheap half, and is only safe because of the
+        rollback.** A rolled-back statement applied nothing, so re-running it is
+        exactly equivalent to having waited longer — including for
+        `executemany`, where the whole batch is replayed rather than resumed.
+        Callers therefore do not need to be idempotent, only re-runnable from
+        scratch.
+
+        Remaining limitation: this makes a *single* write atomic and recoverable.
+        Code that drives `conn()` directly to group several statements into one
+        transaction still owns its own rollback (see `vector/sqlite_hybrid.py`),
+        and multi-statement invariants spanning two `execute()` calls are still
+        not atomic — they never were.
+        """
         conn = self.conn()
-        cur = conn.execute(sql, params)
-        conn.commit()
-        return cur
+        for attempt in range(_BUSY_RETRIES + 1):
+            try:
+                return run(conn)
+            except sqlite3.OperationalError as exc:
+                try:
+                    conn.rollback()
+                except sqlite3.Error:                  # pragma: no cover
+                    pass                               # nothing was open
+                if attempt == _BUSY_RETRIES or not is_contention_error(exc):
+                    raise
+                time.sleep(_BUSY_BACKOFF * (attempt + 1))
+        raise AssertionError("unreachable")            # pragma: no cover
+
+    def execute(self, sql: str, params: tuple = ()) -> sqlite3.Cursor:
+        def run(conn: sqlite3.Connection) -> sqlite3.Cursor:
+            cur = conn.execute(sql, params)
+            conn.commit()
+            return cur
+        return self._write(run)
 
     def executemany(self, sql: str, rows: list[tuple]) -> None:
-        conn = self.conn()
-        conn.executemany(sql, rows)
-        conn.commit()
+        def run(conn: sqlite3.Connection) -> None:
+            conn.executemany(sql, rows)
+            conn.commit()
+        self._write(run)
 
     def query(self, sql: str, params: tuple = ()) -> list[sqlite3.Row]:
         return self.conn().execute(sql, params).fetchall()

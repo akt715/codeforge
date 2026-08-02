@@ -583,6 +583,23 @@ class Crawler:
         already paid for; ordering by `id` guarantees those are the *early* rows
         anyway. Rows are marked `skipped`, not deleted, so `counters()` shows the
         operator that the cap bit.
+
+        This is the one write in the crawl that logs its own failure and lets the
+        page continue, which is only defensible because `Database.execute` now
+        guarantees a failed statement leaves nothing behind — no partial update
+        and, crucially, no open transaction on this worker's connection. It did
+        not always: a swallowed SQLITE_BUSY here used to strand the connection
+        mid-transaction, and the worker's next `PageStore.upsert` and then the
+        `CrawlQueue.fail` in its error handler both died instantly with
+        SQLITE_BUSY_SNAPSHOT ("database is locked"), killing the crawl at exactly
+        the moment the cap was reached. See `codeforge.db.Database._write`.
+
+        Carrying on is still the right call rather than raising: the cap is a
+        frontier optimisation, not the enforcement point. When it does not bite,
+        the surplus rows stay `queued` and are simply never leased, because
+        `WorkerPool.run(max_pages=…)` counts finished pages independently and
+        stops the crawl there. The cost of a missed trim is a queue that reads
+        larger than the crawl actually was, not an overrun.
         """
         db = getattr(self.queue, "db", None)
         if db is None:                                    # a fake queue in tests

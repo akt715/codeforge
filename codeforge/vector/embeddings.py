@@ -108,11 +108,22 @@ class EmbeddingCache:
             return
         conn = self._conn()
         now = time.time()
-        conn.executemany(
-            "INSERT OR REPLACE INTO embedding_cache (model, hash, dim, vector, created_at) "
-            "VALUES (?,?,?,?,?)",
-            [(model, h, len(v), struct.pack(f"{len(v)}f", *v), now) for h, v in items])
-        conn.commit()
+        try:
+            conn.executemany(
+                "INSERT OR REPLACE INTO embedding_cache (model, hash, dim, vector, created_at) "
+                "VALUES (?,?,?,?,?)",
+                [(model, h, len(v), struct.pack(f"{len(v)}f", *v), now) for h, v in items])
+            conn.commit()
+        except sqlite3.Error:
+            # Still raised, as before — but never with the transaction left
+            # open. `sqlite3` BEGINs before DML, so without this rollback one
+            # contended write (ingest threads share this file) strands the
+            # thread-local connection inside a transaction, and every later
+            # write on it then fails instantly with SQLITE_BUSY_SNAPSHOT: one
+            # lost cache write becomes an ingest that can never succeed again.
+            # See `codeforge.db.Database._write` for the mechanism.
+            conn.rollback()
+            raise
 
     def clear(self, model: str = "") -> int:
         conn = self._conn()
