@@ -15,10 +15,11 @@ from codeforge.graph.base import GraphStore
 from codeforge.llm.base import LLMProvider, extract_json
 
 CHAT_SYSTEM = """TASK:chat
-You are CodeForge, an engineering assistant with deep knowledge of the
-user's repository, retrieved for you below. Answer precisely, cite files as
-path:line, and say so when the context is insufficient. When KNOWLEDGE
-entries are provided, use them and cite them as [KB:scope:title]. A tool
+You are CodeForge, an engineering assistant. Some turns include retrieved
+repository or knowledge-base context; use it when it is supplied. Answer
+precisely, cite files as path:line, and say so when the context is
+insufficient. When KNOWLEDGE entries are provided, use them and cite them as
+[KB:scope:title]. A tool
 result with a `url` field (tickets, issues, PRs, pages, CI runs) MUST be
 presented as a Markdown link — [ABC-123](https://.../browse/ABC-123), not
 the bare key or the raw URL as plain text — so the user can click straight
@@ -54,6 +55,12 @@ A tool-call turn is the raw object and NOTHING else — no lead-in sentence
 write any other character before the "{", the call will NOT run and the user
 sees your text instead — so a turn is either 100% a tool call or 100% a reply
 to the user, never a mix.
+TOOL RESTRAINT: Do not call a tool just because one is available. For greetings,
+small talk, product questions, general engineering advice, brainstorming, and
+questions answerable from the conversation or supplied context, answer directly.
+Call a tool only when its fresh external/repository data or action is necessary
+to answer the user's specific request. Never use a search tool to manufacture
+context for an unrelated prompt.
 - search_code: {"query": "..."}          → semantic + keyword search
 - read_file:   {"path": "...", "start": 1, "end": 120}
 - neighbors:   {"node_id": "..."}         → graph adjacency of a symbol
@@ -216,6 +223,48 @@ _START_INPUT_RE = re.compile(r"\{\{\s*start\.([A-Za-z_][\w]*)")
 _WORKFLOW_WORD_RE = re.compile(r"\b(?:workflow|flow|automation)\b", re.I)
 _WORKFLOW_DESIGN_RE = re.compile(
     r"\b(?:create|build|draft|design|make|write|set[ -]?up|configure)\b", re.I)
+
+# Retrieval is valuable grounding for a repository question, but vector search
+# always has a nearest neighbour. Running it for "hello" or a general question
+# therefore manufactures misleading context instead of finding relevant code.
+# Keep this decision local and deterministic: it adds no model call and makes
+# the exact same decision for streaming and non-streaming chat.
+_CASUAL_PROMPT_RE = re.compile(
+    r"^\s*(?:hi|hello|hey|thanks|thank you|good ?morning|good ?afternoon|"
+    r"good ?evening|who are you|what can you do|how are you)[!?.\s]*$", re.I)
+_REPO_CONTEXT_RE = re.compile(
+    r"(?:\b(?:repo(?:sitory)?|codebase|source(?:\s+code)?|code|file|folder|"
+    r"module|package|function|method|class|component|endpoint|api|schema|"
+    r"database|migration|query|test(?:s|ing)?|bug|error|exception|stack trace|"
+    r"refactor|implement(?:ation)?|deploy(?:ment)?|build|ci/?cd|config(?:uration)?|"
+    r"dependency|import|call(?:er|s)?|symbol|commit|branch|pull request|pr)\b|"
+    r"\b(?:auth(?:entication|orization)?|payment|checkout|capture|retry|"
+    r"webhook|session|token|cache|queue|worker|middleware)\b|"
+    r"\b(?:where|which)\s+(?:is|are|does|do)\b|"
+    r"\b(?:fix|add|remove|change|update|debug|trace|find)\s+(?:the\s+)?(?:\w+\s+){0,2}"
+    r"(?:code|api|endpoint|test|bug|error|feature|handler|function|component)\b|"
+    r"(?:\b[\w./-]+\.(?:py|pyi|ts|tsx|js|jsx|go|rs|java|rb|php|cs|sql|yaml|yml|json|toml|md)\b)|"
+    r"(?:\b[a-z][A-Za-z0-9]*[A-Z][A-Za-z0-9]*\b))",
+    re.I)
+_KNOWLEDGE_CONTEXT_RE = re.compile(
+    r"\b(?:knowledge(?:\s+base)?|documentation|docs?|wiki|handbook|runbook|"
+    r"playbook|policy|procedure|guideline|onboarding|benefits|leave|vacation|"
+    r"expense(?:s)?|contract|proposal|decision record|architecture)\b",
+    re.I)
+
+
+def _context_needed(text: str) -> tuple[bool, bool]:
+    """Return ``(repository, knowledge)`` grounding needed for *text*.
+
+    This is intentionally an intent gate, not a relevance score: an embedding
+    index can assign a top hit to every string, including unrelated ones.  Once
+    a prompt asks about code or internal documentation, normal retrieval still
+    provides the broad grounding that CodeForge needs to answer accurately.
+    """
+    prompt = text.strip()
+    if not prompt or _CASUAL_PROMPT_RE.fullmatch(prompt):
+        return False, False
+    return bool(_REPO_CONTEXT_RE.search(prompt)), bool(_KNOWLEDGE_CONTEXT_RE.search(prompt))
 
 
 def _compact_node_catalog() -> str:
@@ -615,8 +664,10 @@ class ConversationManager:
         repo_id = repo_id or convo["repo_id"]
         self._save(conversation_id, "user", text)
 
+        needs_repo_context, needs_knowledge_context = _context_needed(text)
+
         context = ""
-        if repo_id:
+        if repo_id and needs_repo_context:
             self._progress(conversation_id, "searching the code graph and vector index…",
                            kind="retrieval")
             ctx = self.retriever.retrieve(repo_id, text, k=6)
@@ -628,7 +679,7 @@ class ConversationManager:
                            + ("…" if len(files) > 3 else ""), kind="retrieval")
 
         kb_context = ""
-        if self.knowledge:
+        if self.knowledge and needs_knowledge_context:
             try:
                 kb_context = self.knowledge.as_context(text, k=4)
             except Exception:  # noqa: BLE001 — knowledge must never break chat
@@ -752,13 +803,19 @@ class ConversationManager:
     # ---- shared read-only links ---------------------------------------------
 
     def _prepare_shared(self, conversation_id: str, text: str,
-                        repo_id: str | None, kb_scope: str) -> list[dict]:
+                        repo_id: str | None, kb_scope: str,
+                        citations: list | None = None) -> list[dict]:
         """Retrieval + prompt assembly for a shared link.
 
         A trimmed sibling of `_prepare()`: the same grounding, but the knowledge
         lookup is restricted to the one granted scope, and the workflow catalog
         is never attached — a public visitor has no business enumerating which
         automations exist, and could not run them anyway.
+
+        `citations`, when given, collects the structured source records behind
+        the knowledge block — see `KnowledgeService.as_context`. It is what lets
+        a share link show "answered from these documents" without the visitor
+        having to read `[KB:...]` markers out of the prose.
         """
         convo = self.db.query_one("SELECT * FROM conversations WHERE id=?",
                                   (conversation_id,))
@@ -766,16 +823,22 @@ class ConversationManager:
             raise KeyError("conversation not found")
         self._save(conversation_id, "user", text)
 
+        needs_repo_context, needs_knowledge_context = _context_needed(text)
         parts = []
-        if repo_id:
+        if repo_id and needs_repo_context:
             ctx = self.retriever.retrieve(repo_id, text, k=6)
             if body := ctx.as_prompt(max_chars=14000):
                 parts.append(f"RETRIEVED CONTEXT:\n{body}")
-        if self.knowledge and kb_scope:
+        if self.knowledge and kb_scope and needs_knowledge_context:
             try:
-                kb = self.knowledge.as_context(text, k=4, scopes=[kb_scope])
+                kb = self.knowledge.as_context(text, k=4, scopes=[kb_scope],
+                                               citations=citations)
             except Exception:  # noqa: BLE001 — knowledge must never break chat
                 kb = ""
+                if citations is not None:
+                    # A half-filled list would advertise sources for a block
+                    # that never reached the model.
+                    citations.clear()
             if kb:
                 parts.append(f"KNOWLEDGE (cite as [KB:scope:title]):\n{kb}")
 
@@ -806,12 +869,22 @@ class ConversationManager:
         same response. One mutable dict beats making every caller drive the
         generator by hand.
 
+        `outcome["citations"]` rides the same dict for the same reason: the
+        structured sources the answer was grounded on, so the caller can show
+        them next to the reply. Unlike `no_answer` it is known before the first
+        delta (retrieval happens up front), so it is written immediately —
+        which also means it survives a stream that fails half way.
+
         The sentinel itself is stripped from both the deltas and the persisted
         message, so it exists nowhere a visitor, an operator reading the
         transcript, or a later turn's history can see it. Only the flag and one
         step in the turn's trace survive.
         """
-        messages = self._prepare_shared(conversation_id, text, repo_id, kb_scope)
+        citations: list[dict] = []
+        messages = self._prepare_shared(conversation_id, text, repo_id, kb_scope,
+                                        citations=citations)
+        if outcome is not None:
+            outcome["citations"] = citations
         raw: list[str] = []
         shown: list[str] = []
         held = ""

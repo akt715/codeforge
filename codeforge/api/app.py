@@ -33,6 +33,26 @@ log = logging.getLogger("codeforge.api")
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 
 
+def _unique_citations(rows: list[dict] | None) -> list[dict]:
+    """Retrieved sources collapsed to one entry per document, order kept.
+
+    Retrieval is chunk-level, so two chunks of the same handbook are two hits
+    and would otherwise be two identical chips on the page. De-duplication is
+    on `(scope, id)` — the *document* — rather than on the chunk, and the first
+    occurrence wins because that is the best-scoring one.
+    """
+    seen, out = set(), []
+    for row in rows or []:
+        key = (row.get("scope", ""), row.get("id", ""))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({"scope": row.get("scope", ""), "title": row.get("title", ""),
+                    "section": row.get("section", ""), "url": row.get("url", ""),
+                    "id": row.get("id", "")})
+    return out
+
+
 # --------------- request/response models --------------------------------
 class RepoCreate(BaseModel):
     url: str = ""
@@ -2784,10 +2804,16 @@ def create_app(container: Container | None = None) -> FastAPI:
                 # out, and a client that ignores the field keeps working
                 # unchanged. `capture_leads` travels with it so the caller knows
                 # whether offering a hand-off is even allowed on this link.
+                #
+                # `citations` travels here too, and deliberately not on the
+                # deltas: the source list is a property of the whole answer, and
+                # streaming it per chunk would make it flicker while the reply
+                # is still being written.
                 yield json.dumps({
                     "type": "done",
                     "no_answer": bool(outcome.get("no_answer")),
                     "capture_leads": bool(share.get("capture_leads", True)),
+                    "citations": _unique_citations(outcome.get("citations")),
                 }) + "\n"
             except Exception:  # noqa: BLE001 — never 500 mid-stream
                 log.exception("shared chat turn failed")

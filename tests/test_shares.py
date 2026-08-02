@@ -259,6 +259,23 @@ def test_share_page_states_the_ai_disclosure_in_static_markup(client: TestClient
     assert "Acme <docs>" not in page
 
 
+def test_share_page_ships_the_markdown_renderer_inline(client: TestClient, live_share):
+    """The page has no build step and fetches nothing but the API, so the
+    renderer has to arrive in the document itself — and it has to keep the two
+    properties the rest of it is worth nothing without."""
+    page = client.get(f"/s/{live_share['token']}").text
+
+    assert "__MD_JS__" not in page                 # the splice happened
+    assert "function md(" in page and "function esc(" in page
+    # No dependency and no build step: nothing is loaded from anywhere.
+    assert "<script src" not in page and "cdn" not in page.lower()
+    # Escape-then-transform, and the one attribute-producing transform checks
+    # its scheme. Both are asserted behaviourally in the browser; this catches
+    # someone deleting them from the source.
+    assert "function httpUrl(u)" in page and "if (!httpUrl(url)) return label" in page
+    assert 'rel="noopener noreferrer"' in page
+
+
 def _stream_events(response) -> list[dict]:
     return [json.loads(line) for line in response.text.splitlines() if line.strip()]
 
@@ -590,7 +607,7 @@ def test_an_answered_turn_reports_no_answer_false(client: TestClient, live_share
     turn = _ask(client, live_share, "what is in the handbook?")
 
     assert turn["last"] == {"type": "done", "no_answer": False,
-                            "capture_leads": True}
+                            "capture_leads": True, "citations": []}
 
 
 def test_an_unanswered_turn_flags_the_done_event(client: TestClient, container,
@@ -605,6 +622,74 @@ def test_an_unanswered_turn_flags_the_done_event(client: TestClient, container,
     # lead endpoint later recovers which question went unanswered.
     steps = container.chat.history(turn["conversation_id"])[-1]["steps"]
     assert any(s["kind"] == NO_ANSWER_STEP for s in steps)
+
+
+# --------------------------------------------------------------------------
+# citations on the done event
+# --------------------------------------------------------------------------
+
+def test_done_event_carries_the_sources_the_answer_was_grounded_on(
+        client: TestClient, container, live_share):
+    container.knowledge.add("org", "Org handbook",
+                            "Deployments use blue-green rollout.",
+                            source={"kind": "crawl",
+                                    "url": "https://acme.example/handbook"})
+
+    turn = _ask(client, live_share, "how do deployments work?")
+
+    cites = turn["last"]["citations"]
+    assert cites and cites[0]["title"] == "Org handbook"
+    assert cites[0]["url"] == "https://acme.example/handbook"
+    assert cites[0]["scope"] == "org" and cites[0]["id"]
+    # Once, at the end — never smeared across the deltas.
+    assert all("citations" not in e for e in turn["events"][:-1])
+
+
+def test_citations_are_one_chip_per_document_not_per_chunk(
+        client: TestClient, container, live_share):
+    """Retrieval is chunk-level, so a long document is several hits. A visitor
+    should see the document once."""
+    long_doc = "\n\n".join(
+        f"## Section {i}\n\nDeployments use blue-green rollout, step {i}. "
+        "Rollbacks flip the router back to the previous colour." for i in range(12))
+    container.knowledge.add("org", "Org handbook", long_doc,
+                            source={"kind": "crawl", "url": "https://acme.example/h"})
+
+    cites = _ask(client, live_share, "how do deployments work?")["last"]["citations"]
+
+    assert len(cites) == 1
+    assert cites[0]["id"]
+
+
+def test_citations_are_empty_when_nothing_was_retrieved(client: TestClient,
+                                                        live_share):
+    assert _ask(client, live_share, "anything at all?")["last"]["citations"] == []
+
+
+def test_a_source_without_a_crawl_origin_still_gets_a_citation(
+        client: TestClient, container, live_share):
+    """A note typed into the knowledge base has no URL. That is a chip with no
+    link, not a missing source."""
+    container.knowledge.add("org", "Org handbook", "Deployments use blue-green.")
+
+    cites = _ask(client, live_share, "how do deployments work?")["last"]["citations"]
+
+    assert cites and cites[0]["url"] == ""
+
+
+def test_citations_never_leak_a_scope_the_link_was_not_granted(
+        client: TestClient, container, live_share):
+    """The same boundary the prompt has: the chips must not name a document a
+    visitor was never allowed to see."""
+    container.knowledge.add("org", "Org handbook", "Deployments use blue-green rollout.")
+    container.knowledge.add("personal", "Private notes",
+                            "Deployments use blue-green rollout.")
+
+    cites = _ask(client, live_share, "how do deployments work?")["last"]["citations"]
+
+    assert cites
+    assert all(row["scope"] == "org" for row in cites)
+    assert all(row["title"] != "Private notes" for row in cites)
 
 
 def test_a_lead_records_the_question_the_material_could_not_answer(

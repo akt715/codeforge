@@ -39,6 +39,35 @@ def test_a_turn_never_inherits_the_previous_turns_steps(client, indexed_repo):
     assert len(answers[1]["steps"]) <= len(answers[0]["steps"]) * 2
 
 
+def test_general_chat_skips_repository_and_knowledge_retrieval(client, container, indexed_repo):
+    """A nearest-neighbour index must not turn a greeting into fake context."""
+    container.knowledge.add("org", "Leave policy", "Employees receive 25 days of leave.")
+    convo = client.post("/api/conversations", json={"repo_id": indexed_repo}).json()
+    client.post(f"/api/conversations/{convo['id']}/messages",
+                json={"text": "Hello, who are you?"})
+
+    answer = client.get(f"/api/conversations/{convo['id']}/messages").json()[-1]
+    assert [s["kind"] for s in answer["steps"]] == ["model"]
+
+
+def test_internal_questions_retrieve_only_the_needed_source(client, container, indexed_repo):
+    container.knowledge.add("org", "Leave policy", "Employees receive 25 days of leave.")
+
+    repo_convo = client.post("/api/conversations", json={"repo_id": indexed_repo}).json()
+    client.post(f"/api/conversations/{repo_convo['id']}/messages",
+                json={"text": "Where is the add function defined?"})
+    repo_answer = client.get(f"/api/conversations/{repo_convo['id']}/messages").json()[-1]
+    assert "retrieval" in [s["kind"] for s in repo_answer["steps"]]
+    assert "knowledge" not in [s["kind"] for s in repo_answer["steps"]]
+
+    kb_convo = client.post("/api/conversations", json={}).json()
+    client.post(f"/api/conversations/{kb_convo['id']}/messages",
+                json={"text": "What is the leave policy?"})
+    kb_answer = client.get(f"/api/conversations/{kb_convo['id']}/messages").json()[-1]
+    assert "knowledge" in [s["kind"] for s in kb_answer["steps"]]
+    assert "retrieval" not in [s["kind"] for s in kb_answer["steps"]]
+
+
 def test_messages_without_a_trace_read_back_as_an_empty_list(client, container):
     """Rows written before the column existed must not need special-casing."""
     convo = client.post("/api/conversations", json={}).json()

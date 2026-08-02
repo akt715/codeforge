@@ -189,6 +189,63 @@ def test_as_context_always_returns_something_when_budget_is_tiny(hybrid_containe
     assert kb.as_context("MSE", k=2, max_chars=50)
 
 
+def test_as_context_hands_back_structured_citations_when_asked(hybrid_container):
+    """The `[KB:...]` header is for the model; this list is for a UI that has to
+    show a visitor where an answer came from."""
+    kb = hybrid_container.knowledge
+    kb.add("org", "Lesson 03.05: Loss Functions", LESSON, path="docs/en.md",
+           source={"kind": "crawl", "url": "https://example.com/loss"})
+
+    cites: list[dict] = []
+    block = kb.as_context("why does MSE fail", k=3, citations=cites)
+
+    assert cites and len(cites) == block.count("[KB:org:")
+    for row in cites:
+        assert set(row) == {"scope", "title", "section", "url", "id"}
+        assert row["scope"] == "org"
+        assert row["title"] == "Lesson 03.05: Loss Functions"
+        assert row["url"] == "https://example.com/loss"
+        assert row["id"]
+        # Every citation names a chunk that is actually in the block.
+        assert f"[KB:org:{row['title']}" in block
+
+
+def test_as_context_citations_omit_chunks_the_budget_dropped(hybrid_container):
+    """A source the model never saw must not be advertised as one it used."""
+    kb = hybrid_container.knowledge
+    kb.add("org", "Loss", LESSON, path="docs/en.md")
+
+    full: list[dict] = []
+    kb.as_context("MSE squared difference", k=3, citations=full)
+    tiny: list[dict] = []
+    kb.as_context("MSE squared difference", k=3, max_chars=50, citations=tiny)
+
+    assert len(full) >= 1
+    assert len(tiny) == 1               # the one truncated block that is returned
+
+
+def test_as_context_citations_are_empty_for_a_manually_added_note(hybrid_container):
+    """No crawl origin means no URL — expected, not a failure; the renderer
+    shows those as unlinked."""
+    kb = hybrid_container.knowledge
+    kb.add("org", "Typed note", LESSON, path="docs/en.md")
+
+    cites: list[dict] = []
+    kb.as_context("MSE", k=2, citations=cites)
+
+    assert cites and all(row["url"] == "" for row in cites)
+
+
+def test_as_context_without_citations_is_unchanged(hybrid_container):
+    """Purely additive: every existing caller passes nothing and sees nothing."""
+    kb = hybrid_container.knowledge
+    kb.add("org", "Loss", LESSON, path="docs/en.md")
+    cites: list[dict] = []
+    assert (kb.as_context("MSE", k=2)
+            == kb.as_context("MSE", k=2, citations=cites))
+    assert cites
+
+
 # ---------------- upsert semantics -----------------------------------------
 def test_unchanged_content_is_detected(hybrid_container):
     kb = hybrid_container.knowledge

@@ -455,3 +455,8 @@ INFO:     127.0.0.1:50703 - "POST /api/public/share/cfs_Jq62qUex6PwDIorBwPs5ALz1
 INFO:     127.0.0.1:50724 - "POST /api/conversations HTTP/1.1" 201 Created
 2026-08-02 15:45:26,020 INFO    httpx: HTTP Request: POST http://localhost:11434/api/embed "HTTP/1.1 200 OK"
 INFO:     127.0.0.1:50725 - "POST /api/conversations/8f91deecaabc/messages HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50876 - "GET /api/health HTTP/1.1" 200 OK
+INFO:     Shutting down
+INFO:     Waiting for application shutdown.
+INFO:     Application shutdown complete.
+INFO:     Finished server process [6038]

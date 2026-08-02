@@ -72,6 +72,156 @@ _LEAD = """    <div id="lead" class="lead" hidden>
     </div>
 """
 
+# Spliced into the page script at `__MD_JS__`, so it shares the one IIFE and
+# declares nothing globally. It lives in its own *raw* string only because the
+# rest of `_PAGE` is not raw (see `buf.split("\\n")` down there) and a page of
+# regexes written with doubled backslashes is a page of latent typos.
+#
+# Why a hand-rolled renderer at all: this page ships zero dependencies and has
+# no build step — see the module docstring — and the markdown a grounded answer
+# actually uses is a small, closed subset.
+#
+# THE SECURITY PROPERTY IS THE ORDER. Everything is HTML-escaped first, then
+# markdown transforms run over the escaped text. The model's output reaches a
+# public, unauthenticated page, so nothing it writes may become a tag or an
+# attribute; the only live markup on screen is markup this code emitted. The
+# single transform that produces an attribute — `[text](url)` — is also the
+# single one that validates its input, and it renders anything that is not
+# http(s) as the plain text it should have been.
+#
+# Deliberately NOT supported: GFM tables. They are materially more parsing
+# surface than this page needs, and a half-rendered table reads worse than a
+# plain-text one. Noted here rather than handled badly.
+_MD_JS = r"""
+  // [KB:scope:title § section] markers are stripped from the prose: the same
+  // facts arrive structured on the `done` event and render as source chips, so
+  // inline they are only clutter.
+  // The leading spaces go with it, or every stripped marker leaves a gap and a
+  // sentence ends " ." instead of ".".
+  var KB_MARK = /[ \t]*\[KB:[^:]+:[^\]]+\]/g;
+
+  function esc(s) {
+    return String(s == null ? "" : s)
+      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+  }
+
+  function httpUrl(u) { return /^https?:\/\//i.test(String(u || "")); }
+
+  // Inline spans. `s` is ALREADY escaped — never call this on raw text.
+  function inline(s) {
+    // Code spans are lifted out first so markup inside them stays literal:
+    // `**not bold**` in backticks must render as asterisks.
+    var code = [];
+    s = s.replace(/`([^`\n]+)`/g, function (m, c) {
+      return "\u0000C" + (code.push(c) - 1) + "\u0000";
+    });
+    s = s.replace(/\[([^\]\n]+)\]\(([^)\s]+)\)/g, function (m, label, url) {
+      // javascript:, data:, vbscript:, a bare "onerror=…" — none of them are a
+      // link, so none of them get an href. The label survives as text.
+      if (!httpUrl(url)) return label + " (" + url + ")";
+      return '<a href="' + url + '" target="_blank" rel="noopener noreferrer">' +
+             label + "</a>";
+    });
+    s = s.replace(/\*\*([\s\S]+?)\*\*/g, "<strong>$1</strong>");
+    s = s.replace(/(^|[^*\w])\*(?!\s)([^*\n]+?)\*/g, "$1<em>$2</em>");
+    // The leading guard keeps snake_case identifiers out of it.
+    s = s.replace(/(^|[^_\w])_(?!\s)([^_\n]+?)_(?![\w_])/g, "$1<em>$2</em>");
+    return s.replace(/\u0000C(\d+)\u0000/g, function (m, i) {
+      return "<code>" + code[i] + "</code>";
+    });
+  }
+
+  function md(text) {
+    var lines = esc(String(text == null ? "" : text).replace(KB_MARK, "")).split("\n");
+    var out = [], para = [], list = "", i, m;
+
+    function closePara() {
+      if (!para.length) return;
+      // Joined with <br>, not a space: a model that put two facts on two lines
+      // meant two lines, and this bubble used to be pre-wrap.
+      out.push("<p>" + inline(para.join("<br>")) + "</p>");
+      para = [];
+    }
+    function closeList() { if (list) { out.push("</" + list + ">"); list = ""; } }
+    function openList(kind) {
+      if (list === kind) return;
+      closeList();
+      out.push("<" + kind + ">");
+      list = kind;
+    }
+
+    for (i = 0; i < lines.length; i++) {
+      var ln = lines[i];
+      if (/^\s*```/.test(ln)) {                        // fenced code, language optional
+        closePara(); closeList();
+        var body = [];
+        for (i++; i < lines.length && !/^\s*```/.test(lines[i]); i++) body.push(lines[i]);
+        out.push("<pre><code>" + body.join("\n") + "</code></pre>");
+        continue;
+      }
+      if ((m = ln.match(/^(#{1,4})\s+(.*)$/))) {
+        closePara(); closeList();
+        // Shifted down two levels: an <h1> inside a chat bubble is both a lie
+        // about the page outline and a typographic shout.
+        var lvl = m[1].length + 2;
+        out.push("<h" + lvl + ">" + inline(m[2]) + "</h" + lvl + ">");
+        continue;
+      }
+      if ((m = ln.match(/^\s*[-*]\s+(.*)$/))) {
+        closePara(); openList("ul");
+        out.push("<li>" + inline(m[1]) + "</li>");
+        continue;
+      }
+      if ((m = ln.match(/^\s*\d+[.)]\s+(.*)$/))) {
+        closePara(); openList("ol");
+        out.push("<li>" + inline(m[1]) + "</li>");
+        continue;
+      }
+      if (!ln.trim()) { closePara(); closeList(); continue; }
+      closeList();
+      para.push(ln);
+    }
+    closePara(); closeList();
+    return out.join("");
+  }
+
+  // "Sources" under a bot bubble, only for a turn that actually carried
+  // citations. Chips are built with textContent, never innerHTML: a title or
+  // section comes out of indexed material, which is no more trusted than the
+  // model's own words.
+  function sources(wrap, rows) {
+    if (!rows || !rows.length) return;
+    var box = document.createElement("div");
+    box.className = "sources";
+    var head = document.createElement("div");
+    head.className = "sources-h";
+    head.textContent = rows.length === 1 ? "Source" : "Sources";
+    box.appendChild(head);
+    var chips = document.createElement("div");
+    chips.className = "chips";
+    for (var i = 0; i < rows.length; i++) {
+      var row = rows[i] || {};
+      // No url (a note typed into the knowledge base, a file ingested from
+      // disk) is normal, not a broken link: it becomes an inert chip.
+      var linked = httpUrl(row.url);
+      var chip = document.createElement(linked ? "a" : "span");
+      if (linked) {
+        chip.href = row.url;
+        chip.target = "_blank";
+        chip.rel = "noopener noreferrer";
+      }
+      chip.className = "chip" + (linked ? "" : " inert");
+      chip.textContent = row.title || "Untitled";
+      chip.title = row.section ? (row.title || "Untitled") + " § " + row.section
+                               : (row.title || "Untitled");
+      chips.appendChild(chip);
+    }
+    box.appendChild(chips);
+    wrap.appendChild(box);
+  }
+"""
+
 _PAGE = """<div id="app">
 __HEADER__
   <main id="log" aria-live="polite">
@@ -107,11 +257,49 @@ __LEAD__
   main { flex: 1; overflow-y: auto; padding: 18px; }
   .msg { display: flex; margin-bottom: 14px; }
   .msg.me { justify-content: flex-end; }
+  /* The bot's turn stacks: bubble, then its sources. `.msg` is a flex row for
+     the me/them alignment, so a column here is what puts the chips underneath
+     rather than beside. */
+  .msg.bot { flex-direction: column; align-items: flex-start; }
   .bubble { max-width: 82%; padding: 10px 13px; border-radius: 14px;
             background: var(--bot); white-space: pre-wrap;
             overflow-wrap: anywhere; }
   .msg.me .bubble { background: var(--accent); color: #fff; }
   .msg.err .bubble { background: #fef2f2; color: #b91c1c; }
+  /* Markdown-rendered bubbles bring their own block spacing, so pre-wrap would
+     double every gap. The plain-text bubbles (the visitor's own words, errors)
+     keep it. */
+  .bubble.md { white-space: normal; }
+  .bubble.md > :first-child { margin-top: 0; }
+  .bubble.md > :last-child { margin-bottom: 0; }
+  .bubble.md p { margin: 0 0 9px; }
+  .bubble.md h3, .bubble.md h4, .bubble.md h5, .bubble.md h6 {
+            margin: 14px 0 6px; font-size: 15px; font-weight: 650;
+            line-height: 1.35; }
+  .bubble.md ul, .bubble.md ol { margin: 0 0 9px; padding-left: 20px; }
+  .bubble.md li { margin: 3px 0; }
+  .bubble.md a { color: var(--accent); }
+  .bubble.md code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+            font-size: 13px; background: var(--bg); border: 1px solid var(--line);
+            border-radius: 5px; padding: 1px 4px; }
+  .bubble.md pre { margin: 0 0 9px; padding: 10px 12px; overflow-x: auto;
+            background: var(--bg); border: 1px solid var(--line);
+            border-radius: 10px; }
+  .bubble.md pre code { border: 0; padding: 0; background: none; }
+  .sources { max-width: 82%; margin-top: 9px; }
+  .sources-h { font-size: 11px; font-weight: 600; letter-spacing: .05em;
+               text-transform: uppercase; color: var(--muted); margin-bottom: 5px; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chip { display: inline-block; max-width: 100%; padding: 4px 10px;
+          border: 1px solid var(--line); border-radius: 999px;
+          background: var(--bot); font-size: 12px; line-height: 1.4;
+          text-decoration: none; white-space: nowrap; overflow: hidden;
+          text-overflow: ellipsis; }
+  a.chip { color: var(--accent); border-color: var(--accent); }
+  a.chip:hover { background: var(--accent); color: #fff; }
+  /* A source with no URL to open is still worth naming — it just must not look
+     like something you can click. */
+  .chip.inert { color: var(--muted); cursor: default; }
   .composer { border-top: 1px solid var(--line); padding: 10px 18px 16px; }
   .disclosure { margin: 0 0 8px; font-size: 12px; color: var(--muted); }
   form { display: flex; gap: 8px; }
@@ -149,7 +337,7 @@ __EMBED_CSS__</style>
   // hidden with CSS a visitor could re-enable.
   var lead = document.getElementById("lead");
   var conversationId = "";
-
+__MD_JS__
   function bubble(text, cls) {
     var wrap = document.createElement("div");
     wrap.className = "msg " + cls;
@@ -171,6 +359,11 @@ __EMBED_CSS__</style>
     bubble(text, "me");
     var out = bubble("…", "bot");
     var first = true;
+    // The raw markdown is kept and the whole bubble re-rendered on every
+    // delta. Incremental HTML would mean parsing a half-written `**` or an
+    // unclosed fence, which is how a renderer starts emitting broken markup;
+    // one answer's worth of text re-rendered a few dozen times costs nothing.
+    var raw = "";
 
     try {
       var res = await fetch("/api/public/share/" + TOKEN + "/message", {
@@ -199,16 +392,22 @@ __EMBED_CSS__</style>
           if (ev.type === "meta" && ev.conversation_id) {
             conversationId = ev.conversation_id;
           } else if (ev.type === "delta") {
-            if (first) { out.textContent = ""; first = false; }
-            out.textContent += ev.text;
+            if (first) { out.className = "bubble md"; first = false; }
+            raw += ev.text;
+            // Safe despite innerHTML: `md` escapes before it transforms, so
+            // every tag here was written by `md` itself.
+            out.innerHTML = md(raw);
             log.scrollTop = log.scrollHeight;
           } else if (ev.type === "done") {
+            // Where the answer came from, rendered once the answer is whole —
+            // the field is absent on older servers, hence the guard.
+            sources(out.parentElement, ev.citations);
             // The one turn where a human hand-off is worth offering: the
             // material did not contain the answer.
             if (ev.no_answer && lead && conversationId) {
               lead.hidden = false;
-              log.scrollTop = log.scrollHeight;
             }
+            log.scrollTop = log.scrollHeight;
           } else if (ev.type === "error") {
             throw new Error(ev.error || "Something went wrong.");
           }
@@ -217,6 +416,9 @@ __EMBED_CSS__</style>
       if (first) out.textContent = "(no answer returned)";
     } catch (err) {
       out.parentElement.className = "msg err";
+      // Back to a plain-text bubble: an error is our own string, not markdown,
+      // and a partial answer must not be left on screen next to a failure.
+      out.className = "bubble";
       out.textContent = err.message || String(err);
     } finally {
       send.disabled = false;
@@ -410,6 +612,7 @@ def render(brand: str, label: str, token: str, accent: str = "",
     body = (_PAGE
             .replace("__HEADER__", "" if embed else _HEADER)
             .replace("__LEAD__", _LEAD if capture_leads else "")
+            .replace("__MD_JS__", _MD_JS)
             .replace("__EMBED_CSS__", _EMBED_CSS if embed else "")
             .replace("__BRAND__", html.escape(brand))
             .replace("__LABEL__", html.escape(label))

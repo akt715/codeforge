@@ -565,7 +565,8 @@ class KnowledgeService:
         return sorted(best.values(), key=lambda h: h["score"], reverse=True)[:k]
 
     def as_context(self, query: str, k: int = 4, max_chars: int = 6000,
-                   scopes: list[str] | None = None) -> str:
+                   scopes: list[str] | None = None,
+                   citations: list | None = None) -> str:
         """Knowledge block for the chat prompt; empty string when nothing relevant.
 
         Chunk-level, with a citation on each block, so the model can attribute a
@@ -576,8 +577,31 @@ class KnowledgeService:
         None (all scopes); a shared read-only link passes exactly the one scope
         it was granted, so a visitor cannot pull `personal` or `team` material
         through a link that was only meant to expose `org`.
+
+        `citations`, when given, is filled with one
+        `{"scope", "title", "section", "url", "id"}` dict per chunk that
+        actually made it into the returned block — the same facts the flattened
+        `[KB:...]` header carries, but still structured, so a caller can render
+        a real source list instead of re-parsing prose. Chunks considered and
+        dropped by the `max_chars` cut are not listed: they are not in the
+        context, so nothing in the answer can rest on them. An out-parameter
+        rather than a second return value because every existing caller wants
+        only the string, and this stays purely additive for them.
+
+        `url` is empty for anything that did not come from a crawl (a note typed
+        into the UI, a lesson ingested from disk); that is expected, not a
+        failure, and a renderer should show those as unlinked.
         """
         parts, used = [], 0
+
+        def cite(hit: dict, section: str) -> None:
+            if citations is None:
+                return
+            citations.append({"scope": hit["scope"], "title": hit["title"],
+                              "section": section,
+                              "url": (hit.get("source") or {}).get("url", ""),
+                              "id": hit["id"]})
+
         for h in self.search_chunks(query, scopes=scopes, k=k):
             where = h.get("citation") or h.get("section") or ""
             header = f"[KB:{h['scope']}:{h['title']}" + (f" § {where}" if where else "") + "]"
@@ -585,9 +609,11 @@ class KnowledgeService:
             if used + len(block) > max_chars:
                 if not parts:                      # always return something usable
                     parts.append(block[:max_chars])
+                    cite(h, where)
                 break
             parts.append(block)
             used += len(block)
+            cite(h, where)
         return "\n\n".join(parts)
 
     # ---- chunk helpers -------------------------------------------------------
