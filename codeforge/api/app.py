@@ -21,6 +21,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from codeforge import __version__
 from codeforge.api import share_page
+from codeforge.claims.routes import register_claims_routes
 from codeforge.container import Container
 from codeforge.flows.report import REPORT_CLAIM, build_trace, render_report
 from codeforge.observability import LOG_BUFFER, METRICS
@@ -2908,6 +2909,13 @@ def create_app(container: Container | None = None) -> FastAPI:
             body = share_page.embed_script(token, brand=brand["name"],
                                            accent=brand["accent"])
         return _embeddable(Response(body, media_type="application/javascript"))
+
+    # ---------------- claims intake ------------------------------------------
+    # Registered as a group from codeforge/claims/routes.py. It must come
+    # before the SPA catch-all below (which swallows everything not already
+    # matched), and its own internal ordering — /claims/stats before
+    # /claims/{claim_id} — is enforced inside that module.
+    register_claims_routes(app, c, dep)
 
     # ---------------- static UI --------------------------------------------
     # Installed package first (dist bundled at codeforge/ui by the build

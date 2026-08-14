@@ -269,6 +269,139 @@ CREATE TABLE IF NOT EXISTS crawl_page_chunks (
 CREATE INDEX IF NOT EXISTS idx_page_chunks_page ON crawl_page_chunks(page_id);
 CREATE INDEX IF NOT EXISTS idx_page_chunks_source ON crawl_page_chunks(source_id);
 CREATE INDEX IF NOT EXISTS idx_page_chunks_doc ON crawl_page_chunks(document_id);
+
+-- ==================== insurance claims intake =============================
+-- See codeforge/claims/store.py. Two shapes here are load-bearing rather than
+-- incidental:
+--
+-- `claim_extractions` is APPEND-ONLY and versioned. A reviewer correction
+-- writes version N+1; nothing ever UPDATEs a row. That is what makes the
+-- history reviewable and a rollback possible, and it is why there is no
+-- `updated_at` on that table — a row never changes after it is written.
+--
+-- The searchable columns on `claims` (policy_number, claimant_name, queue, …)
+-- are denormalised copies of values that also live inside the extraction JSON.
+-- Duplicated deliberately: the work-queue list view is the hottest query in the
+-- module and it has to be an indexed lookup, not a JSON scan of the book.
+CREATE TABLE IF NOT EXISTS claims (
+    id TEXT PRIMARY KEY,
+    external_id TEXT,                 -- sender's own reference (Message-ID, broker ref)
+    channel TEXT NOT NULL,            -- email|web_form|rest_api|portal|upload|manual
+    status TEXT NOT NULL,             -- received|processing|needs_review|pending_approval|
+                                      -- approved|rejected|exception|completed
+    review_level TEXT,                -- auto|standard|senior|specialist
+    queue TEXT,                       -- "<claim_type>-<review_level>", slugified
+    policy_number TEXT,
+    claim_number TEXT,                -- assigned by the book of record at commit
+    claimant_name TEXT,
+    incident_date TEXT,               -- ISO-8601
+    incident_type TEXT,
+    estimated_damage REAL DEFAULT 0,
+    overall_confidence REAL DEFAULT 0,
+    assigned_to TEXT,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    submitted_body TEXT               -- the covering note, kept for reprocessing
+);
+CREATE INDEX IF NOT EXISTS idx_claims_status ON claims(status);
+CREATE INDEX IF NOT EXISTS idx_claims_policy ON claims(policy_number);
+
+CREATE TABLE IF NOT EXISTS claim_documents (
+    id TEXT PRIMARY KEY,
+    claim_id TEXT NOT NULL REFERENCES claims(id),
+    filename TEXT,
+    media_type TEXT,
+    doc_type TEXT,                    -- acord_form|claim_form|police_report|…
+    page_count INTEGER DEFAULT 0,
+    confidence REAL DEFAULT 0,        -- the reading engine's own confidence
+    engine TEXT,                      -- adapter name (local|azure|google|textract)
+    text TEXT,                        -- extracted text; the original bytes are NOT stored
+    warnings TEXT,                    -- JSON array
+    created_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS claim_extractions (
+    id TEXT PRIMARY KEY,
+    claim_id TEXT NOT NULL REFERENCES claims(id),
+    version INTEGER NOT NULL,         -- 1-based; append-only, see the note above
+    payload TEXT NOT NULL,            -- ClaimExtraction JSON
+    overall_confidence REAL DEFAULT 0,
+    prompt_version TEXT,              -- claims_extract@v1 | claims_extract@v2-strict | …
+    model TEXT,
+    created_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS claim_issues (
+    id TEXT PRIMARY KEY,
+    claim_id TEXT NOT NULL REFERENCES claims(id),
+    extraction_id TEXT,               -- the extraction version these were raised against
+    code TEXT NOT NULL,               -- MISSING_FIELD | EXPIRED_POLICY | …
+    severity TEXT NOT NULL,           -- info|warning|error|blocker
+    field TEXT,                       -- dotted path when field-scoped
+    message TEXT,
+    detail TEXT,                      -- JSON
+    source TEXT,                      -- rule|lookup|llm
+    resolved INTEGER DEFAULT 0,       -- superseded by a later validation pass
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_claim_issues_claim ON claim_issues(claim_id);
+
+CREATE TABLE IF NOT EXISTS claim_classifications (
+    id TEXT PRIMARY KEY,
+    claim_id TEXT NOT NULL REFERENCES claims(id),
+    payload TEXT NOT NULL,            -- Classification JSON
+    created_at REAL NOT NULL
+);
+
+-- The commit gate's source of truth. `pipeline.commit` reads this table on
+-- every call — never a status column, never an in-memory flag.
+CREATE TABLE IF NOT EXISTS claim_approvals (
+    id TEXT PRIMARY KEY,
+    claim_id TEXT NOT NULL REFERENCES claims(id),
+    gate TEXT NOT NULL,               -- record_creation|policy_override|escalation|…
+    status TEXT NOT NULL,             -- pending|approved|rejected
+    actor TEXT,                       -- the human identity that decided
+    note TEXT,
+    requested_at REAL NOT NULL,
+    decided_at REAL
+);
+
+CREATE TABLE IF NOT EXISTS claim_exceptions (
+    id TEXT PRIMARY KEY,
+    claim_id TEXT NOT NULL REFERENCES claims(id),
+    code TEXT NOT NULL,               -- OCR_FAILURE|LLM_FAILURE|TIMEOUT|RATE_LIMIT|…
+    stage TEXT NOT NULL,
+    message TEXT,
+    detail TEXT,                      -- JSON
+    attempts INTEGER DEFAULT 0,
+    status TEXT NOT NULL,             -- open|resolved
+    created_at REAL NOT NULL,
+    resolved_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_claim_exceptions_status ON claim_exceptions(status);
+
+CREATE TABLE IF NOT EXISTS claim_audit (
+    id TEXT PRIMARY KEY,
+    claim_id TEXT NOT NULL REFERENCES claims(id),
+    stage TEXT NOT NULL,              -- intake|classify_documents|ocr|…|commit
+    action TEXT,                      -- ok|flagged|failed|awaiting_approval|committed|…
+    actor TEXT,                       -- 'system' for automated stages
+    model TEXT,
+    prompt_version TEXT,
+    confidence REAL DEFAULT 0,
+    detail TEXT,                      -- JSON, PII-redacted (see security.redact_pii)
+    duration_ms INTEGER DEFAULT 0,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_claim_audit_claim ON claim_audit(claim_id, created_at);
+
+CREATE TABLE IF NOT EXISTS claim_comments (
+    id TEXT PRIMARY KEY,
+    claim_id TEXT NOT NULL REFERENCES claims(id),
+    actor TEXT,
+    body TEXT,
+    created_at REAL NOT NULL
+);
 """
 
 # Columns added after a table's original CREATE TABLE shipped. `CREATE TABLE

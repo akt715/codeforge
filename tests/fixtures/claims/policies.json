@@ -1,0 +1,53 @@
+{
+  "_comment": "Seed policies for the claims suite. Shape is the policy record documented in claims-module-contract.md section 5.",
+  "policies": [
+    {
+      "policy_number": "POL-000123",
+      "customer_id": "CUS-9001",
+      "coverage_type": "auto",
+      "status": "active",
+      "effective_date": "2020-01-01",
+      "expiry_date": "2099-01-01",
+      "coverage_limit": 50000.0,
+      "deductible": 500.0,
+      "insured_name": "Jordan Reyes",
+      "email": "jordan@example.com"
+    },
+    {
+      "policy_number": "POL-000999",
+      "customer_id": "CUS-9002",
+      "coverage_type": "auto",
+      "status": "expired",
+      "effective_date": "2018-01-01",
+      "expiry_date": "2020-01-01",
+      "coverage_limit": 50000.0,
+      "deductible": 500.0,
+      "insured_name": "Sam Okafor",
+      "email": "sam@example.com"
+    },
+    {
+      "policy_number": "POL-000777",
+      "customer_id": "CUS-9003",
+      "coverage_type": "auto",
+      "status": "active",
+      "effective_date": "2020-01-01",
+      "expiry_date": "2099-01-01",
+      "coverage_limit": 1000.0,
+      "deductible": 250.0,
+      "insured_name": "Ada Lovelace",
+      "email": "ada@example.com"
+    },
+    {
+      "policy_number": "POL-000555",
+      "customer_id": "CUS-9004",
+      "coverage_type": "property",
+      "status": "active",
+      "effective_date": "2098-01-01",
+      "expiry_date": "2099-01-01",
+      "coverage_limit": 250000.0,
+      "deductible": 1000.0,
+      "insured_name": "Grace Hopper",
+      "email": "grace@example.com"
+    }
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "_comment": "A well-formed submission that should sail through the pipeline: known active policy, past incident date, one legible document, everything consistent.",
+  "channel": "email",
+  "external_id": "EML-1001",
+  "subject": "Auto claim for policy POL-000123",
+  "body": "Hello, I am filing a claim under policy POL-000123. On 2025-03-14 my vehicle was rear-ended at 44 Bridge Street, Portland. The repair estimate is $4,250.00. Regards, Jordan Reyes",
+  "sender": "jordan@example.com",
+  "metadata": {"mailbox": "claims-intake"},
+  "documents": [
+    {
+      "filename": "acord-auto-loss-notice.txt",
+      "media_type": "text/plain",
+      "text": "ACORD 1 AUTOMOBILE LOSS NOTICE\nPolicy Number: POL-000123\nInsured: Jordan Reyes\nEmail: jordan@example.com\nPhone: 555-010-2244\nDate of Loss: 2025-03-14\nType of Loss: collision\nLocation: 44 Bridge Street, Portland\nDescription: Vehicle was rear-ended while stationary at a traffic light.\nEstimated Damage: $4,250.00\nVehicle: 2019 Toyota Corolla VIN 1HGCM82633A004352 plate ABC-1234\n"
+    }
+  ]
+}

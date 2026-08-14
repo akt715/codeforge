@@ -11,11 +11,15 @@ Three small services on document storage (purposes `auth` and `audit`):
   (disabled node type fails the run before execution).
 - `AuditLog` — append-only trail of mutating API calls and approval-link
   resolutions: who did what, when, with what outcome.
+
+Plus `redact_pii`, a text masker applied to anything long-lived that was
+derived from customer data (claims audit blobs, log lines).
 """
 
 from __future__ import annotations
 
 import hashlib
+import re
 import secrets
 import time
 import uuid
@@ -25,6 +29,57 @@ ROLE_ORDER = {"viewer": 0, "operator": 1, "admin": 2}
 
 def role_at_least(role: str, required: str) -> bool:
     return ROLE_ORDER.get(role, -1) >= ROLE_ORDER[required]
+
+
+# Ordered most-specific first and applied in sequence, because the patterns
+# genuinely overlap: an unformatted 16-digit card number is also a valid match
+# for the phone pattern, and masking it as a phone number would leak four more
+# digits than masking it as a card does.
+_PII_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
+    # local part kept to one character: enough for a human to recognise "was
+    # that the jordan@ address?" without the value being usable.
+    ("email", re.compile(r"\b([A-Za-z0-9])[A-Za-z0-9._%+-]*@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
+     r"\1***@***"),
+    ("card", re.compile(r"\b(?:\d[ -]?){13,19}\b"), "[card-redacted]"),
+    ("ssn", re.compile(r"\b\d{3}-\d{2}-\d{4}\b"), "***-**-****"),
+    # Last four kept: it is what a caller is asked to confirm on the phone, and
+    # it is not enough to reach anybody.
+    ("phone", re.compile(r"(?<![\d.])(\+?\d[\d().\- ]{6,}\d)(?![\d.])"), None),
+)
+
+
+def redact_pii(text: str) -> str:
+    """Mask emails, phone numbers, SSN-like strings and card numbers.
+
+    Deliberately lossy but *recognisable* — `j***@***`, `***-***-1234` — rather
+    than blanket `[redacted]`. An audit trail exists to be read, and a support
+    engineer needs to be able to tell two claimants apart in it; a trail where
+    every contact detail is the same opaque token is compliant and useless.
+
+    This is a defence in depth, not a parser: it will mask the occasional
+    innocent long number, and a determined free-text field can smuggle a phone
+    number past it in words. It is applied to text that has *already* been
+    minimised (document bytes never reach the audit trail at all — only ids and
+    hashes), and it makes the common accidental disclosure much less likely.
+    """
+    if not text:
+        return text
+    out = str(text)
+    for name, pattern, replacement in _PII_PATTERNS:
+        if name == "phone":
+            out = pattern.sub(_mask_phone, out)
+        else:
+            out = pattern.sub(replacement, out)
+    return out
+
+
+def _mask_phone(match: re.Match[str]) -> str:
+    digits = re.sub(r"\D", "", match.group(1))
+    # Below 7 digits it is not a phone number; it is a reference, a page count
+    # or a policy fragment, and masking those makes the trail unreadable.
+    if len(digits) < 7:
+        return match.group(0)
+    return f"***-***-{digits[-4:]}"
 
 
 class ApiKeyService:

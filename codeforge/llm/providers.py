@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import tempfile
@@ -920,6 +921,14 @@ class MockProvider(LLMProvider):
                            "content": "def test_generated_by_mock():\n"
                                       "    assert True\n"}],
                 "notes": "Mock test generation (llm_provider=mock)."})
+        if "TASK:claims_extract" in system:
+            return json.dumps({"fields": _mock_claim_fields(user_text)})
+        if "TASK:claims_verify" in system:
+            return json.dumps({"verdicts": _mock_claim_verdicts(user_text)})
+        if "TASK:claims_validate" in system:
+            return json.dumps({"issues": _mock_claim_validation(user_text)})
+        if "TASK:claims_classify" in system:
+            return json.dumps(_mock_claim_classification(user_text))
         if "TASK:shared-chat" in system:
             # Checked before TASK:chat purely for readability — the markers do
             # not overlap as substrings.
@@ -929,3 +938,164 @@ class MockProvider(LLMProvider):
             return ("(mock) Based on the retrieved context, here is what I found:\n\n"
                     + user_text[:500])
         return "(mock response)"
+
+
+# --------------------------------------------------------------------------
+# claims-module mock responses
+# --------------------------------------------------------------------------
+# These scrape the prompt rather than returning constants. A mock that always
+# answers "POL-000123" makes every claims test pass regardless of whether the
+# document reached the model at all — which is the one thing those tests exist
+# to prove. Scraping means the mock's output moves when its input moves, so a
+# broken OCR stage or a prompt that forgot to include the document text shows
+# up as a claim with no policy number, exactly as it would in production.
+
+_POLICY_RE = re.compile(r"\b[A-Z]{2,4}-\d{4,10}\b")
+_ISO_DATE_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
+_LOOSE_DATE_RE = re.compile(r"\b\d{1,2}[/-]\d{1,2}[/-]\d{4}\b")
+_AMOUNT_RE = re.compile(r"(?:\$|USD\s*)\s?(\d[\d,]*(?:\.\d{2})?)")
+_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_PHONE_RE = re.compile(
+    r"(?:\+?1[ .-]?)?(?:\(\d{3}\)|\b\d{3})[ .-]?\d{3}[ .-]?\d{4}\b")
+_NAME_RE = re.compile(
+    r"(?:claimant|insured|policyholder|reported by|name)\s*[:\-]\s*([A-Z][\w'-]+(?: [A-Z][\w'-]+)+)",
+    re.I)
+_VIN_RE = re.compile(r"\b[A-HJ-NPR-Z0-9]{17}\b")
+
+#: Incident keyword → the value the mock reports for `claim.incident_type`.
+_INCIDENT_KEYWORDS = (
+    ("collision", ("collision", "rear-end", "rear end", "crash", "collided")),
+    ("theft", ("theft", "stolen", "burglary", "break-in")),
+    ("fire", ("fire", "smoke damage", "burned")),
+    ("water_damage", ("water damage", "burst pipe", "leak", "flood")),
+    ("hail", ("hail", "storm damage", "wind damage")),
+    ("vandalism", ("vandalism", "graffiti", "keyed")),
+    ("bodily_injury", ("injury", "injured", "whiplash", "fracture")),
+)
+_COVERAGE_KEYWORDS = (("auto", ("auto", "vehicle", "car", "collision", "vin")),
+                      ("property", ("property", "home", "dwelling", "roof")),
+                      ("medical", ("medical", "hospital", "diagnosis", "physician")))
+
+
+def _mock_field(value, confidence: float, evidence: str = "") -> dict:
+    return {"value": value, "confidence": confidence, "page": 1,
+            "evidence": (evidence or str(value))[:200]}
+
+
+def _keyword_value(text: str, table) -> str:
+    lowered = text.lower()
+    for value, keywords in table:
+        if any(k in lowered for k in keywords):
+            return value
+    return ""
+
+
+def _mock_claim_fields(text: str) -> dict:
+    """Scrape a plausible extraction out of whatever document text was sent."""
+    fields: dict[str, dict] = {}
+
+    policy = _POLICY_RE.search(text)
+    if policy:
+        fields["policy.policy_number"] = _mock_field(policy.group(0), 0.93)
+
+    date_match = _ISO_DATE_RE.search(text) or _LOOSE_DATE_RE.search(text)
+    if date_match:
+        fields["claim.incident_date"] = _mock_field(date_match.group(0), 0.88)
+
+    amount = _AMOUNT_RE.search(text)
+    if amount:
+        fields["claim.estimated_damage"] = _mock_field(
+            amount.group(1), 0.85, evidence=amount.group(0))
+
+    email = _EMAIL_RE.search(text)
+    if email:
+        fields["claimant.email"] = _mock_field(email.group(0), 0.9)
+
+    phone = _PHONE_RE.search(text)
+    if phone:
+        fields["claimant.phone"] = _mock_field(phone.group(0), 0.82)
+
+    name = _NAME_RE.search(text)
+    if name:
+        fields["claimant.name"] = _mock_field(name.group(1), 0.87)
+
+    vin = _VIN_RE.search(text)
+    if vin:
+        fields["supporting.vehicle.vin"] = _mock_field(vin.group(0), 0.9)
+
+    incident = _keyword_value(text, _INCIDENT_KEYWORDS)
+    if incident:
+        fields["claim.incident_type"] = _mock_field(incident, 0.86)
+    coverage = _keyword_value(text, _COVERAGE_KEYWORDS)
+    if coverage:
+        fields["policy.coverage_type"] = _mock_field(coverage, 0.8)
+
+    # First line of the document body, not of the prompt: the extractor
+    # prefixes a "Document: …" header, and reporting that back as the claim
+    # description would be the mock describing the harness rather than the
+    # claim.
+    _, _, document = text.partition("---")
+    first_line = next((ln.strip() for ln in (document or text).splitlines() if ln.strip()), "")
+    if first_line:
+        fields["claim.description"] = _mock_field(first_line[:300], 0.7)
+    return fields
+
+
+def _mock_claim_verdicts(text: str) -> dict:
+    """Support each field only when its value actually appears in the source.
+
+    The verify prompt is `Source text:\n<corpus>\n\nFields:\n- path: 'value'`,
+    so the mock can do a genuine (if crude) groundedness check rather than
+    rubber-stamping — which means the self-validation stage is exercised for
+    real offline, including the confidence halving on a rejected field.
+    """
+    source, _, listing = text.partition("Fields:")
+    verdicts: dict[str, dict] = {}
+    for line in listing.splitlines():
+        match = re.match(r"\s*-\s*([\w.\[\]]+):\s*(.*)$", line)
+        if not match:
+            continue
+        path, value = match.group(1), match.group(2).strip().strip("'\"")
+        supported = bool(value) and value.lower() in source.lower()
+        verdicts[path] = {"supported": supported,
+                          "note": "" if supported else "value not found in the source text"}
+    return verdicts
+
+
+def _mock_claim_validation(text: str) -> list[dict]:
+    """Only ever the two codes the layer is permitted to raise, and only when
+    the prompt itself contains a contradiction marker — so the offline path
+    exercises both the 'model found something' and 'model found nothing'
+    branches without inventing issues on every claim."""
+    lowered = text.lower()
+    if any(marker in lowered for marker in ("however", "contradict", "actually occurred",
+                                            "correction:", "disagree")):
+        return [{"code": "CONFLICTING_INFO", "field": "claim.description",
+                 "severity": "warning",
+                 "message": "the narrative appears to contradict the structured fields"}]
+    return []
+
+
+def _mock_claim_classification(text: str) -> dict:
+    amount_match = _AMOUNT_RE.search(text)
+    amount = float(amount_match.group(1).replace(",", "")) if amount_match else 0.0
+    claim_type = _keyword_value(text, _COVERAGE_KEYWORDS) or "other"
+    incident = _keyword_value(text, _INCIDENT_KEYWORDS)
+    severity = ("critical" if amount >= 100_000 else "high" if amount >= 25_000
+                else "medium" if amount >= 5_000 else "low")
+    urgency = "urgent" if incident == "bodily_injury" else "routine"
+    return {
+        "claim_type": claim_type,
+        "severity": severity,
+        "urgency": urgency,
+        "complexity": "complex" if amount >= 50_000 else "moderate",
+        "fraud_indicators": [],
+        "fraud_score": 0.0,
+        "review_level": "standard",
+        "confidence": 0.8,
+        "reasoning": (f"Mock triage (llm_provider=mock): read as a {claim_type} claim"
+                      + (f" involving {incident}" if incident else "")
+                      + f" with an estimated loss of {amount:,.2f}, so severity is "
+                      f"{severity} and urgency {urgency}."),
+        "evidence": [amount_match.group(0)] if amount_match else [],
+    }

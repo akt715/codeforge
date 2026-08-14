@@ -1,0 +1,21 @@
+{
+  "_comment": "Deliberately hostile submission: malformed policy number, incident date in the future, no claimant name, malformed email/phone, and two documents that disagree about the amount.",
+  "channel": "web_form",
+  "external_id": "WEB-2002",
+  "subject": "claim??",
+  "body": "policy POLICY_12 something happened on 2099-12-31, damages maybe 9000 maybe 40000, contact me at not-an-email",
+  "sender": "not-an-email",
+  "metadata": {},
+  "documents": [
+    {
+      "filename": "note.txt",
+      "media_type": "text/plain",
+      "text": "Policy Number: POLICY_12\nDate of Loss: 2099-12-31\nEstimated Damage: $9,000.00\nPhone: 12\nEmail: not-an-email\n"
+    },
+    {
+      "filename": "second-estimate.txt",
+      "media_type": "text/plain",
+      "text": "REPAIR ESTIMATE\nPolicy Number: POLICY_12\nDate of Loss: 2099-12-31\nEstimated Damage: $40,000.00\n"
+    }
+  ]
+}

@@ -95,6 +95,8 @@ SECRET_FIELDS = frozenset({
     "google_drive_access_token",
     "sharepoint_access_token", "sharepoint_client_secret",
     "gcp_service_account_json",
+    "claims_azure_key", "claims_google_key", "claims_textract_token",
+    "claims_policy_api_token",
 })
 
 # Allowed values for the selectable backends, used to validate runtime edits.
@@ -274,6 +276,32 @@ class Settings(BaseSettings):
                                            # ("" = http://localhost:<api_port>)
     brand_name: str = "CodeForge"          # product name in the UI + client reports
     brand_accent: str = ""                 # hex accent color ("" = CodeForge indigo)
+
+    # --- claims intake ----------------------------------------------------
+    # Every value has a safe default: the claims module boots and processes a
+    # claim end-to-end with no configuration, no keys and no network, the same
+    # way the mock LLM provider lets the rest of the platform run offline.
+    claims_document_ai: str = "local"       # local | azure | google | textract
+    # Below this, a field is flagged LOW_CONFIDENCE and the claim cannot be
+    # auto-approved. 0.75 is the point at which a field is worth a human's
+    # attention but not automatically wrong.
+    claims_confidence_threshold: float = 0.75
+    # The auto-approval bar, deliberately far above the flag threshold: a claim
+    # that writes to the book of record without anyone reading it has to be
+    # near-perfect AND have a clean validation report (see pipeline._stage_gate).
+    claims_auto_approve_threshold: float = 0.95
+    claims_retry_attempts: int = 3
+    claims_retry_base_s: float = 1.0        # exponential backoff base; tests set ~0.01
+    claims_duplicate_window_days: int = 30
+    claims_azure_endpoint: str = ""         # https://<resource>.cognitiveservices.azure.com
+    claims_azure_key: str = ""
+    claims_google_processor: str = ""       # projects/<p>/locations/<l>/processors/<id>
+    claims_google_key: str = ""
+    claims_textract_endpoint: str = ""      # signing proxy; see TextractDocumentAI
+    claims_textract_token: str = ""
+    claims_policy_api_url: str = ""         # policy admin system base URL
+    claims_policy_api_token: str = ""
+    claims_pii_redaction: bool = True       # mask PII in audit detail + log lines
 
     # --- server ----------------------------------------------------------
     api_host: str = "127.0.0.1"

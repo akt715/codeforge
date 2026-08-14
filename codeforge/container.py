@@ -19,6 +19,15 @@ import math
 import re
 import time
 
+from codeforge.claims.classification import ClaimClassifier
+from codeforge.claims.documents import create_document_ai
+from codeforge.claims.enrichment import create_enrichment
+from codeforge.claims.extraction import ClaimExtractor
+from codeforge.claims.intake import ClaimIntake
+from codeforge.claims.pipeline import ClaimsPipeline
+from codeforge.claims.service import ClaimsService
+from codeforge.claims.store import ClaimStore
+from codeforge.claims.validation import ClaimValidator
 from codeforge.vector.chunking import ChunkConfig
 from codeforge.config import (BACKEND_CHOICES, EDITABLE_BACKEND_FIELDS,
                               EDITABLE_RETRIEVAL_FIELDS,
@@ -271,8 +280,42 @@ class Container:
             self.bus)
         self.flow_schedules = FlowScheduler(
             self.storage.store("flows"), self.flows, self.flow_runs, self.bus)
+        self.claims = self._build_claims()
 
         self._wire_notifications()
+
+    def _build_claims(self) -> ClaimsService:
+        """Claims intake stack.
+
+        Assembled here in full rather than behind a `create_claims(settings)`
+        factory so that every collaborator is visible at the composition root —
+        which document-AI adapter, which LLM, which systems of record. That
+        visibility is the point of having a composition root at all, and it is
+        what lets a test swap the policy system for a fake without the module
+        exposing a seam for it.
+
+        The extractor, validator and classifier all sit on the *tracked* LLM,
+        so claims processing shows up in usage accounting like any other model
+        call. A claims backlog that silently spends tokens is a bad surprise on
+        the bill, exactly as it is for reranking.
+        """
+        store = ClaimStore(self.db)
+        enrichment = create_enrichment(self.settings)
+        extractor = ClaimExtractor(self.llm,
+                                   threshold=self.settings.claims_confidence_threshold)
+        validator = ClaimValidator(
+            enrichment.policy, enrichment.claims, llm=self.llm,
+            threshold=self.settings.claims_confidence_threshold,
+            duplicate_window_days=self.settings.claims_duplicate_window_days)
+        pipeline = ClaimsPipeline(
+            store=store, doc_ai=create_document_ai(self.settings), extractor=extractor,
+            validator=validator,
+            classifier=ClaimClassifier(self.llm,
+                                       threshold=self.settings.claims_confidence_threshold),
+            enrichment=enrichment, events=self.bus, settings=self.settings)
+        return ClaimsService(store=store, intake=ClaimIntake(self.settings),
+                             pipeline=pipeline, validator=validator, events=self.bus,
+                             settings=self.settings)
 
     def start_background(self) -> None:
         """Long-lived processes: scheduled sync + resuming interrupted workflows."""

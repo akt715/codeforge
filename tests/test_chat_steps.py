@@ -68,6 +68,33 @@ def test_internal_questions_retrieve_only_the_needed_source(client, container, i
     assert "retrieval" not in [s["kind"] for s in kb_answer["steps"]]
 
 
+def test_unnecessary_code_tool_is_never_executed(container, indexed_repo):
+    """The runtime guard backs up the model's tool-restraint instruction."""
+    class OvereagerModel:
+        name = "over-eager"
+
+        def complete(self, system, messages, max_tokens=4096, temperature=0.2,
+                     conversation_id=""):
+            if "not needed for this prompt" in system:
+                return "Here is a joke, without searching your repository."
+            return '{"tool":"search_code","args":{"query":"joke"}}'
+
+    calls = []
+    original_retrieve = container.chat.retriever.retrieve
+
+    def record_retrieval(*args, **kwargs):
+        calls.append((args, kwargs))
+        return original_retrieve(*args, **kwargs)
+
+    container.chat.llm = OvereagerModel()
+    container.chat.retriever.retrieve = record_retrieval
+    cid = container.chat.create(indexed_repo, "tool restraint")["id"]
+    result = container.chat.send(cid, "Tell me a joke")
+
+    assert result["reply"] == "Here is a joke, without searching your repository."
+    assert calls == []
+
+
 def test_messages_without_a_trace_read_back_as_an_empty_list(client, container):
     """Rows written before the column existed must not need special-casing."""
     convo = client.post("/api/conversations", json={}).json()

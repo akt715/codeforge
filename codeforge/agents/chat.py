@@ -230,8 +230,9 @@ _WORKFLOW_DESIGN_RE = re.compile(
 # Keep this decision local and deterministic: it adds no model call and makes
 # the exact same decision for streaming and non-streaming chat.
 _CASUAL_PROMPT_RE = re.compile(
-    r"^\s*(?:hi|hello|hey|thanks|thank you|good ?morning|good ?afternoon|"
-    r"good ?evening|who are you|what can you do|how are you)[!?.\s]*$", re.I)
+    r"^\s*(?:(?:hi|hello|hey|thanks|thank you|good ?morning|good ?afternoon|"
+    r"good ?evening)[!?.\s]*|(?:(?:hi|hello|hey)[,!?.\s]*)?"
+    r"(?:who are you|what can you do|how are you)[!?.\s]*)$", re.I)
 _REPO_CONTEXT_RE = re.compile(
     r"(?:\b(?:repo(?:sitory)?|codebase|source(?:\s+code)?|code|file|folder|"
     r"module|package|function|method|class|component|endpoint|api|schema|"
@@ -243,9 +244,9 @@ _REPO_CONTEXT_RE = re.compile(
     r"\b(?:where|which)\s+(?:is|are|does|do)\b|"
     r"\b(?:fix|add|remove|change|update|debug|trace|find)\s+(?:the\s+)?(?:\w+\s+){0,2}"
     r"(?:code|api|endpoint|test|bug|error|feature|handler|function|component)\b|"
-    r"(?:\b[\w./-]+\.(?:py|pyi|ts|tsx|js|jsx|go|rs|java|rb|php|cs|sql|yaml|yml|json|toml|md)\b)|"
-    r"(?:\b[a-z][A-Za-z0-9]*[A-Z][A-Za-z0-9]*\b))",
+    r"(?:\b[\w./-]+\.(?:py|pyi|ts|tsx|js|jsx|go|rs|java|rb|php|cs|sql|yaml|yml|json|toml|md)\b))",
     re.I)
+_CODE_IDENTIFIER_RE = re.compile(r"\b[a-z][A-Za-z0-9]*[A-Z][A-Za-z0-9]*\b")
 _KNOWLEDGE_CONTEXT_RE = re.compile(
     r"\b(?:knowledge(?:\s+base)?|documentation|docs?|wiki|handbook|runbook|"
     r"playbook|policy|procedure|guideline|onboarding|benefits|leave|vacation|"
@@ -260,11 +261,24 @@ def _context_needed(text: str) -> tuple[bool, bool]:
     index can assign a top hit to every string, including unrelated ones.  Once
     a prompt asks about code or internal documentation, normal retrieval still
     provides the broad grounding that CodeForge needs to answer accurately.
+
+    The knowledge half is `_KNOWLEDGE_CONTEXT_RE` OR "doesn't look like a repo
+    question and isn't casual chatter" — not the keyword match alone. A dozen
+    or so HR/docs keywords catch "what's the leave policy" but miss "when do
+    releases ship on Tuesdays", which is exactly as answerable from an indexed
+    "Release policy" entry and was going unanswered on that gap. Widening
+    unconditionally would be wrong, not just imprecise: it would send "where is
+    the add function defined" through a knowledge lookup too, and a loosely
+    related KB entry can rank as a top hit for a query it has nothing to do
+    with, polluting a pure-repo answer with irrelevant citations. Gating the
+    relaxation on "not a repo question" keeps that split intact.
     """
     prompt = text.strip()
     if not prompt or _CASUAL_PROMPT_RE.fullmatch(prompt):
         return False, False
-    return bool(_REPO_CONTEXT_RE.search(prompt)), bool(_KNOWLEDGE_CONTEXT_RE.search(prompt))
+    repo_needed = bool(_REPO_CONTEXT_RE.search(prompt) or _CODE_IDENTIFIER_RE.search(prompt))
+    knowledge_needed = bool(_KNOWLEDGE_CONTEXT_RE.search(prompt)) or not repo_needed
+    return repo_needed, knowledge_needed
 
 
 def _compact_node_catalog() -> str:
@@ -710,7 +724,7 @@ class ConversationManager:
         system = self._system_prompt()
         reply = self.llm.complete(system, messages, max_tokens=4000,
                                   conversation_id=conversation_id)
-        reply = self._maybe_run_tool(conversation_id, repo_id, messages, reply, system)
+        reply = self._maybe_run_tool(conversation_id, repo_id, messages, reply, system, text)
         self._save(conversation_id, "assistant", reply)
         return {"conversation_id": conversation_id, "reply": reply}
 
@@ -769,6 +783,12 @@ class ConversationManager:
             if call is None:
                 if buffer_for_tool_recovery:
                     yield reply
+                break
+            if not self._tool_is_justified(call, text):
+                self._progress(conversation_id, "answering without an unnecessary tool…",
+                               kind="model")
+                reply = self._reply_without_tool(system, messages, reply, call)
+                yield reply
                 break
             args = call.get("args", {})
             arg_hint = _arg_hint(args)
@@ -941,12 +961,16 @@ class ConversationManager:
         self._save(conversation_id, "assistant", reply)
 
     def _maybe_run_tool(self, conversation_id: str, repo_id: str | None,
-                        messages: list[dict], reply: str, system: str,
+                        messages: list[dict], reply: str, system: str, text: str,
                         max_steps: int = 8) -> str:
         for step in range(max_steps):
             call = self._parse_tool_call(reply) or self._find_embedded_tool_call(reply)
             if call is None:
                 return reply
+            if not self._tool_is_justified(call, text):
+                self._progress(conversation_id, "answering without an unnecessary tool…",
+                               kind="model")
+                return self._reply_without_tool(system, messages, reply, call)
             args = call.get("args", {})
             arg_hint = _arg_hint(args)
             self._progress(conversation_id, f"running tool {call['tool']}({arg_hint})…",
@@ -970,6 +994,36 @@ class ConversationManager:
                      "the last action did run. Ask me to continue if anything "
                      "is missing.")
         return reply
+
+    @staticmethod
+    def _tool_is_justified(call: dict, text: str) -> bool:
+        """Reject tool calls that cannot add information for this prompt.
+
+        The model is instructed to be selective, but this small runtime guard
+        prevents an over-eager model from turning a general prompt into a
+        repository/vector search. Connector and workflow tools retain their
+        existing explicit-request rules in the system prompt; their usefulness
+        cannot be inferred from code/knowledge intent alone.
+        """
+        tool = str(call.get("tool") or "")
+        wants_repo, wants_knowledge = _context_needed(text)
+        if tool in {"search_code", "read_file", "neighbors"}:
+            return wants_repo
+        if tool == "rag_review":
+            return wants_repo or wants_knowledge
+        return not _CASUAL_PROMPT_RE.fullmatch(text.strip())
+
+    def _reply_without_tool(self, system: str, messages: list[dict], reply: str,
+                            call: dict) -> str:
+        """Recover a natural-language answer without executing an invalid call."""
+        tool = str(call.get("tool") or "tool")
+        direct_system = (system + "\n\nThe proposed " + tool +
+                         " call is not needed for this prompt. Answer directly "
+                         "in natural language. Do not call any tool.")
+        answer = self.llm.complete(direct_system, messages, max_tokens=4000)
+        if self._parse_tool_call(answer) or self._find_embedded_tool_call(answer):
+            return "I can answer that directly, without querying any tools."
+        return answer
 
     @staticmethod
     def _parse_tool_call(reply: str) -> dict | None:
