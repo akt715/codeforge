@@ -13,11 +13,13 @@ import time
 import httpx
 import pytest
 
-from codeforge.config import SECRET_FIELDS, EDITABLE_CONNECTOR_FIELDS, Settings
+from codeforge.config import EDITABLE_CONNECTOR_FIELDS, SECRET_FIELDS, Settings
 from codeforge.integrations.base import create_doc_connectors
-from codeforge.integrations.doc_connectors import (GoogleDriveConnector,
-                                                    SharePointConnector,
-                                                    sharepoint_configured)
+from codeforge.integrations.doc_connectors import (
+    GoogleDriveConnector,
+    SharePointConnector,
+    sharepoint_configured,
+)
 from codeforge.integrations.manifest import describe_connectors
 from codeforge.knowledge import DOC_EXTRACTORS, MissingExtractor
 
@@ -463,3 +465,69 @@ def test_config_keeps_new_connector_fields_in_sync():
     s = Settings(_env_file=None)
     for field in new_fields:
         assert hasattr(s, field)
+
+
+# ---------------------------------------------------------------- credentials
+
+def test_gdrive_is_configured_by_either_credential_shape(tmp_path):
+    """Regression: the connector gated on `google_drive_access_token` alone, so
+    a Drive configured with the refresh-token trio — the shape the docs
+    recommend, and the only one that survives a sync longer than an hour —
+    produced no connector at all and a Settings card reading *not configured*,
+    with nothing anywhere saying why."""
+    from codeforge.integrations.base import create_doc_connectors
+    from codeforge.integrations.doc_connectors import gdrive_configured
+    from codeforge.integrations.manifest import describe_connectors
+
+    def drive_card(settings):
+        return next(m for m in describe_connectors(settings)
+                    if m["id"] == "google_drive")
+
+    trio = _settings(tmp_path, google_drive_client_id="cid",
+                     google_drive_client_secret="secret",
+                     google_drive_refresh_token="refresh")
+    assert gdrive_configured(trio)
+    assert "google_drive" in [c.name for c in create_doc_connectors(trio)]
+    assert drive_card(trio)["configured"] is True
+
+    static = _settings(tmp_path, google_drive_access_token="tok")
+    assert gdrive_configured(static)
+    assert "google_drive" in [c.name for c in create_doc_connectors(static)]
+    assert drive_card(static)["configured"] is True
+
+    # A partial trio is not configured — all three fields or none.
+    partial = _settings(tmp_path, google_drive_client_id="cid",
+                        google_drive_client_secret="secret")
+    assert not gdrive_configured(partial)
+    assert create_doc_connectors(partial) == []
+    assert drive_card(partial)["configured"] is False
+
+
+def test_gdrive_connector_mints_a_token_from_a_refresh_token(tmp_path, monkeypatch):
+    """The connector must actually *work* with the trio, not merely be listed:
+    being visible in the catalog while failing every fetch would be a worse bug
+    than being absent."""
+    minted = []
+
+    def fake_post(url, data=None, timeout=None):
+        minted.append(data)
+        return _FakeResponse({"access_token": "fresh-token", "expires_in": 3600})
+
+    def fake_get(url, headers=None, params=None, timeout=None):
+        assert headers == {"Authorization": "Bearer fresh-token"}
+        if url.endswith("/files"):
+            return _FakeResponse({"files": [
+                {"id": "doc1", "name": "Runbook", "webViewLink": "https://drive/doc1",
+                 "mimeType": "application/vnd.google-apps.document"}]})
+        return _FakeResponse(text="# Runbook\n\nRestart with run.sh.")
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    monkeypatch.setattr(httpx, "get", fake_get)
+
+    conn = GoogleDriveConnector(settings=_settings(
+        tmp_path, google_drive_client_id="cid", google_drive_client_secret="secret",
+        google_drive_refresh_token="refresh"))
+    pages = conn.fetch()
+
+    assert minted and minted[0]["grant_type"] == "refresh_token"
+    assert [p["title"] for p in pages] == ["Runbook"]

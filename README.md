@@ -21,6 +21,7 @@ embeddings, and a deterministic mock LLM. Point it at a real model with two env 
 ```bash
 CODEFORGE_LLM_PROVIDER=anthropic CODEFORGE_ANTHROPIC_API_KEY=sk-... codeforge-server
 CODEFORGE_LLM_PROVIDER=codex CODEFORGE_LLM_MODEL=codex codeforge-server
+CODEFORGE_LLM_PROVIDER=ollama_cloud CODEFORGE_LLM_MODEL=gpt-oss:120b CODEFORGE_OLLAMA_API_KEY=... codeforge-server
 ```
 
 No API key? If the **Claude Code Bridge** VS Code extension is running (status bar
@@ -150,6 +151,65 @@ for uptime and bad for debugging, so it is always reported.
 Chunking changes affect only newly ingested documents. After changing the chunker or the
 embedding model, run `agent.reindex_knowledge()` / `POST /api/knowledge/reindex`.
 
+#### Knowledge sources: websites, Google Drive, local folders
+
+A **source** is material CodeForge keeps indexed, as opposed to a document you import
+once. It gets a background job with live progress, pause/cancel, an incremental re-sync
+that costs only what actually changed, and — for the two pull-based kinds — removal of
+files that have been deleted at the source. Add one in **Knowledge → Add source**, or
+`POST /knowledge`. See ADR 0011.
+
+| kind | what it indexes | re-sync cost |
+|---|---|---|
+| `website` | a site crawled from a root URL, following links | pages whose content hash moved |
+| `google_drive` | a Drive folder tree, walked recursively | files whose `modifiedTime` moved |
+| `local_folder` | a directory on the server, walked recursively | files whose mtime **and** bytes moved |
+
+**Google Drive.** Access tokens expire in an hour, so a source configured with a bare
+token cannot outlive its own expiry mid-sync. Configure the refresh-token trio instead —
+CodeForge mints access tokens from it for as long as the sync runs:
+
+```bash
+export CODEFORGE_GOOGLE_DRIVE_CLIENT_ID=...          # OAuth client (Desktop app is fine)
+export CODEFORGE_GOOGLE_DRIVE_CLIENT_SECRET=...
+export CODEFORGE_GOOGLE_DRIVE_REFRESH_TOKEN=...      # scope: drive.readonly
+```
+
+To get the refresh token: create an OAuth client in the Google Cloud console, enable the
+Drive API, then run any standard consent flow (`gcloud`, `oauth2l`, or Google's OAuth
+Playground with *Use your own credentials*) requesting
+`https://www.googleapis.com/auth/drive.readonly` with **offline** access. The refresh
+token is the long-lived half of what comes back. All three fields are also editable in
+**Settings → Connectors**; the secret and the refresh token are write-only there.
+
+Native Google Docs are exported as Markdown (headings survive, so section-level retrieval
+works); PDF and Office files are downloaded and extracted; Sheets, Slides and Forms are
+**skipped, not failed** — flattening a spreadsheet into prose is a different problem.
+
+**Local folders are default-deny.** No directory can be indexed until you name it:
+
+```bash
+export CODEFORGE_KNOWLEDGE_LOCAL_ROOTS=/srv/handbook:/srv/policies   # os.pathsep-separated
+```
+
+This applies to `POST /api/knowledge/ingest-folder` as well as to `local_folder` sources.
+It is empty by default because indexing a folder copies its text into a knowledge scope
+that anyone who can reach that scope can read back — including through a shared chat link
+— so `~/.ssh` or `~/.aws` behind an `operator` token would be a credential-read
+primitive. Paths are compared after `resolve()`, so `..` and symlinks cannot escape a
+root, and the walk does not follow symlinks.
+
+> **Retrieval is not permission-aware.** Anything indexed is visible to everyone who can
+> read its scope. Google Drive's own sharing rules do not survive ingestion, and a shared
+> chat link is unauthenticated by design. Choose the scope (`personal` / `team` / `org`)
+> as the access boundary, and do not index a Drive folder into `org` that not everyone
+> should read.
+
+> **Nothing schedules a sync.** A pass runs when something asks for one — the *Sync
+> Again* button, `POST /knowledge/sync`, or your own cron. There is no poller and no Drive
+> webhook, so a source card reading *ready* means "the last pass finished", not "this is
+> current as of now".
+
 #### Upgrading an existing index (no re-embedding)
 
 Adding the keyword leg to an index you already have costs nothing: `embeddings.text`
@@ -166,6 +226,29 @@ python scripts/enable_hybrid.py             # flip the backend + backfill both i
 On a 42,607-chunk index this takes well under a minute. That gets you most of the accuracy
 gain immediately; switching to a real embedding model (which *does* require a reindex) can
 wait until it is convenient.
+
+#### Deploying
+
+`docs/DEPLOY-FREE-CLOUD.md` covers hosting on a free tier, and
+`scripts/deploy_free.sh` automates it:
+
+```bash
+./scripts/deploy_free.sh check              # what's installed, what this will do
+./scripts/deploy_free.sh secrets            # generate the credentials block
+./scripts/deploy_free.sh vm user@host       # persistent — any VM (Oracle Always Free)
+./scripts/deploy_free.sh render             # ephemeral demo — writes render.yaml
+./scripts/deploy_free.sh hfspace ./space    # ephemeral demo — writes a HF Space
+```
+
+Two things decide the shape of a CodeForge deployment, and both bite late:
+
+- **All state is SQLite under `data_dir`.** A free tier with an ephemeral
+  filesystem (Render, HF Spaces) loses the whole knowledge base on every
+  restart. Only a platform with a real disk — a VM — keeps it.
+- **The API is open when no credentials are configured.** That is right for
+  local development and unsafe on a public URL, so `deploy/entrypoint.sh`
+  refuses to start a container without `CODEFORGE_AUTH_TOKEN`, an existing API
+  key, or an explicit `CODEFORGE_ALLOW_OPEN=1`.
 
 #### Credentials
 
@@ -288,8 +371,9 @@ Everything is a `Settings` field, settable via env with the `CODEFORGE_` prefix 
 | --- | --- | --- |
 | `CODEFORGE_DATA_DIR` | `./data` | SQLite DB, cloned repos, workspaces |
 | `CODEFORGE_GRAPH_BACKEND` | `sqlite` | `sqlite` \| `neo4j` \| `memgraph` |
-| `CODEFORGE_LLM_PROVIDER` | `mock` | `anthropic` \| `openai` \| `codex` \| `bridge` \| `mock` |
+| `CODEFORGE_LLM_PROVIDER` | `mock` | `anthropic` \| `openai` \| `gemini` \| `ollama` \| `ollama_cloud` \| `codex` \| `bridge` \| `mock` |
 | `CODEFORGE_LLM_MODEL` | `claude-sonnet-5` | model id for the provider |
+| `CODEFORGE_OLLAMA_API_KEY` | *(empty)* | required for the remote `ollama_cloud` provider |
 | `CODEFORGE_BRIDGE_URL` | `http://localhost:3999` | VS Code Claude Bridge endpoint (`bridge` provider) |
 | `CODEFORGE_EMBEDDING_PROVIDER` | `local` | `local` (offline hash) \| `openai` |
 | `CODEFORGE_TEST_COMMAND` | *(empty)* | e.g. `pytest -q`; run at the validation step |

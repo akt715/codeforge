@@ -231,28 +231,177 @@ def _extract_via_temp_file(data: bytes, ext: str) -> str | None:
         tmp_path.unlink(missing_ok=True)
 
 
+# --------------------------------------------------------------- Google Drive
+
+GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
+#: Re-mint this many seconds before the token actually expires — enough to cover
+#: a slow request that starts just under the wire.
+GOOGLE_TOKEN_MARGIN_SECONDS = 60.0
+
+
+class DriveAuthError(RuntimeError):
+    """Google Drive credentials are missing, expired or rejected.
+
+    Distinct from a transport error so a caller can report "the token is bad"
+    rather than "this one file failed" — an operator chasing the second when it
+    is really the first spends the afternoon in their sharing settings.
+    """
+
+
+def gdrive_configured(settings) -> bool:
+    """True when either auth path has enough to try.
+
+    Shared by `create_doc_connectors`, the manifest's `detect`, and
+    `codeforge.sync.gdrive`, so none of them can disagree about what
+    "configured" means. They previously did: the connector checked only
+    `google_drive_access_token`, so configuring the refresh-token trio left the
+    Drive card reading *not configured* and the connector missing from the
+    catalog entirely, with nothing anywhere saying why.
+    """
+    if getattr(settings, "google_drive_access_token", ""):
+        return True
+    return bool(getattr(settings, "google_drive_client_id", "")
+                and getattr(settings, "google_drive_client_secret", "")
+                and getattr(settings, "google_drive_refresh_token", ""))
+
+
+class GoogleDriveAuth:
+    """Bearer tokens for Drive, from either credential shape.
+
+    Two auth paths, most capable first:
+
+      1. **a refresh-token trio** — mints short-lived access tokens on demand
+         and re-mints before expiry, which is the only way a sync that runs
+         longer than an hour survives;
+      2. **a static access token** — for the service-account and `gcloud auth`
+         cases, with the honest caveat that it cannot outlive its own expiry.
+         Treated as never expiring *as far as we know*, because we cannot
+         introspect it and refusing it early would reject a token that is
+         perfectly good for the next 55 minutes.
+
+    Three ways to say which HTTP client to use, in precedence order:
+    `client_factory` (resolved on every call — what a caller whose client is
+    created lazily or replaced later must use), `client` (a fixed instance), or
+    neither, which falls through to the module-level `httpx` that the
+    connector's tests monkeypatch. The factory form exists because holding a
+    client captured at construction meant a later swap did not propagate, and
+    meant merely *validating* credentials opened a connection pool.
+    """
+
+    def __init__(self, *, access_token: str = "", client_id: str = "",
+                 client_secret: str = "", refresh_token: str = "",
+                 client=None, client_factory=None, clock=time.time):
+        self.client_id = client_id
+        self.client_secret = client_secret
+        self.refresh_token = refresh_token
+        self.static_token = access_token
+        self._client = client
+        self._client_factory = client_factory
+        self.clock = clock
+        self._token = access_token
+        self._expires = float("inf") if access_token else 0.0
+
+    @classmethod
+    def from_settings(cls, settings, **kwargs) -> GoogleDriveAuth:
+        return cls(
+            access_token=(getattr(settings, "google_drive_access_token", "") or "").strip(),
+            client_id=(getattr(settings, "google_drive_client_id", "") or "").strip(),
+            client_secret=(getattr(settings, "google_drive_client_secret", "") or "").strip(),
+            refresh_token=(getattr(settings, "google_drive_refresh_token", "") or "").strip(),
+            **kwargs)
+
+    @property
+    def can_mint(self) -> bool:
+        return bool(self.refresh_token and self.client_id and self.client_secret)
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.static_token or self.can_mint)
+
+    @property
+    def mode(self) -> str:
+        return "refresh_token" if self.can_mint else "static_token"
+
+    def invalidate(self) -> None:
+        """Force the next `token()` to mint a fresh one.
+
+        A no-op when we cannot mint: clearing a static token we have no way to
+        replace would turn one 401 into permanent failure.
+        """
+        if self.can_mint:
+            self._token, self._expires = "", 0.0
+
+    def token(self) -> str:
+        if self._token and self.clock() < self._expires - GOOGLE_TOKEN_MARGIN_SECONDS:
+            return self._token
+        if not self.can_mint:
+            if self._token:
+                return self._token
+            raise DriveAuthError(
+                "Google Drive is not configured: set google_drive_client_id, "
+                "google_drive_client_secret and google_drive_refresh_token (an "
+                "OAuth refresh token with the drive.readonly scope), or a static "
+                "google_drive_access_token. Without credentials this would 401 "
+                "rather than return an empty Drive")
+        try:
+            resp = self._post(GOOGLE_TOKEN_URL, {
+                "client_id": self.client_id, "client_secret": self.client_secret,
+                "refresh_token": self.refresh_token, "grant_type": "refresh_token"})
+            resp.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            raise DriveAuthError(
+                f"minting a Google Drive access token failed ({exc.response.status_code}); "
+                "the refresh token is expired or revoked, or the client id/secret "
+                "do not match it") from exc
+        except httpx.HTTPError as exc:
+            raise DriveAuthError(f"could not reach Google's token endpoint: {exc}") from exc
+        data = resp.json()
+        token = str(data.get("access_token") or "")
+        if not token:
+            raise DriveAuthError("Google's token endpoint returned no access_token")
+        self._token = token
+        self._expires = self.clock() + float(data.get("expires_in", 3600) or 3600)
+        return token
+
+    def headers(self) -> dict:
+        return {"Authorization": f"Bearer {self.token()}"}
+
+    def _post(self, url: str, data: dict):
+        client = self._client_factory() if self._client_factory else self._client
+        if client is not None:
+            return client.post(url, data=data, timeout=30)
+        return httpx.post(url, data=data, timeout=30)
+
+
 @register_doc_connector("google_drive")
 @connector(ConnectorManifest(
     id="google_drive", kind="docs", title="Google Drive",
     capabilities=("fetch_pages", "sync_to_knowledge"),
-    config=(ConfigField("google_drive_access_token", secret=True),
+    # All optional, with a `detect` deciding configured-ness — the SharePoint
+    # shape. Marking any single field required would call the connector
+    # unconfigured for whichever of the two valid credential shapes omits it.
+    config=(ConfigField("google_drive_access_token", secret=True, required=False),
+            ConfigField("google_drive_client_id", required=False),
+            ConfigField("google_drive_client_secret", secret=True, required=False),
+            ConfigField("google_drive_refresh_token", secret=True, required=False),
             ConfigField("google_drive_folder_id", required=False),
-            ConfigField("google_drive_shared_drive_id", required=False))))
+            ConfigField("google_drive_shared_drive_id", required=False)),
+    detect=gdrive_configured))
 class GoogleDriveConnector(DocConnector):
     """Lists a Google Drive folder (or, with a token scoped to see it, an
     entire shared drive) and pulls each file's text into the knowledge base.
 
-    Auth: a caller-supplied bearer token (`google_drive_access_token`) —
-    either an OAuth2 access token minted for a user with the
-    `drive.readonly` scope, or the access token of a service account that
-    has been given access to the target folder/drive. This module never
-    mints or refreshes that token itself and does not depend on
-    google-api-python-client; whatever process obtains the token (an OAuth
-    consent flow, `gcloud auth`, a service-account JWT exchange) is the
-    caller's concern. A token that expires mid-sync surfaces as a 401 from
-    Drive, which `raise_for_status()` turns into an `httpx.HTTPStatusError`
-    — the caller sees "the token is bad", never a folder that quietly
-    reads as empty.
+    Auth is `GoogleDriveAuth`, which accepts either credential shape: a
+    refresh-token trio (minted and re-minted on demand) or a caller-supplied
+    static bearer token from an OAuth consent flow, `gcloud auth` or a service
+    account. No dependency on google-api-python-client either way. Missing
+    credentials raise `DriveAuthError` naming the settings to set, so the caller
+    sees "the token is bad", never a folder that quietly reads as empty.
+
+    For a *standing* relationship with a Drive — recursive walk, background job,
+    incremental re-sync, deletion propagation — register a `google_drive`
+    knowledge source instead (`codeforge/sync/gdrive.py`, ADR 0011). This
+    connector remains the one-shot flat import, and the two share their auth.
 
     Content extraction, by Drive's own type system:
       - Native Google Docs (`application/vnd.google-apps.document`) have no
@@ -296,23 +445,17 @@ class GoogleDriveConnector(DocConnector):
     GOOGLE_DOC_MIME = "application/vnd.google-apps.document"
 
     def __init__(self, settings=None):
-        self.token = (getattr(settings, "google_drive_access_token", "") or "").strip()
+        self.auth = GoogleDriveAuth.from_settings(settings)
         self.default_folder_id = getattr(settings, "google_drive_folder_id", "") or ""
         self.default_shared_drive_id = (
             getattr(settings, "google_drive_shared_drive_id", "") or "")
 
     def _headers(self) -> dict:
-        # Checked here, not just left to a 401, so a connector constructed
-        # without a token (e.g. reached directly rather than through the
+        # Resolved here, not just left to a 401, so a connector constructed
+        # without credentials (e.g. reached directly rather than through the
         # settings-gated factory) fails with a message that names the fix
         # instead of an authentication error deep inside an HTTP stack trace.
-        if not self.token:
-            raise RuntimeError(
-                "google_drive_access_token is not set — mint an OAuth access "
-                "token with the drive.readonly scope (or use a service "
-                "account's token) and configure it before syncing Drive; "
-                "without one this would 401, not return an empty folder")
-        return {"Authorization": f"Bearer {self.token}"}
+        return self.auth.headers()
 
     def fetch(self, folder_id: str = "", limit: int = 100,
              shared_drive_id: str = "", **_) -> list[dict]:

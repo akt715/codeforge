@@ -29,7 +29,7 @@ OVERRIDE_FILENAME = "settings.overrides.json"
 EDITABLE_LLM_FIELDS = frozenset({
     "llm_provider", "llm_model", "chat_model", "llm_max_tokens",
     "bridge_url", "anthropic_api_key", "openai_api_key",
-    "gemini_api_key", "ollama_url",
+    "gemini_api_key", "ollama_url", "ollama_api_key",
 })
 EDITABLE_BACKEND_FIELDS = frozenset({
     "graph_backend", "vector_backend", "embedding_provider", "embedding_model",
@@ -47,8 +47,16 @@ EDITABLE_RETRIEVAL_FIELDS = frozenset({
     "hybrid_rrf_k", "hybrid_dense_weight", "hybrid_lexical_weight",
     "rerank_provider", "rerank_model", "rerank_candidates", "rerank_min_score",
     "rerank_max_chars",
+    "eval_judge_provider", "eval_judge_model", "eval_judge_temperature",
+    "eval_judge_cache_size", "eval_max_workers",
     "chunk_target_tokens", "chunk_max_tokens", "chunk_min_tokens",
     "chunk_overlap_tokens", "chunk_contextualize",
+    # Hot-applied like the rest, and read at *use* time by
+    # `resolve_local_root` — so narrowing the allowlist takes effect on the
+    # next sync rather than at the next restart, which is what you want from
+    # a control whose whole job is to stop something.
+    "knowledge_local_roots",
+    "chat_knowledge_grounded",
 })
 # Connector credentials editable from the settings/connectors UI. Hot-applied:
 # integrations are stateless REST adapters, rebuilt on change.
@@ -66,7 +74,8 @@ EDITABLE_CONNECTOR_FIELDS = frozenset({
     "confluence_base_url", "confluence_email", "confluence_api_token",
     "confluence_space_key", "notion_api_key",
     "google_drive_access_token", "google_drive_folder_id",
-    "google_drive_shared_drive_id",
+    "google_drive_shared_drive_id", "google_drive_client_id",
+    "google_drive_client_secret", "google_drive_refresh_token",
     "sharepoint_access_token", "sharepoint_tenant_id", "sharepoint_client_id",
     "sharepoint_client_secret", "sharepoint_site_id",
     "gcp_auth_mode", "gcp_service_account_json", "gcp_project_id",
@@ -86,13 +95,14 @@ EDITABLE_FIELDS = (EDITABLE_LLM_FIELDS | EDITABLE_BACKEND_FIELDS
 # Never echoed back over the API — only their presence (a boolean) is exposed.
 SECRET_FIELDS = frozenset({
     "claude_oauth_token",
-    "anthropic_api_key", "openai_api_key", "gemini_api_key", "neo4j_password",
+    "anthropic_api_key", "openai_api_key", "gemini_api_key", "ollama_api_key", "neo4j_password",
     "github_token", "gitlab_token", "jira_api_token", "linear_api_key",
     "azure_boards_pat", "servicenow_password", "jenkins_api_token",
     "slack_webhook_url", "teams_webhook_url", "google_chat_webhook_url",
     "smtp_password", "approval_secret",
     "confluence_api_token", "notion_api_key",
-    "google_drive_access_token",
+    "google_drive_access_token", "google_drive_client_secret",
+    "google_drive_refresh_token",
     "sharepoint_access_token", "sharepoint_client_secret",
     "gcp_service_account_json",
     "claims_azure_key", "claims_google_key", "claims_textract_token",
@@ -116,6 +126,7 @@ BACKEND_CHOICES = {
     "document_backend": ("sqlite",),
     "cache_backend": ("memory", "sqlite"),
     "rerank_provider": ("none", "llm"),
+    "eval_judge_provider": ("none", "llm"),
 }
 
 
@@ -174,6 +185,27 @@ class Settings(BaseSettings):
     chunk_overlap_tokens: int = 64         # verbatim tail carried into the next chunk
     chunk_contextualize: bool = True       # prepend title + heading breadcrumb
 
+    # Directories this server may index as `local_folder` knowledge sources,
+    # os.pathsep-separated. **Default-deny**: empty means no local folder can be
+    # indexed at all, by `POST /api/knowledge/ingest-folder` or by a source.
+    # Empty rather than "/" because indexing a folder copies its text into a
+    # knowledge scope that anyone who can reach that scope can read back —
+    # including through a shared chat link — so `~/.ssh` or `~/.aws` behind an
+    # operator-role token would be a credential-read primitive. Paths are
+    # compared after `resolve()`, so `..` and symlinks cannot escape a root.
+    # See codeforge/sync/local_folder.py.
+    knowledge_local_roots: str = ""
+
+    # Answer from the ingested documents first, and only fall back to the
+    # model's own training when they do not cover the question — with the
+    # boundary stated to the reader either way. Off means the older behaviour:
+    # retrieved passages are *context* the model blends with what it already
+    # knows, which reads fluently and makes "is this from our documents or from
+    # the model?" unanswerable. On by default because a knowledge base whose
+    # answers cannot be traced to it is not doing the job it was built for.
+    # See KNOWLEDGE_GROUNDING in codeforge/agents/chat.py.
+    chat_knowledge_grounded: bool = True
+
     # --- retrieval -----------------------------------------------------
     retrieval_hybrid: bool = True          # fuse BM25 with dense (needs a hybrid backend)
     retrieval_candidates: int = 50         # depth fetched per leg before fusion/rerank
@@ -190,8 +222,23 @@ class Settings(BaseSettings):
     rerank_min_score: float = 2.0          # 0-10; below this a candidate is dropped
     rerank_max_chars: int = 1200           # per-candidate budget in the rerank prompt
 
+    # --- evaluation ----------------------------------------------------
+    # The judge is the measuring instrument, so it is configured separately from
+    # the system under test and pinned on purpose. Changing the judge and the
+    # agent in the same step makes a score movement uninterpretable: you cannot
+    # tell whether the agent improved or the ruler moved.
+    eval_judge_provider: str = "llm"       # llm | none ("none" skips judged metrics)
+    eval_judge_model: str = ""             # "" = inherit llm_model
+    # Zero by default and it should stay there: a judge that disagrees with
+    # itself between runs turns every regression into a coin flip.
+    eval_judge_temperature: float = 0.0
+    eval_judge_cache_size: int = 512       # identical verdicts within a run are free
+    # Low on purpose. The target is usually LLM-backed, and a wide pool converts
+    # a provider rate limit into a run full of spurious failures.
+    eval_max_workers: int = 4
+
     # --- LLM -----------------------------------------------------------
-    llm_provider: str = "mock"             # anthropic | openai | gemini | ollama | codex | copilot | bridge | mock
+    llm_provider: str = "mock"             # anthropic | openai | gemini | ollama | ollama_cloud | codex | copilot | bridge | mock
     llm_model: str = "claude-sonnet-5"
     chat_model: str = ""                   # faster model for Agent Chat ("" = llm_model)
     llm_max_tokens: int = 8192
@@ -203,6 +250,7 @@ class Settings(BaseSettings):
     # claude_local turns so agents work without a terminal-side `claude login`.
     claude_oauth_token: str = ""
     ollama_url: str = "http://localhost:11434"  # local Ollama server (no API key)
+    ollama_api_key: str = ""               # required only by the remote ollama_cloud provider
 
     # --- ingestion -----------------------------------------------------
     max_file_size_kb: int = 512
@@ -253,9 +301,15 @@ class Settings(BaseSettings):
     smtp_starttls: bool = True
     confluence_space_key: str = ""         # default space for knowledge sync
     notion_api_key: str = ""
-    # OAuth2/service-account bearer token (drive.readonly scope) — this
-    # connector mints/refreshes nothing itself, see GoogleDriveConnector.
+    # Google Drive, two auth paths. The refresh-token trio is what a *source*
+    # (codeforge/sync/gdrive.py) wants: access tokens expire in an hour, so a
+    # static one cannot survive a sync of any size. The bare access token stays
+    # for the service-account and `gcloud auth` cases GoogleDriveConnector was
+    # written around — it mints and refreshes nothing itself.
     google_drive_access_token: str = ""
+    google_drive_client_id: str = ""       # OAuth client, for refresh-token minting
+    google_drive_client_secret: str = ""
+    google_drive_refresh_token: str = ""   # scope drive.readonly; mints access tokens
     google_drive_folder_id: str = ""       # default folder ("" = everything the token can see)
     google_drive_shared_drive_id: str = ""  # optional: scope listing to one Shared Drive
     # SharePoint via Microsoft Graph: either a pre-minted bearer token, or the

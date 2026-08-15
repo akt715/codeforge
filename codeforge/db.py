@@ -270,6 +270,46 @@ CREATE INDEX IF NOT EXISTS idx_page_chunks_page ON crawl_page_chunks(page_id);
 CREATE INDEX IF NOT EXISTS idx_page_chunks_source ON crawl_page_chunks(source_id);
 CREATE INDEX IF NOT EXISTS idx_page_chunks_doc ON crawl_page_chunks(document_id);
 
+-- Pull-based sources (Google Drive, local folders). See codeforge/sync/.
+--
+-- What `crawl_pages` is to a crawl, this is to a sync — with one difference that
+-- shapes the whole table: a crawl *discovers* its work one link at a time and
+-- needs a durable frontier to resume, while a sync can *enumerate* its work up
+-- front (list a folder, walk a Drive) cheaply. So there is no queue here; there
+-- is a manifest of what the last pass saw.
+--
+-- The two hash-ish columns are two different gates and both earn their keep:
+--   `remote_version` is the cheap one — Drive's modifiedTime, or an mtime:size
+--     pair — and it lets a pass skip the *download* entirely.
+--   `content_hash` is the honest one, computed from bytes actually read, and it
+--     lets a pass skip the *embedder* when a file was touched but not edited.
+-- Version alone would re-embed every file a backup tool touched; hash alone
+-- would download a 5,000-file Drive in full to discover nothing changed.
+--
+-- `last_seen_at` is what makes deletion detectable: enumeration yields the
+-- complete current key set, so rows not stamped by a pass that ran to completion
+-- are gone from the source and their vectors must go too (see SyncRunner._prune).
+CREATE TABLE IF NOT EXISTS sync_items (
+    id TEXT PRIMARY KEY,
+    source_id TEXT NOT NULL REFERENCES knowledge_sources(id) ON DELETE CASCADE,
+    external_id TEXT NOT NULL,        -- stable across syncs: 'gdrive:<fileId>'
+    document_id TEXT,                 -- knowledge document this item became
+    title TEXT,
+    url TEXT,                         -- webViewLink / file:// path, for citations
+    path TEXT,                        -- relative path, for breadcrumbs
+    remote_version TEXT,              -- gate 1: skip the read
+    content_hash TEXT,                -- gate 2: skip the embedder
+    chunk_count INTEGER DEFAULT 0,
+    bytes INTEGER DEFAULT 0,
+    state TEXT NOT NULL DEFAULT 'indexed',   -- indexed|skipped|error
+    error TEXT,
+    first_seen_at REAL NOT NULL,
+    last_seen_at REAL NOT NULL,
+    UNIQUE(source_id, external_id)
+);
+CREATE INDEX IF NOT EXISTS idx_sync_items_source ON sync_items(source_id, state);
+CREATE INDEX IF NOT EXISTS idx_sync_items_seen ON sync_items(source_id, last_seen_at);
+
 -- ==================== insurance claims intake =============================
 -- See codeforge/claims/store.py. Two shapes here are load-bearing rather than
 -- incidental:

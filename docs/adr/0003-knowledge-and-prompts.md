@@ -12,6 +12,15 @@ Phase 1 supplied the seams: the `knowledge` and `prompts` storage purposes
 
 ## Decision
 
+> **Partly superseded.** The chunking in decision 1 was replaced by ADR 0010
+> (structure-aware, token-budgeted, contextualised); read that for what the
+> chunker does today. The one-shot ingestion in decisions 2 and 3 was joined —
+> not replaced — by ADR 0011, which makes Google Drive and local folders
+> *sources* with background jobs, incremental re-sync and deletion propagation.
+> `DocConnector` and `ingest_folder` remain exactly as described here, and are
+> still the right tool for a one-off import. The scopes, the `external_id`
+> upsert rule and the `[KB:scope:title]` citation format are unchanged.
+
 **1. Knowledge stores** (`codeforge/knowledge.py`). `KnowledgeService` keeps
 entries in three scopes — `personal`, `team`, `org` — as documents in the
 `knowledge` purpose, with embeddings in the *existing* vector store under

@@ -62,7 +62,14 @@ from typing import Any
 KB_SCOPES = ("personal", "team", "org")
 
 SOURCE_KINDS = ("website", "pdf", "docx", "markdown", "sitemap", "api_docs",
-                "text", "git")
+                "text", "git", "local_folder", "google_drive")
+
+#: Kinds driven by `codeforge.sync` (enumerate → read → upsert) rather than by
+#: the crawler (fetch → extract → follow links). Named here, next to the kind
+#: vocabulary itself, so the API's engine dispatch cannot drift from the list of
+#: kinds that actually have an engine — `test_sync_api.py` asserts every member
+#: is both a valid `SOURCE_KINDS` entry and a registered `ItemSource`.
+SYNC_SOURCE_KINDS = ("local_folder", "google_drive")
 SOURCE_STATUSES = ("new", "ready", "syncing", "error", "disabled")
 
 CRAWL_STRATEGIES = ("bfs", "dfs")

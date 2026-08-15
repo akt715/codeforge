@@ -3,6 +3,7 @@ the frontend. All logic lives in the services the routes delegate to."""
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import hmac
 import json
@@ -141,6 +142,7 @@ class LLMSettingsUpdate(BaseModel):
     anthropic_api_key: str | None = None
     openai_api_key: str | None = None
     gemini_api_key: str | None = None
+    ollama_api_key: str | None = None
 
     def to_changes(self) -> dict:
         m = {"llm_provider": self.provider, "llm_model": self.model,
@@ -149,7 +151,8 @@ class LLMSettingsUpdate(BaseModel):
              "ollama_url": self.ollama_url,
              "anthropic_api_key": self.anthropic_api_key or None,
              "openai_api_key": self.openai_api_key or None,
-             "gemini_api_key": self.gemini_api_key or None}
+             "gemini_api_key": self.gemini_api_key or None,
+             "ollama_api_key": self.ollama_api_key or None}
         return {k: v for k, v in m.items() if v is not None}
 
 
@@ -176,6 +179,69 @@ class ChunkSearchBody(BaseModel):
     candidates: int = Field(0, ge=0, le=500, description="0 = configured default")
     rerank: bool | None = None
     expand: int | None = Field(None, ge=0, le=5)
+
+
+class AskBody(BaseModel):
+    """Grounded Q&A. `rerank` defaults to None = 'let the service decide', and
+    the answer path decides *on* — precision at the top of the list is what an
+    answer is built from."""
+
+    query: str
+    scopes: list[str] | None = None
+    k: int = Field(6, ge=1, le=20)
+    rerank: bool | None = None
+    expand: int | None = Field(None, ge=0, le=5)
+
+
+class EvalCaseBody(BaseModel):
+    """One test case. Every field optional but `input`: a case may assert only
+    tool use, only abstention, or only a reference answer."""
+
+    input: str
+    expected_output: str = ""
+    expected_tools: list[str] = []
+    expected_tool_args: dict[str, dict] = {}
+    reference_context: list[str] = []
+    expect_abstention: bool = False
+    tags: list[str] = []
+    metrics: list[str] = []
+    notes: str = ""
+
+
+class EvalDatasetCreate(BaseModel):
+    name: str
+    description: str = ""
+    cases: list[EvalCaseBody] = []
+
+
+class EvalGenerateBody(BaseModel):
+    """Auto-generation request. `unanswerable_ratio` is the share of cases that
+    are deliberately *not* answerable from the corpus — the cases that actually
+    test hallucination, since a suite of answerable questions cannot tell a
+    grounded system from a confident one."""
+
+    name: str = ""
+    scopes: list[str] | None = None
+    n_cases: int = Field(20, ge=1, le=200)
+    include_unanswerable: bool = True
+    unanswerable_ratio: float = Field(0.25, ge=0.0, le=0.9)
+    seed: int | None = None
+
+
+class EvalRunBody(BaseModel):
+    dataset_id: str
+    target: str = "knowledge_answer"
+    target_config: dict = {}
+    metrics: list[str] | None = None
+    thresholds: dict[str, float] | None = None
+    #: Bounded low by default: the target is usually LLM-backed, and a wide pool
+    #: converts a rate limit into a run of spurious failures.
+    max_workers: int | None = Field(None, ge=1, le=16)
+
+
+class EvalCompareBody(BaseModel):
+    run_a: str
+    run_b: str
 
 
 class ReindexBody(BaseModel):
@@ -285,10 +351,47 @@ class CrawlConfigIn(CrawlKnobs):
     model_config = ConfigDict(extra="forbid")
 
 
+class SourceConfigIn(CrawlConfigIn):
+    """`config` for any source kind: the crawl knobs plus the pull-based ones.
+
+    One model rather than a per-kind union because `config_json` is one column
+    and a caller who reads a source back should be able to post it again
+    unchanged. `extra="forbid"` is inherited and still does the work that
+    matters — a typo'd knob is rejected — while a knob belonging to the *other*
+    engine is accepted and ignored, which is the same tolerance
+    `CrawlConfig.extra` already has one layer down. The alternative, rejecting
+    `folder_id` on a website source, would make the round-trip fail for anyone
+    who ever changed a source's kind.
+    """
+
+    #: local_folder: the directory to index. Checked against
+    #: `knowledge_local_roots` at registration, not here — the allowlist is
+    #: server policy and belongs with the code that resolves paths.
+    path: str | None = None
+    include_code: bool | None = None
+    max_file_kb: int | None = Field(None, ge=1, le=102_400)
+    #: google_drive: which folder / shared drive to walk. Empty folder_id means
+    #: everything the credentials can see.
+    folder_id: str | None = None
+    shared_drive_id: str | None = None
+    max_file_mb: int | None = Field(None, ge=1, le=2_048)
+    #: Shared by both: the enumeration cap, and whether a completed pass deletes
+    #: index entries for items that have vanished from the source.
+    max_items: int | None = Field(None, ge=1, le=100_000)
+    prune_deleted: bool | None = None
+
+    def config_dict(self) -> dict:
+        return {k: v for k, v in self.model_dump().items()
+                if v is not None and k in SourceConfigIn.model_fields}
+
+
 class KnowledgeSourceCreate(BaseModel):
-    """Register a knowledge source. Only `website` is crawlable today; the other
-    kinds are accepted as rows so a UI can list what is planned, and the crawl
-    endpoints refuse them with a reason rather than a stack trace.
+    """Register a knowledge source.
+
+    Three engines answer for the kinds: `website` is crawled, `local_folder` and
+    `google_drive` are synced (`codeforge.sync`), and the rest are accepted as
+    rows so a UI can list what is planned — the start endpoints refuse those
+    with a reason rather than a stack trace.
 
     `kind` and `kb_scope` are checked in the handler against `SOURCE_KINDS` and
     `knowledge.SCOPES` rather than by a regex here: those tuples are the
@@ -301,7 +404,7 @@ class KnowledgeSourceCreate(BaseModel):
     name: str = ""
     root_url: str = ""
     kb_scope: str = "team"
-    config: CrawlConfigIn = Field(default_factory=CrawlConfigIn)
+    config: SourceConfigIn = Field(default_factory=SourceConfigIn)
 
 
 class KnowledgeCrawlBody(BaseModel):
@@ -550,6 +653,7 @@ def create_app(container: Container | None = None) -> FastAPI:
         from codeforge.llm.providers import _cli_session_pool
         _cli_session_pool.close_all()
         c.crawls.close()
+        c.syncs.close()
 
     app = FastAPI(title="CodeForge", version=__version__,
                   description="Embeddable coding-agent platform", lifespan=lifespan)
@@ -813,6 +917,104 @@ def create_app(container: Container | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         return {**result, "settings": c.settings_snapshot()}
+
+    # ---------------- evaluation ------------------------------------------
+    # Datasets, scored runs, live progress and run-to-run comparison. Runs are
+    # started rather than awaited: a suite against an LLM-backed target takes
+    # minutes, so the POST returns a run id and progress arrives over
+    # `/events`. Everything here is standard-library scoring — see codeforge/eval.
+
+    def _eval_errors(fn):
+        try:
+            return fn()
+        except KeyError as exc:
+            raise HTTPException(404, str(exc).strip("'\"")) from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @app.get("/api/evals/targets", dependencies=dep)
+    def eval_targets() -> list[dict]:
+        return c.evals.targets()
+
+    @app.get("/api/evals/metrics", dependencies=dep)
+    def eval_metrics() -> list[dict]:
+        return c.evals.metrics()
+
+    @app.get("/api/evals/datasets", dependencies=dep)
+    def eval_list_datasets() -> list[dict]:
+        return c.evals.list_datasets()
+
+    @app.post("/api/evals/datasets", dependencies=dep, status_code=201)
+    def eval_create_dataset(body: EvalDatasetCreate) -> dict:
+        return _eval_errors(lambda: c.evals.create_dataset(
+            body.name, body.description, [x.model_dump() for x in body.cases]))
+
+    @app.post("/api/evals/datasets/generate", dependencies=dep, status_code=201)
+    def eval_generate_dataset(body: EvalGenerateBody) -> dict:
+        """Write a dataset from the knowledge base, questions and answers both.
+
+        Synchronous, unlike starting a run: generation is bounded by `n_cases`,
+        and a half-written dataset is worse than one that took a minute. Cases
+        whose reference answer cannot be confirmed against their source passage
+        are dropped rather than kept — a bad case fails a correct system forever.
+        """
+        return _eval_errors(lambda: c.evals.generate_dataset(
+            name=body.name, scopes=body.scopes, n_cases=body.n_cases,
+            include_unanswerable=body.include_unanswerable,
+            unanswerable_ratio=body.unanswerable_ratio, seed=body.seed))
+
+    @app.get("/api/evals/datasets/{dataset_id}", dependencies=dep)
+    def eval_get_dataset(dataset_id: str) -> dict:
+        return _eval_errors(lambda: c.evals.get_dataset(dataset_id))
+
+    @app.delete("/api/evals/datasets/{dataset_id}", dependencies=dep)
+    def eval_delete_dataset(dataset_id: str) -> dict:
+        return {"deleted": c.evals.delete_dataset(dataset_id)}
+
+    @app.get("/api/evals/runs", dependencies=dep)
+    def eval_list_runs(dataset_id: str = "",
+                       limit: int = Query(50, ge=1, le=500)) -> list[dict]:
+        """Run summaries — deliberately without per-case results.
+
+        A 200-case run carries every answer and every retrieved passage it
+        scored. Shipping that on a list poll is what makes an evaluation UI feel
+        broken; `GET /api/evals/runs/{id}` serves the full record.
+        """
+        return c.evals.list_runs(dataset_id=dataset_id, limit=limit)
+
+    @app.post("/api/evals/runs", dependencies=dep, status_code=202)
+    def eval_start_run(body: EvalRunBody) -> dict:
+        return _eval_errors(lambda: c.evals.start_run(
+            body.dataset_id, body.target, target_config=body.target_config,
+            metrics=body.metrics, thresholds=body.thresholds,
+            max_workers=body.max_workers))
+
+    @app.post("/api/evals/runs/compare", dependencies=dep)
+    def eval_compare_runs(body: EvalCompareBody) -> dict:
+        return _eval_errors(lambda: c.evals.compare(body.run_a, body.run_b))
+
+    @app.get("/api/evals/runs/{run_id}", dependencies=dep)
+    def eval_get_run(run_id: str) -> dict:
+        return _eval_errors(lambda: c.evals.get_run(run_id))
+
+    @app.post("/api/evals/runs/{run_id}/cancel", dependencies=dep)
+    def eval_cancel_run(run_id: str) -> dict:
+        return _eval_errors(lambda: c.evals.cancel_run(run_id))
+
+    @app.get("/api/evals/runs/{run_id}/events", dependencies=dep)
+    def eval_run_events(run_id: str) -> StreamingResponse:
+        """NDJSON progress frames, framed like the crawl and chat streams.
+
+        The first frame is a snapshot, so a client attaching to a run already in
+        flight renders immediately instead of waiting for the next case.
+        """
+        def gen():
+            try:
+                for event in c.evals.stream(run_id):
+                    yield json.dumps(event) + "\n"
+            except Exception as exc:  # noqa: BLE001 — don't 500 mid-stream
+                yield json.dumps({"type": "error", "error": str(exc)}) + "\n"
+        return StreamingResponse(gen(), media_type="application/x-ndjson")
 
     # ---------------- repositories --------------------------------------
     @app.get("/api/repos", dependencies=dep)
@@ -1101,6 +1303,27 @@ def create_app(container: Container | None = None) -> FastAPI:
         return {"query": body.query, "strategy": c.knowledge.describe_retrieval(),
                 "hits": hits}
 
+    @app.post("/api/knowledge/ask", dependencies=dep)
+    def knowledge_ask(body: AskBody) -> dict:
+        """Answer a question from the knowledge base, with checkable sources.
+
+        The difference from `/search-chunks` is not presentation. That endpoint
+        returns passages and leaves the reading to the user; this one commits to
+        an answer and then hands over everything needed to falsify it — the page
+        URL, the section, the passage text, and a verbatim quote that the server
+        has already located inside the stored chunk.
+
+        `answered: false` is a normal, useful response, not an error: it means
+        retrieval found nothing that supports an answer, and saying so is the
+        entire point of grounding. Callers should render it as "not in the
+        knowledge base" rather than as a failure.
+        """
+        try:
+            return c.answers.ask(body.query, scopes=body.scopes, k=body.k,
+                                 rerank=body.rerank, expand=body.expand).to_dict()
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
     @app.get("/api/knowledge/retrieval", dependencies=dep)
     def knowledge_retrieval_config() -> dict:
         """The retrieval stack actually in use.
@@ -1137,14 +1360,29 @@ def create_app(container: Container | None = None) -> FastAPI:
 
     @app.post("/api/knowledge/ingest-folder", dependencies=dep)
     def knowledge_ingest_folder(body: IngestFolderBody) -> dict:
-        """Index a local folder of documents into a scope.
+        """Index a local folder of documents into a scope, once.
 
         Handles Markdown/RST/TXT/CSV plus PDF, Word, Excel, PowerPoint and HTML.
         Formats whose parser is not installed come back named in
         `missing_parsers` with an `install_hint` rather than silently absent.
+
+        **The folder must be inside `knowledge_local_roots`, which is empty by
+        default** — so this endpoint indexes nothing until a server operator
+        says which directories it may read. That is a deliberate break with the
+        previous behaviour, which accepted any absolute path from any caller
+        holding the `operator` role and copied its text into a scope that a
+        shared chat link can read back; `~/.ssh` and `~/.aws` were reachable
+        that way. See `codeforge.sync.local_folder.resolve_local_root`.
+
+        For a folder that should stay indexed rather than being imported once,
+        register it as a `local_folder` source (POST /knowledge) — that gets
+        incremental re-sync, progress and deletion propagation. This endpoint
+        remains the one-shot import.
         """
+        from codeforge.sync.local_folder import resolve_local_root
         try:
-            return c.knowledge.ingest_folder(body.scope, body.folder,
+            folder = resolve_local_root(body.folder, c.settings)
+            return c.knowledge.ingest_folder(body.scope, str(folder),
                                              include_code=body.include_code)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
@@ -1463,36 +1701,50 @@ def create_app(container: Container | None = None) -> FastAPI:
         jobs = c.crawls.jobs.list(source_id=source_id, active_only=True, limit=1)
         return jobs[0] if jobs else None
 
-    def _crawlable(source: dict) -> None:
-        """Refuse the kinds that have a row but no crawler yet.
+    def _engine(source: dict):
+        """The service that can run this source kind, or a 422 naming why not.
 
-        Checked *before* a job is created: letting a `pdf` source seed an empty
-        frontier would leave a failed job and an `error` status behind for a
-        request that was never going to work, which reads like a broken crawler
-        rather than a missing feature.
+        Dispatch lives here, in one function, rather than as a `kind ==
+        "website"` test at each call site: `SyncService.handles` owns the list of
+        kinds it drives, so adding a pull-based source is a change in
+        `codeforge.sync`, not in this file. Checked *before* a job is created —
+        letting a `pdf` source seed an empty frontier would leave a failed job
+        and an `error` status behind for a request that was never going to work,
+        which reads like a broken crawler rather than a missing feature.
         """
-        if source["kind"] != "website":
-            raise HTTPException(
-                422, f"crawling a {source['kind']!r} source is not supported yet; "
-                     "only 'website' sources can be crawled today")
+        kind = source["kind"]
+        if kind == "website":
+            return c.crawls
+        if c.syncs.handles(kind):
+            return c.syncs
+        raise HTTPException(
+            422, f"indexing a {kind!r} source is not supported yet; today that "
+                 "works for 'website' (crawled), 'local_folder' and "
+                 "'google_drive' (synced)")
 
     def _begin(source_id: str, kind: str, max_pages: int, request: Request) -> dict:
         """Shared body of /knowledge/crawl and /knowledge/sync.
 
         Returns `{job_id, seeded, job}` — the id and the seed count the contract
         promises, plus the job row itself so a UI can render the progress card
-        from this response instead of immediately polling for it.
+        from this response instead of immediately polling for it. `seeded` is 0
+        for a synced source: its item count is not known until enumeration
+        finishes on the worker thread, and a guess here would be contradicted by
+        the first progress frame.
         """
         source = _source_errors(lambda: c.crawls.get_source(source_id))   # 404
-        _crawlable(source)
+        engine = _engine(source)
         active = _active_job(source_id)
         if active is not None:
             raise HTTPException(
                 409, f"job {active.id} is already {active.state} for source "
                      f"{source_id}; pause or cancel it before starting another")
+        start = (functools.partial(c.crawls.start, source_id, kind=kind,
+                                   max_pages=max_pages)
+                 if engine is c.crawls else
+                 functools.partial(c.syncs.start, source_id, kind=kind))
         try:
-            started = _source_errors(
-                lambda: c.crawls.start(source_id, kind=kind, max_pages=max_pages))
+            started = _source_errors(start)
         except HTTPException as exc:
             # The runner enforces one-in-flight-per-source too, and it raises
             # ValueError for it — which would otherwise surface as 422. A caller
@@ -1510,13 +1762,21 @@ def create_app(container: Container | None = None) -> FastAPI:
     def knowledge_source_create(body: KnowledgeSourceCreate, request: Request) -> dict:
         """Register a knowledge source. Does not crawl it — POST /knowledge/crawl does.
 
-        `website` sources go through `CrawlService.create_source`, which
-        normalises the URL, runs it past the SSRF policy at *registration* time
-        (a source pointing at 169.254.169.254 should fail the request that
-        created it, not a thread nobody is watching) and stamps the embedding
-        model. The other kinds have no crawler yet, so they are written straight
-        through `SourceService` — they have no URL to validate, and requiring
-        one would make an unimplemented kind impossible to even list.
+        Every kind that has an engine validates *at registration*, because the
+        alternative is a source row that looks fine and fails in a background
+        thread nobody is watching:
+
+        * `website` goes through `CrawlService.create_source`, which normalises
+          the URL and runs it past the SSRF policy (a source pointing at
+          169.254.169.254 should fail the request that created it);
+        * `local_folder` and `google_drive` go through `SyncService.create_source`,
+          which builds the `ItemSource` and throws it away purely for its side
+          effect of raising — a path outside `knowledge_local_roots` or a Drive
+          with no credentials fails here, with a message naming the fix.
+
+        The remaining kinds have no engine, so they are written straight through
+        `SourceService`: they have nothing to validate, and requiring something
+        would make an unimplemented kind impossible to even list.
         """
         kind = _source_kind(body.kind) or "website"
         scope = _kb_scope(body.kb_scope) or "team"
@@ -1524,6 +1784,10 @@ def create_app(container: Container | None = None) -> FastAPI:
         if kind == "website":
             source = _source_errors(lambda: c.crawls.create_source(
                 body.name, body.root_url, kind=kind, kb_scope=scope, config=config))
+        elif c.syncs.handles(kind):
+            source = _source_errors(lambda: c.syncs.create_source(
+                body.name, kind=kind, kb_scope=scope, location=body.root_url,
+                config=config))
         else:
             source = _source_errors(lambda: c.crawls.sources.create(
                 kind=kind, name=body.name or body.root_url or kind,
@@ -1619,8 +1883,13 @@ def create_app(container: Container | None = None) -> FastAPI:
         if job.is_terminal and not (action == "cancel" and job.state == CANCELLED):
             raise HTTPException(
                 409, f"job {job_id} is {job.state}; it cannot be {action}d")
-        verb = {"pause": c.crawls.pause, "resume": c.crawls.resume,
-                "cancel": c.crawls.cancel}[action]
+        # Pause and cancel are pure `JobService` flag writes and identical for
+        # both engines; resume is not — it has to put a worker back on the work,
+        # and only the engine that owns the source knows what that means.
+        source = _source_errors(lambda: c.crawls.get_source(job.source_id))
+        engine = c.syncs if c.syncs.handles(source["kind"]) else c.crawls
+        verb = {"pause": engine.pause, "resume": engine.resume,
+                "cancel": engine.cancel}[action]
         _source_errors(lambda: verb(job_id))
         _audit(request, f"POST /knowledge/jobs/{action}", job_id=job_id,
                source_id=job.source_id)
@@ -1720,6 +1989,15 @@ def create_app(container: Container | None = None) -> FastAPI:
         """
         snapshot = _source_errors(lambda: c.crawls.get_source(source_id))
         job = snapshot.pop("job", None)
+        if c.syncs.handles(snapshot["kind"]):
+            counts = c.syncs.counts(source_id)
+            # `pages` rather than `items` so one card renders both engines: the
+            # number means "things indexed" either way, and a second key the
+            # frontend had to switch on would be a worse trade than a name that
+            # is slightly wrong for one of the two.
+            return {"source": snapshot, "job": job,
+                    "counts": {"pages": counts["items"], "chunks": counts["chunks"],
+                               "queue": {}}}
         return {"source": snapshot, "job": job,
                 "counts": {"pages": c.crawl_counts.page_count(source_id),
                            "chunks": c.crawl_counts.chunk_count(source_id),
@@ -1753,6 +2031,23 @@ def create_app(container: Container | None = None) -> FastAPI:
                         or (h.get("source") or {}).get("source_id") == source_id)]
         return crawled[:k]
 
+    @app.get("/knowledge/{source_id}/items", dependencies=dep)
+    def knowledge_source_items(source_id: str,
+                               limit: int = Query(100, ge=1, le=500)) -> list[dict]:
+        """The manifest of a synced source: what was indexed, skipped or failed.
+
+        `GET /api/crawl/sources/{id}/pages` for pull-based sources, and the
+        answer to the question a summary count cannot address — a source that
+        indexed 90 of 100 files should be able to name the ten and why, rather
+        than reporting a shortfall the operator has to guess at. Crawled sources
+        get an empty list rather than a 422: a UI that renders both card types
+        should not need to know which engine backs the one it is showing.
+        """
+        source = _source_errors(lambda: c.crawls.get_source(source_id))     # 404
+        if not c.syncs.handles(source["kind"]):
+            return []
+        return c.syncs.items(source_id, limit=limit)
+
     @app.delete("/knowledge/{source_id}", dependencies=dep)
     def knowledge_source_delete(source_id: str, request: Request) -> dict:
         """Forget a source completely: its pages, its frontier, its jobs — and
@@ -1775,12 +2070,24 @@ def create_app(container: Container | None = None) -> FastAPI:
         drops the chunks from the vector store and the document from the
         document store before the row goes.
 
+        `SyncService.delete_source` is the same contract for a Drive or folder
+        source, over `sync_items` instead of `crawl_pages` — routed by kind,
+        because each engine knows which provenance table holds the document ids
+        whose vectors have to go.
+
         The counts are read before the delete so the response can say what was
         removed; afterwards there is nothing left to count.
         """
-        pages = c.crawl_counts.page_count(source_id)
-        chunks = c.crawl_counts.chunk_count(source_id)
-        if not _source_errors(lambda: c.crawls.delete_source(source_id)):
+        source = _source_errors(lambda: c.crawls.get_source(source_id))    # 404
+        synced = c.syncs.handles(source["kind"])
+        if synced:
+            counts = c.syncs.counts(source_id)
+            pages, chunks = counts["items"], counts["chunks"]
+        else:
+            pages = c.crawl_counts.page_count(source_id)
+            chunks = c.crawl_counts.chunk_count(source_id)
+        delete = c.syncs.delete_source if synced else c.crawls.delete_source
+        if not _source_errors(lambda: delete(source_id)):
             raise HTTPException(404, f"knowledge source {source_id} not found")
         _audit(request, "DELETE /knowledge", source_id=source_id, pages=pages,
                chunks=chunks)

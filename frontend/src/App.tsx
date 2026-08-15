@@ -9,6 +9,7 @@ import Flows, { StudioView } from "./components/Flows";
 import Inbox from "./components/Inbox";
 import Search from "./components/Search";
 import Knowledge from "./components/Knowledge";
+import Evals from "./components/Evals";
 import Prompts from "./components/Prompts";
 import Agents from "./components/Agents";
 import Connectors from "./components/Connectors";
@@ -32,6 +33,7 @@ const PAGES = [
   ["connectors", "Connectors"],
   ["shares", "Shared Links"],
   ["knowledge", "Knowledge"],
+  ["evals", "Evaluations"],
   ["prompts", "Prompt Library"],
   ["guide", "Guide"],
   ["logs", "Logs"],
@@ -59,6 +61,7 @@ const NAV_GROUPS: { label: string; items: { id: PageId; icon: string }[] }[] = [
   ] },
   { label: "Library", items: [
     { id: "knowledge", icon: "book" },
+    { id: "evals", icon: "check" },
     { id: "prompts", icon: "bookmark" },
   ] },
   { label: "System", items: [
@@ -205,6 +208,7 @@ export default function App() {
         {page === "connectors" && <Connectors />}
         {page === "shares" && <Shares />}
         {page === "knowledge" && <Knowledge />}
+        {page === "evals" && <Evals />}
         {page === "prompts" && <Prompts />}
         {page === "guide" && <Guide />}
         {page === "logs" && <Logs />}

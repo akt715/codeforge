@@ -57,6 +57,10 @@ interface TestResult {
   latency_ms?: number; sample?: string; error?: string;
 }
 
+const LLM_PROVIDER_LABELS: Record<string, string> = {
+  ollama_cloud: "Ollama Cloud (API key)",
+};
+
 function Val({ v }: { v: string | number | boolean }) {
   if (typeof v === "boolean")
     return <span className={`badge ${v ? "green" : ""}`}>{v ? "yes" : "no"}</span>;
@@ -129,6 +133,7 @@ function LLMCard({ s, onSaved }: { s: SettingsSnapshot; onSaved: () => void }) {
 
   const keyField: Record<string, string> = {
     anthropic: "anthropic_api_key", openai: "openai_api_key", gemini: "gemini_api_key",
+    ollama_cloud: "ollama_api_key",
   };
   const needsKey = provider in keyField;
   const viaBridge = provider === "bridge" || provider === "codex" || provider === "copilot";
@@ -137,7 +142,8 @@ function LLMCard({ s, onSaved }: { s: SettingsSnapshot; onSaved: () => void }) {
   const keyAlreadySet =
     (provider === "anthropic" && s.anthropic_key_set) ||
     (provider === "openai" && s.openai_key_set) ||
-    (provider === "gemini" && s.gemini_key_set);
+    (provider === "gemini" && s.gemini_key_set) ||
+    (provider === "ollama_cloud" && s.ollama_key_set);
 
   const payload = () => {
     const p: Record<string, string> = { provider, model, chat_model: chatModel };
@@ -189,7 +195,7 @@ function LLMCard({ s, onSaved }: { s: SettingsSnapshot; onSaved: () => void }) {
           }
           setTest(null);
         }}>
-          {s.catalog.llm_providers.map((p) => <option key={p} value={p}>{p}</option>)}
+          {s.catalog.llm_providers.map((p) => <option key={p} value={p}>{LLM_PROVIDER_LABELS[p] ?? p}</option>)}
         </select>
 
         <label>Model</label>
@@ -252,6 +258,13 @@ function LLMCard({ s, onSaved }: { s: SettingsSnapshot; onSaved: () => void }) {
           Requires a local Ollama server (<span className="mono">ollama serve</span>) with the
           model pulled (<span className="mono">ollama pull {model || "llama3.3"}</span>).
           Runs fully offline — no API key needed.
+        </div>
+      )}
+
+      {provider === "ollama_cloud" && (
+        <div className="muted small" style={{ marginTop: 8 }}>
+          Uses Ollama Cloud at <span className="mono">ollama.com</span>. Enter an
+          Ollama API key above and choose a cloud model such as <span className="mono">gpt-oss:120b</span>.
         </div>
       )}
 

@@ -64,7 +64,8 @@ def hybrid_container(tmp_path):
     return Container(Settings(
         _env_file=None, data_dir=tmp_path / "data", graph_backend="sqlite",
         vector_backend="sqlite-hybrid", embedding_provider="local",
-        llm_provider="mock", sync_interval_minutes=0))
+        llm_provider="mock", sync_interval_minutes=0,
+        knowledge_local_roots=str(tmp_path)))
 
 
 # ---------------- chunk metadata -------------------------------------------

@@ -5,6 +5,8 @@ piece can be swapped (config) or faked (tests)."""
 from __future__ import annotations
 
 from codeforge.agents.chat import ConversationManager
+from codeforge.answers import AnswerService
+from codeforge.eval.service import create_eval_service
 from codeforge.agents.context_aggregator import ContextAggregator
 from codeforge.agents.executor import ExecutionEngine
 from codeforge.agents.generator import CodeGenerator
@@ -37,6 +39,7 @@ from codeforge.config import (BACKEND_CHOICES, EDITABLE_BACKEND_FIELDS,
 from codeforge.context_configs import ContextConfigService
 from codeforge.crawl.ingest import PageIngestor
 from codeforge.crawl.service import CrawlService
+from codeforge.sync.service import SyncService
 from codeforge.db import Database
 from codeforge.events import EventBus
 from codeforge.flows.engine import FlowRunner, FlowServices
@@ -174,11 +177,28 @@ class Container:
                                           self.vectors, self.embedder,
                                           reranker=self.reranker,
                                           settings=self.settings)
+        # Grounded Q&A over the same retrieval stack. On the tracked LLM for the
+        # same reason the reranker is: an answer costs tokens.
+        self.answers = AnswerService(self.knowledge, self.llm, self.settings)
+        # Evaluation. Built last among the knowledge services because it
+        # measures them — it holds the container itself so a target can be
+        # resolved by name at run time rather than wired eagerly here.
+        self.evals = create_eval_service(self)
         # Website crawling. Holds the knowledge service rather than a scope: a
         # source decides which scope its pages land in, so one crawler serves
         # personal bookmarks and an org-wide docs site without either being able
         # to see the other's pages.
         self.crawls = CrawlService(self.db, self.knowledge, bus=self.bus)
+        # Pull-based sources (Google Drive, local folders). Takes the crawl
+        # service's own registry, job service and progress broker rather than
+        # building its own: one `knowledge_sources` table and one progress feed
+        # behind two engines is what lets `GET /knowledge/jobs/{id}/stream` and
+        # the source cards serve a Drive sync with no new endpoint. Settings are
+        # passed because credentials and the local-folder allowlist live there,
+        # and `apply_*` rebinds them on a runtime edit.
+        self.syncs = SyncService(self.db, self.knowledge, sources=self.crawls.sources,
+                                 jobs=self.crawls.jobs, broker=self.crawls.broker,
+                                 settings=self.settings, bus=self.bus)
         # Live page/chunk counts for a source, built once and shared. The crawl
         # package's own counter is `PageIngestor`, so this reuses it rather than
         # writing a second pair of COUNT(*) statements that could disagree with
@@ -222,6 +242,7 @@ class Container:
             # getters (not direct refs) + the same policy gate the flow
             # engine uses: a reconfigure/policy change takes effect on the
             # next chat turn without restarting the process.
+            get_settings=lambda: self.settings,
             get_github=lambda: self._allowed(self.github_browser),
             get_gitlab=lambda: self._allowed(self.gitlab_browser),
             get_tracker=lambda: self._allowed(self.issue_tracker),
@@ -338,7 +359,7 @@ class Container:
         """Every component that caches the LLM provider reference."""
         return (self.workflows.planner, self.workflows.generator,
                 self.workflows.reviewer, self.workflows.pr_manager, self.chat,
-                self.prompts, self.specialists)
+                self.prompts, self.specialists, self.answers)
 
     def reconfigure_llm(self, **changes) -> dict:
         """Hot-swap the LLM provider at runtime and persist the choice.
@@ -352,11 +373,12 @@ class Container:
         candidate = self.settings.model_copy(update=changes)
         new_llm = TrackedLLM(create_llm(candidate), self.usage)  # validates first
         self.settings = candidate
-        self.storage.settings = candidate        # keep the router's view current
+        self._rebind_settings()                  # every holder, not just the router
         self.llm = new_llm
         for holder in self._llm_holders:
             holder.llm = new_llm
         self.chat.llm = self._chat_llm()         # chat may use a faster model
+        self.evals.reconfigure(candidate, new_llm)
         # per-agent providers derive from base settings — rebuild on demand
         self.specialists.settings = candidate
         self.specialists.reset_provider_cache()
@@ -403,7 +425,7 @@ class Container:
         if not changes:
             raise ValueError("no branding fields provided")
         self.settings = self.settings.model_copy(update=changes)
-        self.storage.settings = self.settings
+        self._rebind_settings()
         save_overrides(self.settings.data_dir, changes)
         return self.branding()
 
@@ -418,7 +440,7 @@ class Container:
         claude_local, hot-applying it to the live provider immediately)."""
         self.settings = self.settings.model_copy(
             update={"claude_oauth_token": token})
-        self.storage.settings = self.settings
+        self._rebind_settings()
         save_overrides(self.settings.data_dir, {"claude_oauth_token": token})
         if self.settings.llm_provider == "claude_local":
             self.reconfigure_llm(llm_provider="claude_local")
@@ -456,7 +478,9 @@ class Container:
         changes = {k: (_strip_invisible_chars(v) if isinstance(v, str) else v)
                    for k, v in changes.items()}
         self.settings = self.settings.model_copy(update=changes)
-        self.storage.settings = self.settings
+        # Rebinds `syncs` too, which is what makes a Drive credential saved
+        # here visible to a google_drive *source* without a restart.
+        self._rebind_settings()
         self.git_provider = create_git_provider(self.settings)
         self.github_browser = github_provider_for(self.settings)
         self.gitlab_browser = gitlab_provider_for(self.settings)
@@ -473,6 +497,32 @@ class Container:
         self.workflows.pr_manager.git_provider = self.git_provider
         save_overrides(self.settings.data_dir, changes)
         return self.connector_catalog()
+
+    #: Attributes that hold their own reference to a `Settings`. Kept as one
+    #: list because the alternative — each reconfigure path rebinding the subset
+    #: it believes it affects — is what broke Google Drive: `SyncService` reads
+    #: `knowledge_local_roots` (a *retrieval* field) and the Drive credentials (a
+    #: *connector* field) from the same object, so the connector path rebound
+    #: storage while the retrieval path rebound syncs, and neither was wrong
+    #: about its own fields. A collaborator that stores a Settings goes here and
+    #: no reconfigure path has to remember it exists.
+    _SETTINGS_HOLDERS: tuple[str, ...] = (
+        "storage", "retriever", "knowledge", "answers", "syncs", "specialists")
+
+    def _rebind_settings(self) -> None:
+        """Point every settings-holding collaborator at the current object.
+
+        `Settings` is immutable and every reconfigure path replaces
+        `self.settings` with a copy, so anything still holding the previous
+        object silently keeps serving the configuration the user just changed.
+        Silently is the operative word: the UI reports success, the credential
+        is on disk, and the feature keeps saying "not configured" until a
+        restart.
+        """
+        for name in self._SETTINGS_HOLDERS:
+            holder = getattr(self, name, None)
+            if holder is not None:
+                holder.settings = self.settings
 
     def _allowed(self, integration):
         """The integration, unless org policy disabled it."""
@@ -683,7 +733,7 @@ class Container:
             # actively misleading.
             if persist:
                 self.settings = s.model_copy(update=persist)
-                self.storage.settings = self.settings
+                self._rebind_settings()
             return {"restart_required": True, "reindex_required": True,
                     "saved": [k for k in staged if k not in SECRET_FIELDS],
                     "credentials_saved": bool(api_key and key_field),
@@ -697,12 +747,12 @@ class Container:
         # new instance; a stale reference on the pipeline would keep writing
         # vectors with the old credentials.
         self.settings = s.model_copy(update=persist)
-        self.storage.settings = self.settings
+        self._rebind_settings()
         try:
             self.embedder = create_embedder(self.settings)
         except Exception as exc:                      # noqa: BLE001
             self.settings = s                         # roll back, keep serving
-            self.storage.settings = s
+            self._rebind_settings()
             raise ValueError(f"embedding config rejected: {exc}") from exc
         self.pipeline.embedder = self.embedder
         self.retriever.embedder = self.embedder
@@ -730,13 +780,16 @@ class Container:
                 raise ValueError(
                     f"invalid {field}: {changes[field]!r}; allowed: {list(allowed)}")
         self.settings = self.settings.model_copy(update=changes)
-        self.storage.settings = self.settings
+        self._rebind_settings()
+        # Beyond the plain rebind: these two are *derived* from settings and
+        # have to be rebuilt, not repointed.
         self.reranker = create_reranker(self.settings, self.llm)
-        self.retriever.settings = self.settings
         self.retriever.reranker = self.reranker
-        self.knowledge.settings = self.settings
         self.knowledge.reranker = self.reranker
         self.knowledge.chunk_config = ChunkConfig.from_settings(self.settings)
+        # The judge is derived from settings too, and is rebuilt rather than
+        # repointed for the same reason the reranker is.
+        self.evals.reconfigure(self.settings, self.llm)
         save_overrides(self.settings.data_dir, changes)
         chunk_changed = any(k.startswith("chunk_") for k in changes)
         return {"applied": list(changes),
@@ -787,6 +840,7 @@ class Container:
             "anthropic_key_set": bool(s.anthropic_api_key),
             "openai_key_set": bool(s.openai_api_key),
             "gemini_key_set": bool(s.gemini_api_key),
+            "ollama_key_set": bool(s.ollama_api_key),
             "ollama_url": s.ollama_url,
             "neo4j_password_set": bool(s.neo4j_password),
             "github_configured": bool(s.github_token),

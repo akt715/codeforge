@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
-  api, Connector, KnowledgeEntry, KnowledgeHit, KnowledgeUploadResult,
-  ResolveResult,
+  api, AnswerSource, Connector, GroundedAnswer, KnowledgeEntry, KnowledgeHit,
+  KnowledgeUploadResult, ResolveResult,
 } from "../api";
 import KnowledgeSources from "./KnowledgeSources";
 import { Icon } from "./ui";
@@ -28,12 +28,222 @@ const STATUS_BADGE: Record<UploadStatus, string> = {
   pending: "", uploading: "blue", added: "green", skipped: "amber", error: "red",
 };
 
+/* ---------------- grounded answers ----------------------------------------
+
+   The rule this section is built around: nothing is asserted without showing
+   where it came from. Every claim carries a marker, every marker resolves to a
+   source card, and every source card can be opened at its original page. */
+
+const HOW_MATCHED: Record<string, string> = {
+  both: "matched by meaning and by keyword",
+  dense: "matched by meaning",
+  lexical: "matched by keyword",
+};
+
+/* Answer prose with `[n]` markers turned into links to their source card.
+   Markers with no source were already stripped server-side; this guards the
+   case anyway rather than rendering a link that scrolls nowhere. */
+function AnswerText({ text, valid }: { text: string; valid: Set<number> }) {
+  return (
+    <>
+      {text.split(/(\[\d{1,2}\])/g).map((part, i) => {
+        const n = Number(/^\[(\d{1,2})\]$/.exec(part)?.[1]);
+        if (!n || !valid.has(n)) return <span key={i}>{part}</span>;
+        return (
+          <a key={i} href={`#kb-source-${n}`} title={`Jump to source ${n}`}
+            style={{ margin: "0 1px", padding: "0 5px", borderRadius: 4,
+                     fontSize: "0.75em", verticalAlign: "super",
+                     textDecoration: "none", background: "var(--accent-soft, #dbeafe)",
+                     color: "var(--accent, #1d4ed8)", fontWeight: 600 }}>
+            {n}
+          </a>
+        );
+      })}
+    </>
+  );
+}
+
+/* The passage, with the cited sentence marked. Bounds are re-checked here
+   because a highlight drawn at a stale offset would misattribute the quote —
+   worse than showing no highlight at all. */
+function Highlighted({ text, start, end }: { text: string; start: number; end: number }) {
+  if (start < 0 || end <= start || end > text.length) return <>{text}</>;
+  return (
+    <>
+      {text.slice(0, start)}
+      <mark style={{ background: "#fef08a", color: "inherit", padding: "1px 0" }}>
+        {text.slice(start, end)}
+      </mark>
+      {text.slice(end)}
+    </>
+  );
+}
+
+/* Where a passage came from: the page, the section within it, and how it was
+   retrieved. The link is the whole point — a title alone cannot be checked. */
+function Provenance({ hit }: { hit: KnowledgeHit | AnswerSource }) {
+  const url = (hit as AnswerSource).url || (hit.source?.url as string) || "";
+  const section = hit.section || hit.citation || "";
+  return (
+    <div className="small" style={{ marginTop: 2 }}>
+      {url ? (
+        <a href={url} target="_blank" rel="noreferrer"
+          style={{ wordBreak: "break-all" }}>
+          <Icon name="link" /> {url}
+        </a>
+      ) : (
+        <span className="muted">
+          Not from a web page — added directly to the “{hit.scope}” knowledge base
+        </span>
+      )}
+      {section && <div className="muted">Section: {section}</div>}
+    </div>
+  );
+}
+
+function ScoreBadges({ hit }: { hit: KnowledgeHit | AnswerSource }) {
+  const matched = HOW_MATCHED[hit.matched || ""] || hit.matched || "";
+  return (
+    <span className="row">
+      <span className="badge purple">{hit.scope}</span>
+      {matched && <span className="badge" title={matched}>{hit.matched}</span>}
+      <span className="badge" title={
+        hit.rerank_score != null
+          ? `Relevance ${hit.rerank_score}/10 from the reranker`
+          : "Fused retrieval score (higher is better)"
+      }>
+        {hit.rerank_score != null ? `${hit.rerank_score}/10` : hit.score.toFixed(3)}
+      </span>
+    </span>
+  );
+}
+
+function SourceCard({ source }: { source: AnswerSource }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="card" id={`kb-source-${source.n}`}
+      style={{ borderLeft: source.cited ? "3px solid var(--accent, #2563eb)" : undefined }}>
+      <div className="row spread">
+        <strong>
+          <span className="badge blue" style={{ marginRight: 6 }}>{source.n}</span>
+          {source.title}
+        </strong>
+        <ScoreBadges hit={source} />
+      </div>
+      <Provenance hit={source} />
+
+      {source.quote && (
+        <blockquote style={{
+          margin: "8px 0 4px", padding: "6px 10px",
+          borderLeft: `3px solid ${source.quote_verified ? "#16a34a" : "#d97706"}`,
+          background: "var(--surface-2, rgba(127,127,127,0.07))",
+        }}>
+          <div style={{ whiteSpace: "pre-wrap" }}>“{source.quote}”</div>
+          <div className="small" style={{ marginTop: 4 }}>
+            {source.quote_verified ? (
+              <span className="badge green">verified word-for-word in the source</span>
+            ) : (
+              <span className="badge amber">
+                not found in the source — treat this claim as unsupported
+              </span>
+            )}
+          </div>
+        </blockquote>
+      )}
+
+      <button className="small" onClick={() => setOpen(!open)} style={{ marginTop: 4 }}>
+        {open ? "Hide" : "Show"} the exact passage used
+      </button>
+      {open && (
+        <pre className="small" style={{
+          whiteSpace: "pre-wrap", overflow: "auto", maxHeight: 320,
+          marginTop: 6, padding: 8,
+        }}>
+          <Highlighted text={source.excerpt} start={source.quote_verified ? source.quote_offset : -1}
+            end={source.quote_verified ? source.quote_end : -1} />
+        </pre>
+      )}
+    </div>
+  );
+}
+
+/* A passage from "Search passages" — same provenance, no synthesis. */
+function PassageCard({ hit }: { hit: KnowledgeHit }) {
+  return (
+    <div className="card">
+      <div className="row spread">
+        <strong>{hit.title}</strong>
+        <ScoreBadges hit={hit} />
+      </div>
+      <Provenance hit={hit} />
+      {hit.rerank_reason && (
+        <div className="small muted" style={{ marginTop: 2 }}>
+          Kept because: {hit.rerank_reason}
+        </div>
+      )}
+      <div className="small muted" style={{ whiteSpace: "pre-wrap", marginTop: 6 }}>
+        {hit.excerpt}
+      </div>
+    </div>
+  );
+}
+
+function AnswerPanel({ result }: { result: GroundedAnswer }) {
+  const cited = new Set(result.cited);
+  const used = result.sources.filter((s) => s.cited);
+  const others = result.sources.filter((s) => !s.cited);
+
+  return (
+    <div style={{ marginBottom: 18 }}>
+      <div className="card">
+        <div className="row spread">
+          <strong>{result.answered ? "Answer" : "No grounded answer"}</strong>
+          {!result.answered && <span className="badge amber">not in the knowledge base</span>}
+        </div>
+        <div style={{ whiteSpace: "pre-wrap", marginTop: 6 }}>
+          <AnswerText text={result.answer} valid={cited} />
+        </div>
+        {result.warnings.map((w, i) => (
+          <div key={i} className="small" style={{ marginTop: 6 }}>
+            <span className="badge amber">check</span> {w}
+          </div>
+        ))}
+      </div>
+
+      {used.length > 0 && (
+        <>
+          <div className="small muted" style={{ margin: "10px 0 4px" }}>
+            Sources used — click a number in the answer to jump here
+          </div>
+          {used.map((s) => <SourceCard key={s.n} source={s} />)}
+        </>
+      )}
+
+      {/* Retrieved but uncited passages are shown deliberately: they are how a
+          reader tells "the KB has nothing" apart from "the model ignored it". */}
+      {others.length > 0 && (
+        <details style={{ marginTop: 8 }}>
+          <summary className="small muted">
+            {others.length} more passage{others.length > 1 ? "s" : ""} retrieved but
+            not used in the answer
+          </summary>
+          <div style={{ marginTop: 8 }}>
+            {others.map((s) => <SourceCard key={s.n} source={s} />)}
+          </div>
+        </details>
+      )}
+    </div>
+  );
+}
+
 export default function Knowledge() {
   const [scope, setScope] = useState<(typeof SCOPES)[number]>("personal");
   const [entries, setEntries] = useState<KnowledgeEntry[]>([]);
   const [expanded, setExpanded] = useState<string>("");
   const [query, setQuery] = useState("");
   const [hits, setHits] = useState<KnowledgeHit[] | null>(null);
+  const [answer, setAnswer] = useState<GroundedAnswer | null>(null);
+  const [asking, setAsking] = useState(false);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("");
 
@@ -83,11 +293,25 @@ export default function Knowledge() {
     catch (e) { alert(e); }
   };
 
+  /* Chunk-level, not `/api/knowledge/search`: that endpoint collapses to one
+     row per document, so a long page contributes a single passage and its other
+     relevant sections are silently discarded — the usual cause of "the answer
+     is in there but search won't show it". */
   const search = async () => {
     if (!query.trim()) { setHits(null); return; }
-    setBusy(true);
-    try { setHits(await api.post<KnowledgeHit[]>("/api/knowledge/search", { query, k: 10 })); }
-    catch (e) { alert(e); } finally { setBusy(false); }
+    setBusy(true); setAnswer(null);
+    try {
+      const r = await api.post<{ hits: KnowledgeHit[] }>(
+        "/api/knowledge/search-chunks", { query, k: 10 });
+      setHits(r.hits);
+    } catch (e) { alert(e); } finally { setBusy(false); }
+  };
+
+  const ask = async () => {
+    if (!query.trim()) { setAnswer(null); return; }
+    setAsking(true); setHits(null);
+    try { setAnswer(await api.post<GroundedAnswer>("/api/knowledge/ask", { query, k: 6 })); }
+    catch (e) { alert(e); } finally { setAsking(false); }
   };
 
   const ingest = async () => {
@@ -203,27 +427,27 @@ export default function Knowledge() {
       <h1>Knowledge</h1>
 
       <div className="row" style={{ marginBottom: 14 }}>
-        <input style={{ flex: 1 }} placeholder="Search all scopes semantically…"
+        <input style={{ flex: 1 }} placeholder="Ask a question, or search for passages…"
           value={query} onChange={(e) => setQuery(e.target.value)}
-          onKeyDown={(e) => e.key === "Enter" && search()} />
-        <button className="primary" disabled={busy} onClick={search}>Search</button>
-        {hits !== null && <button onClick={() => { setHits(null); setQuery(""); }}>Clear</button>}
+          onKeyDown={(e) => e.key === "Enter" && ask()} />
+        <button className="primary" disabled={asking || busy} onClick={ask}>
+          {asking ? "Answering…" : "Ask"}
+        </button>
+        <button disabled={asking || busy} onClick={search}>Search passages</button>
+        {(hits !== null || answer !== null) && (
+          <button onClick={() => { setHits(null); setAnswer(null); setQuery(""); }}>
+            Clear
+          </button>
+        )}
       </div>
+
+      {answer !== null && <AnswerPanel result={answer} />}
 
       {hits !== null && (
         <div style={{ marginBottom: 18 }}>
           {hits.length === 0 && <div className="muted">No matches.</div>}
-          {hits.map((h) => (
-            <div key={`${h.scope}-${h.id}`} className="card">
-              <div className="row spread">
-                <strong>{h.title}</strong>
-                <span className="row">
-                  <span className="badge purple">{h.scope}</span>
-                  <span className="badge">{h.score.toFixed(3)}</span>
-                </span>
-              </div>
-              <div className="small muted" style={{ whiteSpace: "pre-wrap" }}>{h.excerpt}</div>
-            </div>
+          {hits.map((h, i) => (
+            <PassageCard key={h.chunk_id || `${h.scope}-${h.id}-${i}`} hit={h} />
           ))}
         </div>
       )}

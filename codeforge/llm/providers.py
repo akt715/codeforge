@@ -1,5 +1,5 @@
-"""Built-in LLM providers: Anthropic, OpenAI, Gemini, Ollama (local),
-Bridge/Codex (VS Code), local_cli (direct subprocess), Mock (offline)."""
+"""Built-in LLM providers: Anthropic, OpenAI, Gemini, local Ollama, Ollama
+Cloud, Bridge/Codex (VS Code), local_cli (direct subprocess), Mock (offline)."""
 
 from __future__ import annotations
 
@@ -157,6 +157,7 @@ class OllamaProvider(LLMProvider):
 
     def __init__(self, settings=None):
         self.base_url = (settings.ollama_url or "http://localhost:11434").rstrip("/")
+        self.headers: dict[str, str] = {}
         model = settings.llm_model or "llama3.3"
         # a stale claude-* id would 404 against the local model list
         self.model = "llama3.3" if model.startswith("claude-") else model
@@ -171,6 +172,7 @@ class OllamaProvider(LLMProvider):
         def call() -> str:
             resp = httpx.post(
                 f"{self.base_url}/api/chat",
+                headers=self.headers,
                 json=self._payload(system, messages, max_tokens, temperature, False),
                 timeout=600,   # local inference can be slow on big models
             )
@@ -182,6 +184,7 @@ class OllamaProvider(LLMProvider):
               conversation_id: str = "") -> Iterator[str]:
         with httpx.stream(
             "POST", f"{self.base_url}/api/chat",
+            headers=self.headers,
             json=self._payload(system, messages, max_tokens, temperature, True),
             timeout=600,
         ) as resp:
@@ -198,6 +201,27 @@ class OllamaProvider(LLMProvider):
                     yield text
                 if event.get("done"):
                     break
+
+
+@register_llm("ollama_cloud")
+class OllamaCloudProvider(OllamaProvider):
+    """Ollama Cloud's remote chat API, authenticated with an API key.
+
+    Local Ollama deliberately remains a separate provider: it never sends a
+    credential and keeps its offline-only behavior.
+    """
+
+    name = "ollama_cloud"
+    known_models = ["gpt-oss:120b", "glm-4.7:cloud", "minimax-m2.1:cloud"]
+
+    def __init__(self, settings=None):
+        self.api_key = settings.ollama_api_key
+        if not self.api_key:
+            raise ValueError("CODEFORGE_OLLAMA_API_KEY required for the ollama_cloud provider")
+        self.base_url = "https://ollama.com"
+        model = settings.llm_model or "gpt-oss:120b"
+        self.model = "gpt-oss:120b" if model.startswith("claude-") else model
+        self.headers = {"Authorization": f"Bearer {self.api_key}"}
 
 
 @register_llm("bridge")

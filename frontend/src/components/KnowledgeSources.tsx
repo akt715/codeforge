@@ -17,16 +17,22 @@
      the card with a retry next to it. The same reasoning as skipped uploads:
      the failure a user cannot see is what makes a knowledge base quietly
      incomplete.
-   - **Only `website` actually crawls.** The other kinds exist in the schema and
-     the product spec, so the picker names them and says where to go instead.
-     Offering a form that is guaranteed to fail would be worse than saying "not
-     yet". */
+   - **A kind is offered only when something is behind it.** `website` crawls,
+     `local_folder` and `google_drive` sync (`codeforge/sync/`); the rest exist
+     in the schema and the product spec, so the picker names them and says where
+     to go instead. Offering a form that is guaranteed to fail would be worse
+     than saying "not yet".
+
+   Crawled and synced sources share this whole file — one card, one progress
+   bar, one log viewer, one set of pause/cancel buttons — because they share a
+   job table and a progress feed on the server. Only the add form differs, and
+   only in which options it collects. */
 
 import { useEffect, useRef, useState } from "react";
 import {
   CrawlJob, CrawlJobDetail, CrawlJobLog, CrawlProgressFrame, CrawlSource,
   CrawlStarted, KnowledgeSourceStatus,
-  api, isCrawlActive, knowledgeSourceApi as ksApi, knowledgeSourceBody,
+  api, isCrawlActive, isSyncedKind, knowledgeSourceApi as ksApi, knowledgeSourceBody,
 } from "../api";
 import { EmptyState, Icon, Modal, toast } from "./ui";
 
@@ -62,6 +68,10 @@ interface KindInfo {
 const KINDS: KindInfo[] = [
   { kind: "website", label: "Website", icon: "globe", support: "live",
     desc: "Crawl a site from a root URL, following its links." },
+  { kind: "google_drive", label: "Google Drive", icon: "cloud", support: "live",
+    desc: "Walk a Drive folder tree; re-syncs pick up only what changed." },
+  { kind: "local_folder", label: "Local Folder", icon: "folder", support: "live",
+    desc: "A directory on the server, kept indexed as its files change." },
   { kind: "sitemap", label: "Sitemap.xml", icon: "layout", support: "soon",
     desc: "Seed from a sitemap rather than by following links." },
   { kind: "api_docs", label: "API Documentation", icon: "code", support: "soon",
@@ -89,6 +99,21 @@ const DEFAULTS = {
   maxPages: 100,
   followSubdomains: false,
   respectRobots: true,
+  include: "",
+  exclude: "",
+};
+
+/* Defaults for the pull-based kinds. `pruneDeleted` is on because the whole
+   reason to register a folder as a *source* rather than importing it once is
+   that it should track reality — an index that keeps citing a file somebody
+   deleted is worse than one that never had it. */
+const SYNC_DEFAULTS = {
+  includeCode: false,
+  maxFileKb: 1024,
+  maxItems: 5000,
+  pruneDeleted: true,
+  maxDepth: 10,
+  sharedDriveId: "",
   include: "",
   exclude: "",
 };
@@ -373,6 +398,136 @@ function WebsiteOptions({ value, onChange }: {
   );
 }
 
+/* Options for a server-side directory. Deliberately short: the interesting
+   policy — which directories this server may read at all — is
+   `knowledge_local_roots` on the server, not a field here. A path outside it is
+   refused by the create call with a message naming the setting, which is the
+   right place for a decision an end user must not be able to make. */
+function LocalFolderOptions({ value, onChange }: {
+  value: typeof SYNC_DEFAULTS; onChange: (v: typeof SYNC_DEFAULTS) => void;
+}) {
+  const set = <K extends keyof typeof SYNC_DEFAULTS>(
+    k: K, v: (typeof SYNC_DEFAULTS)[K]) => onChange({ ...value, [k]: v });
+
+  return (
+    <div className="form-grid" style={{ marginTop: 12 }}>
+      <label>source files</label>
+      <div className="row" style={{ gap: 8 }}>
+        <button className={`switch ${value.includeCode ? "on" : ""}`} role="switch"
+          aria-checked={value.includeCode} aria-label="index source code"
+          onClick={() => set("includeCode", !value.includeCode)}><span /></button>
+        <span className="small muted">
+          also index code files, chunked by definition rather than by paragraph
+        </span>
+      </div>
+
+      <label>max file size</label>
+      <div className="row" style={{ gap: 8 }}>
+        <input type="number" min={1} max={102400} style={{ width: 90 }}
+          value={value.maxFileKb}
+          onChange={(e) => set("maxFileKb", Number(e.target.value))} />
+        <span className="small muted">KB — larger files are skipped</span>
+      </div>
+
+      <label>include only</label>
+      <div>
+        <textarea rows={2} style={{ width: "100%" }} value={value.include}
+          placeholder={"docs/*\n*.md"}
+          onChange={(e) => set("include", e.target.value)} />
+        <div className="small muted">
+          one glob per line, matched on the path relative to the folder. Leave
+          empty to index everything.
+        </div>
+      </div>
+
+      <label>exclude</label>
+      <div>
+        <textarea rows={2} style={{ width: "100%" }} value={value.exclude}
+          placeholder={"drafts/*\n*.tmp.md"}
+          onChange={(e) => set("exclude", e.target.value)} />
+        <div className="small muted">
+          matched the same way — an exclude beats an include.
+        </div>
+      </div>
+
+      <SharedSyncOptions value={value} onChange={onChange} />
+    </div>
+  );
+}
+
+function GoogleDriveOptions({ value, onChange }: {
+  value: typeof SYNC_DEFAULTS; onChange: (v: typeof SYNC_DEFAULTS) => void;
+}) {
+  const set = <K extends keyof typeof SYNC_DEFAULTS>(
+    k: K, v: (typeof SYNC_DEFAULTS)[K]) => onChange({ ...value, [k]: v });
+
+  return (
+    <div className="form-grid" style={{ marginTop: 12 }}>
+      <label>shared drive</label>
+      <div>
+        <input value={value.sharedDriveId} style={{ width: "100%" }}
+          placeholder="optional — a Shared Drive id, if the folder is in one"
+          onChange={(e) => set("sharedDriveId", e.target.value)} />
+        <div className="small muted">
+          files in a Shared Drive live outside “My Drive” and need this to be
+          visible at all.
+        </div>
+      </div>
+
+      <label>max depth</label>
+      <div className="row" style={{ gap: 8 }}>
+        <input type="number" min={0} max={20} style={{ width: 90 }}
+          value={value.maxDepth}
+          onChange={(e) => set("maxDepth", Number(e.target.value))} />
+        <span className="small muted">
+          how many folders deep to walk — 0 is the starting folder alone
+        </span>
+      </div>
+
+      <SharedSyncOptions value={value} onChange={onChange} />
+    </div>
+  );
+}
+
+/* The two knobs both sync kinds have. Split out rather than duplicated because
+   `prune_deleted` in particular is the one setting whose meaning has to read
+   identically in both forms — it is the difference between an index that
+   forgets deleted files and one that keeps citing them. */
+function SharedSyncOptions({ value, onChange }: {
+  value: typeof SYNC_DEFAULTS; onChange: (v: typeof SYNC_DEFAULTS) => void;
+}) {
+  const set = <K extends keyof typeof SYNC_DEFAULTS>(
+    k: K, v: (typeof SYNC_DEFAULTS)[K]) => onChange({ ...value, [k]: v });
+
+  return (
+    <>
+      <label>max files</label>
+      <div className="row" style={{ gap: 8 }}>
+        <input type="number" min={1} max={100000} style={{ width: 90 }}
+          value={value.maxItems}
+          onChange={(e) => set("maxItems", Number(e.target.value))} />
+        <span className="small muted">
+          a hard stop on one pass. Hitting it also suspends the deletion sweep —
+          a partial listing is not evidence that anything was deleted.
+        </span>
+      </div>
+
+      <label>deletions</label>
+      <div className="row" style={{ gap: 8 }}>
+        <button className={`switch ${value.pruneDeleted ? "on" : ""}`} role="switch"
+          aria-checked={value.pruneDeleted} aria-label="remove deleted files"
+          onClick={() => set("pruneDeleted", !value.pruneDeleted)}><span /></button>
+        <span className="small muted">
+          {value.pruneDeleted
+            ? "a file removed from the source is dropped from the index too"
+            : "keep indexed copies of files that have been deleted — they will "
+              + "still be cited in answers"}
+        </span>
+      </div>
+    </>
+  );
+}
+
 function AddSourceModal({ scope, onClose, onCreated }: {
   scope: string; onClose: () => void;
   onCreated: (source: CrawlSource) => void;
@@ -381,15 +536,57 @@ function AddSourceModal({ scope, onClose, onCreated }: {
   const [url, setUrl] = useState("");
   const [name, setName] = useState("");
   const [opts, setOpts] = useState(DEFAULTS);
+  const [sync, setSync] = useState(SYNC_DEFAULTS);
   const [busy, setBusy] = useState(false);
 
   const info = KINDS.find((k) => k.kind === kind)!;
-  const ready = info.support === "live" && url.trim() !== "" && !busy;
+  const synced = isSyncedKind(kind);
+  /* A Drive source can be registered with no folder id — that means "everything
+     the credentials can see", which is occasionally exactly what an admin
+     wants. Every other live kind needs its location. */
+  const ready = info.support === "live" && !busy
+    && (kind === "google_drive" || url.trim() !== "");
 
-  /* Create then start, as two calls. The create is what validates the URL
-     against the SSRF policy, and the start is what seeds the frontier — so a
-     root URL that resolves to nothing fails here, at the button, rather than as
-     a job that dies quietly in a background thread. */
+  const locationLabel = kind === "local_folder" ? "folder"
+    : kind === "google_drive" ? "folder id" : "url";
+  const locationHint = kind === "local_folder"
+    ? "/srv/handbook — an absolute path inside the server's allowed roots"
+    : kind === "google_drive"
+      ? "optional — a Drive folder id; empty indexes everything it can see"
+      : "https://docs.example.com — the docs root";
+
+  const config = () => {
+    if (kind === "local_folder") {
+      return {
+        path: url.trim(), include_code: sync.includeCode,
+        max_file_kb: sync.maxFileKb, max_items: sync.maxItems,
+        prune_deleted: sync.pruneDeleted,
+        include_patterns: splitPatterns(sync.include),
+        exclude_patterns: splitPatterns(sync.exclude),
+      };
+    }
+    if (kind === "google_drive") {
+      return {
+        folder_id: url.trim(), shared_drive_id: sync.sharedDriveId.trim(),
+        max_depth: sync.maxDepth, max_items: sync.maxItems,
+        prune_deleted: sync.pruneDeleted,
+      };
+    }
+    return {
+      max_depth: opts.wholeSite ? opts.maxDepth : 0,
+      max_pages: opts.wholeSite ? opts.maxPages : 1,
+      follow_subdomains: opts.wholeSite && opts.followSubdomains,
+      respect_robots: opts.respectRobots,
+      include_patterns: opts.wholeSite ? splitPatterns(opts.include) : [],
+      exclude_patterns: opts.wholeSite ? splitPatterns(opts.exclude) : [],
+    };
+  };
+
+  /* Create then start, as two calls. The create is what validates — the SSRF
+     policy for a website, the path allowlist for a folder, the presence of
+     credentials for a Drive — so a source that was never going to work fails
+     here, at the button, rather than as a job that dies quietly in a background
+     thread. */
   const submit = async () => {
     if (!ready) return;
     setBusy(true);
@@ -399,27 +596,28 @@ function AddSourceModal({ scope, onClose, onCreated }: {
         root_url: url.trim(),
         kind,
         kb_scope: scope,
-        config: {
-          max_depth: opts.wholeSite ? opts.maxDepth : 0,
-          max_pages: opts.wholeSite ? opts.maxPages : 1,
-          follow_subdomains: opts.wholeSite && opts.followSubdomains,
-          respect_robots: opts.respectRobots,
-          include_patterns: opts.wholeSite ? splitPatterns(opts.include) : [],
-          exclude_patterns: opts.wholeSite ? splitPatterns(opts.exclude) : [],
-        },
+        config: config(),
       }));
       let job: CrawlJob | null = null;
       try {
-        const started = await api.post<CrawlStarted>(ksApi.crawl(),
-          { source_id: source.id, max_pages: 0 });
+        /* Both endpoints take `{source_id}` and answer with the same
+           `{job_id, seeded, job}`; only the engine behind them differs. `seeded`
+           is 0 for a sync — its item count is not known until enumeration
+           finishes — so the toast reports what it can honestly report. */
+        const started = synced
+          ? await api.post<CrawlStarted>(ksApi.sync(), { source_id: source.id })
+          : await api.post<CrawlStarted>(ksApi.crawl(),
+            { source_id: source.id, max_pages: 0 });
         job = started.job;
-        toast(`Crawling ${source.name} — ${count(started.seeded, "URL")} seeded`,
+        toast(synced
+          ? `Syncing ${source.name} — indexing starts once its contents are listed`
+          : `Crawling ${source.name} — ${count(started.seeded, "URL")} seeded`,
           "success");
       } catch (e) {
-        /* The source exists even though the crawl would not start. Keep it and
+        /* The source exists even though the run would not start. Keep it and
            say so: silently deleting it would throw away the configuration the
            user just filled in, and the card carries a retry. */
-        toast(`Added ${source.name}, but the crawl did not start: ${e}`, "error");
+        toast(`Added ${source.name}, but it did not start: ${e}`, "error");
       }
       onCreated({ ...source, job });
       onClose();
@@ -434,8 +632,8 @@ function AddSourceModal({ scope, onClose, onCreated }: {
       </span>}>
 
       <div className="muted small" style={{ marginBottom: 10 }}>
-        A source is a site CodeForge keeps indexed, not a one-off import. It
-        remembers its crawl settings so you can re-sync it later.
+        A source is something CodeForge keeps indexed, not a one-off import. It
+        remembers its settings, and a re-sync costs only what actually changed.
       </div>
 
       <div className="ks-kinds">
@@ -474,18 +672,43 @@ function AddSourceModal({ scope, onClose, onCreated }: {
       {info.support === "live" && (
         <>
           <div className="form-grid" style={{ marginTop: 14 }}>
-            <label>url</label>
-            <input type="url" autoFocus value={url}
-              placeholder="https://docs.example.com — the docs root"
+            <label>{locationLabel}</label>
+            <input type={kind === "website" ? "url" : "text"} autoFocus value={url}
+              placeholder={locationHint}
               onChange={(e) => setUrl(e.target.value)}
               onKeyDown={(e) => e.key === "Enter" && submit()} />
 
             <label>name</label>
-            <input value={name} placeholder="optional — defaults to the URL"
+            <input value={name}
+              placeholder={`optional — defaults to the ${locationLabel}`}
               onChange={(e) => setName(e.target.value)} />
           </div>
 
-          <WebsiteOptions value={opts} onChange={setOpts} />
+          {kind === "website" && <WebsiteOptions value={opts} onChange={setOpts} />}
+          {kind === "local_folder"
+            && <LocalFolderOptions value={sync} onChange={setSync} />}
+          {kind === "google_drive"
+            && <GoogleDriveOptions value={sync} onChange={setSync} />}
+
+          {/* Said up front rather than discovered from a 422. Both are server
+              configuration an end user cannot fix from this form, so the honest
+              thing is to name the setting and where it lives. */}
+          {kind === "google_drive" && (
+            <div className="callout" style={{ marginTop: 12 }}>
+              Drive needs credentials on the server — a client id, client secret
+              and a refresh token with the <span className="mono">drive.readonly</span>{" "}
+              scope, set in <b>Settings → Connectors</b>. Without them this source
+              is refused when you add it rather than failing later.
+            </div>
+          )}
+          {kind === "local_folder" && (
+            <div className="callout" style={{ marginTop: 12 }}>
+              Only directories inside the server's{" "}
+              <span className="mono">knowledge_local_roots</span> can be indexed,
+              and that list is empty until an operator sets it. Anything indexed
+              here is readable by everyone who can reach the <b>{scope}</b> scope.
+            </div>
+          )}
         </>
       )}
 
@@ -596,12 +819,14 @@ function SourceCard({ source, onChanged, onRemoved }: {
     api.post<CrawlStarted>(ksApi.crawl(), { source_id: source.id, max_pages: 0 }));
 
   const remove = async () => {
+    const unit = source.kind === "website" ? "page" : "file";
     if (!confirm(
-      `Delete “${source.name}”?\n\nThis removes the source, every page crawled `
-      + `from it (${count(pages, "page")}), and the `
+      `Delete “${source.name}”?\n\nThis removes the source, every ${unit} indexed `
+      + `from it (${count(pages, unit)}), and the `
       + `${count(chunks, "chunk")} they were indexed as. Anything `
-      + `grounded on those pages stops finding them.\n\nThis cannot be undone — `
-      + `re-adding the site means crawling it again from scratch.`)) return;
+      + `grounded on those ${unit}s stops finding them.\n\nThis cannot be undone — `
+      + `re-adding it means indexing everything again from scratch.\n\n`
+      + `Nothing is deleted from the source itself.`)) return;
     setBusy("delete");
     try {
       await api.del(ksApi.remove(source.id));
@@ -625,8 +850,16 @@ function SourceCard({ source, onChanged, onRemoved }: {
             <span className={`badge ${STATE_BADGE[state]}`}>{STATE_LABEL[state]}</span>{" "}
             {source.kind !== "website" && <span className="badge">{source.kind}</span>}
             <div className="muted small ellipsis" style={{ marginTop: 2 }}>
-              <a href={source.root_url} target="_blank" rel="noreferrer"
-                onClick={(e) => e.stopPropagation()}>{source.root_url}</a>
+              {/* A folder path and a Drive folder id are not navigable, so they
+                  are shown as text. An anchor whose href goes nowhere is worse
+                  than no anchor: it looks like a link and behaves like a
+                  dead one. */}
+              {source.kind === "website"
+                ? <a href={source.root_url} target="_blank" rel="noreferrer"
+                    onClick={(e) => e.stopPropagation()}>{source.root_url}</a>
+                : <span className="mono">
+                    {source.root_url || "everything the credentials can see"}
+                  </span>}
             </div>
           </div>
         </div>
@@ -660,7 +893,8 @@ function SourceCard({ source, onChanged, onRemoved }: {
             <button className="small" disabled={!!busy} onClick={resync}>
               <Icon name="redo" size={12} />{" "}
               {busy === "sync" ? "Starting…"
-                : pages > 0 ? "Sync Again" : "Crawl now"}
+                : pages > 0 ? "Sync Again"
+                  : source.kind === "website" ? "Crawl now" : "Sync now"}
             </button>
           )}
 
@@ -684,10 +918,16 @@ function SourceCard({ source, onChanged, onRemoved }: {
           <div className="small muted" style={{ marginTop: 4 }}>
             {job.state === "paused" ? "paused" : job.kind === "sync" ? "syncing" : "crawling"}
             {" · "}{job.pages_done}
-            {job.pages_total_estimate > 0 && ` / ~${job.pages_total_estimate}`} pages
+            {job.pages_total_estimate > 0 && ` / ~${job.pages_total_estimate}`}{" "}
+            {source.kind === "website" ? "pages" : "files"}
             {" · "}{count(job.chunks_written, "chunk")}
             {job.eta_seconds != null && ` · ~${Math.round(job.eta_seconds)}s left`}
-            {percent === null && " · still measuring how big this site is"}
+            {/* A crawl discovers its size as it goes; a sync knows it once
+                enumeration finishes. Different reasons for the same missing
+                denominator, and the honest line differs. */}
+            {percent === null && (source.kind === "website"
+              ? " · still measuring how big this site is"
+              : " · listing the source")}
             {/* Which feed is driving the numbers. Cheap to show, and it is the
                 first question when a bar looks stuck. */}
             {feed === "poll" && " · polling"}
@@ -710,16 +950,33 @@ function SourceCard({ source, onChanged, onRemoved }: {
             <span className="k">Scope</span><span>{source.kb_scope}</span>
             <span className="k">Embedding model</span>
             <span>{source.embedding_model
-              || <span className="muted">not recorded — no crawl has completed yet</span>}</span>
+              || <span className="muted">not recorded — nothing has finished yet</span>}</span>
             <span className="k">Last sync</span><span>{when(source.last_sync_at)}</span>
             <span className="k">Added</span><span>{when(source.created_at)}</span>
-            <span className="k">Crawl policy</span>
+            <span className="k">Policy</span>
             <span className="muted">
-              depth {source.config.max_depth} · up to{" "}
-              {count(source.config.max_pages, "page")} ·{" "}
-              {source.config.follow_subdomains ? "subdomains followed" : "exact host only"}
-              {" · "}
-              {source.config.respect_robots ? "respects robots.txt" : "ignores robots.txt"}
+              {source.kind === "website" ? (
+                <>
+                  depth {source.config.max_depth} · up to{" "}
+                  {count(source.config.max_pages, "page")} ·{" "}
+                  {source.config.follow_subdomains
+                    ? "subdomains followed" : "exact host only"}
+                  {" · "}
+                  {source.config.respect_robots
+                    ? "respects robots.txt" : "ignores robots.txt"}
+                </>
+              ) : (
+                <>
+                  up to {count(source.config.max_items ?? 5000, "file")}
+                  {source.kind === "google_drive"
+                    && ` · ${source.config.max_depth} folders deep`}
+                  {source.config.include_code && " · source code included"}
+                  {" · "}
+                  {source.config.prune_deleted === false
+                    ? "deleted files kept in the index"
+                    : "deleted files removed from the index"}
+                </>
+              )}
             </span>
             {source.config.include_patterns.length > 0 && (
               <>

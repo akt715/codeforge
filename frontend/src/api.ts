@@ -287,9 +287,37 @@ export interface KnowledgeEntry {
   created_at?: number; updated_at?: number;
 }
 
+/* A retrieved passage. The provenance fields are not decoration: `chunk_id`,
+   `section` and `source.url` are what turn "the KB says so" into a link the
+   reader can open and check, which a document title on its own cannot do. */
 export interface KnowledgeHit {
   id: string; scope: string; title: string; tags: string[]; score: number;
-  excerpt: string; source?: Record<string, unknown>;
+  excerpt: string; source?: { type?: string; url?: string } & Record<string, unknown>;
+  chunk_id?: string; section?: string; citation?: string;
+  retrieval_score?: number; rerank_score?: number | null; rerank_reason?: string;
+  matched?: "dense" | "lexical" | "both" | string;
+  dense_rank?: number; lexical_rank?: number; reranked?: boolean;
+}
+
+/* One numbered source behind a grounded answer. `quote` is the model's stated
+   evidence and `quote_verified` is the server's finding on whether that quote
+   really occurs in `excerpt` — an unverified quote is shown, and marked, never
+   silently dropped. */
+export interface AnswerSource extends KnowledgeHit {
+  n: number; chunk_id: string; section: string; url: string;
+  cited: boolean; quote: string; quote_verified: boolean;
+  /* Half-open span of the quote within `excerpt`, for highlighting; -1 when
+     the quote could not be located. */
+  quote_offset: number; quote_end: number;
+}
+
+/* POST /api/knowledge/ask. `answered: false` is a normal outcome meaning the
+   knowledge base does not cover the question — render it as such, not as an
+   error, because an honest miss is the point of grounding. */
+export interface GroundedAnswer {
+  query: string; answer: string; answered: boolean;
+  sources: AnswerSource[]; cited: number[];
+  strategy: Record<string, unknown>; warnings: string[];
 }
 
 /* POST /api/knowledge/upload — multipart document ingestion (scope + files).
@@ -404,15 +432,30 @@ export interface CrawlConfig {
   max_depth: number; max_pages: number; follow_subdomains: boolean;
   respect_robots: boolean; include_patterns: string[]; exclude_patterns: string[];
   strategy: string; request_delay_seconds: number; concurrency: number;
+  /* Optional because they are only ever set on a pull-based source, and
+     `CrawlConfig.extra` round-trips them untouched on the server — a website
+     source genuinely does not have them. */
+  path?: string; include_code?: boolean; max_file_kb?: number;
+  folder_id?: string; shared_drive_id?: string; max_file_mb?: number;
+  max_items?: number; prune_deleted?: boolean;
 }
 
-/* The kinds a source may declare. Only "website" has a crawler behind it
-   today; the rest are accepted by the schema so the picker can name them and
-   explain where to go instead, which beats hiding a capability the product
-   promises. Mirrors SOURCE_KINDS in codeforge/crawl/models.py. */
+/* The kinds a source may declare. Three have an engine — "website" is crawled,
+   "local_folder" and "google_drive" are synced (codeforge/sync/) — and the rest
+   are accepted by the schema so the picker can name them and explain where to
+   go instead, which beats hiding a capability the product promises. Mirrors
+   SOURCE_KINDS in codeforge/crawl/models.py. */
 export const SOURCE_KINDS = ["website", "pdf", "docx", "markdown", "sitemap",
-                             "api_docs", "text", "git"] as const;
+                             "api_docs", "text", "git", "local_folder",
+                             "google_drive"] as const;
 export type SourceKind = (typeof SOURCE_KINDS)[number];
+
+/* The subset driven by the sync engine. Mirrors SYNC_SOURCE_KINDS on the
+   server; used to pick /knowledge/sync over /knowledge/crawl and to label a
+   card in files rather than pages. */
+export const SYNC_SOURCE_KINDS = ["local_folder", "google_drive"] as const;
+export const isSyncedKind = (kind: string) =>
+  (SYNC_SOURCE_KINDS as readonly string[]).includes(kind);
 
 export interface CrawlSource {
   id: string; kind: SourceKind | string; name: string; root_url: string;
@@ -473,6 +516,24 @@ export interface CrawlKnobs {
   follow_subdomains?: boolean; respect_robots?: boolean;
   include_patterns?: string[]; exclude_patterns?: string[];
   strategy?: string;
+  /* Pull-based sources (local_folder, google_drive). One knob bag rather than a
+     per-kind union, matching `SourceConfigIn` on the server: `config_json` is
+     one column, and a source read back and posted again should not need
+     reshaping. The endpoint still rejects a *typo* — a knob belonging to the
+     other engine is what it accepts and ignores. */
+  path?: string; include_code?: boolean; max_file_kb?: number;
+  folder_id?: string; shared_drive_id?: string; max_file_mb?: number;
+  max_items?: number; prune_deleted?: boolean;
+}
+
+/* One row of a synced source's manifest: what was indexed, skipped or failed.
+   `GET /knowledge/{id}/items` — the answer a summary count cannot give, which
+   is *which* files a partial sync missed and why. */
+export interface SyncItemRow {
+  external_id: string; title: string; url: string; path: string;
+  state: "indexed" | "skipped" | "error"; error: string | null;
+  chunk_count: number; bytes: number; remote_version: string;
+  first_seen_at: number; last_seen_at: number;
 }
 
 /**
@@ -518,6 +579,8 @@ export const knowledgeSourceApi = {
     `/knowledge/status?source_id=${encodeURIComponent(sourceId)}`,
   crawl: () => "/knowledge/crawl",
   sync: () => "/knowledge/sync",
+  items: (sourceId: string, limit = 100) =>
+    `/knowledge/${sourceId}/items?limit=${limit}`,
   /* The log tail ships inline with the job rather than from a second endpoint,
      so `logs` is a query parameter and not a path. */
   job: (jobId: string, logs = 200) => `/knowledge/jobs/${jobId}?logs=${logs}`,
@@ -677,6 +740,152 @@ export interface RunTrace {
   started_at: number; finished_at: number | null;
   steps: TraceStep[]; llm_totals: UsageAgg; note: string;
 }
+
+/* ---------------- evals ----------------------------------------------------
+
+   An eval run is a measurement, not a verdict, and these shapes exist to keep
+   that distinction legible: a metric that could not be measured carries
+   `skipped`, a metric that measured badly carries `passed: false`, and every
+   pass rate ships with the Wilson interval around it — twenty cases cannot
+   tell 0.80 from 0.65 apart, and a bare "80%" hides exactly that. */
+
+/* One metric's verdict on one case. `skipped` and `error` are not failures:
+   they mean the score below them is absent, not bad. Anything rendering
+   `score` has to check them first. */
+export interface MetricScore {
+  name: string; score: number; passed: boolean; threshold: number;
+  reason: string; details: Record<string, unknown>;
+  skipped: boolean; error: string;
+}
+
+export interface EvalToolCall {
+  name: string; args: Record<string, unknown>; result: unknown; error: string;
+}
+
+/* A passage the target retrieved while answering — the evidence a
+   context_relevance or hallucination score was computed against. */
+export interface EvalContextChunk {
+  text: string; title: string; url: string; section: string;
+  chunk_id: string; score: number;
+}
+
+export interface EvalTrace {
+  output: string; tool_calls: EvalToolCall[]; context: EvalContextChunk[];
+  latency_ms: number; tokens: number; error: string;
+  extra: Record<string, unknown>;
+}
+
+export interface CaseResult {
+  case_id: string; input: string; trace: EvalTrace; scores: MetricScore[];
+  error: string; passed: boolean; started_at: number; duration_ms: number;
+}
+
+/* One metric aggregated over a run. `pass_rate_low`/`pass_rate_high` are the
+   Wilson bounds on `pass_rate`; `n - skipped` is what the mean is actually
+   over, which is why both counts travel together. */
+export interface MetricSummary {
+  name: string; n: number; skipped: number;
+  mean: number; median: number; stdev: number; p10: number; p90: number;
+  pass_rate: number; pass_rate_low: number; pass_rate_high: number;
+  threshold: number;
+}
+
+/* A run without its per-case results — what the list endpoint returns. The
+   full shape is `EvalRun` below; keeping them apart is what stops a run list
+   from dragging every trace and every retrieved chunk down the wire. */
+export interface EvalRunSummary {
+  id: string; dataset_id: string; dataset_name: string; dataset_version: string;
+  target: string; target_config: Record<string, unknown>; status: string;
+  thresholds: Record<string, number>;
+  total: number; completed: number; failed: number; pass_rate: number;
+  started_at: number; finished_at: number | null; error: string;
+  meta: Record<string, unknown>;
+  summaries?: MetricSummary[];
+}
+
+export interface EvalRun extends EvalRunSummary {
+  results: CaseResult[]; summaries: MetricSummary[];
+}
+
+/* One case in a dataset. `expect_abstention` marks a hallucination probe: a
+   question nothing in the knowledge base answers, where the only correct
+   behaviour is to decline. Those cases are what catch confident invention,
+   so they are flagged rather than left to look like ordinary cases. */
+export interface TestCase {
+  id: string; input: string; expected_output: string;
+  expected_tools: string[]; expected_tool_args: Record<string, unknown>;
+  reference_context: string[]; expect_abstention: boolean;
+  tags: string[]; metrics: string[]; origin: string;
+  source_ref: string; notes: string;
+}
+
+export interface EvalDataset {
+  id: string; name: string; description: string; cases: TestCase[];
+  created_at: number; updated_at: number; version: string;
+}
+
+/* List row for a dataset — the cases are not shipped, so the row carries its
+   own size. Counting `cases.length` instead would mean downloading every case
+   to render one line of a list. */
+export interface EvalDatasetSummary {
+  id: string; name: string; description: string; n_cases: number;
+  created_at: number; updated_at: number; version: string;
+}
+
+export interface EvalTarget { name: string; label: string; description: string }
+
+export interface EvalMetricInfo {
+  name: string; label: string; description: string; default_threshold: number;
+}
+
+/* One NDJSON frame from /api/evals/runs/{id}/events. Every field optional and
+   both framings tolerated, for the same reason as CrawlProgressFrame above: a
+   reader that understands only one vocabulary stops updating silently, which
+   is indistinguishable from a stalled run. */
+export interface EvalRunEvent {
+  event?: string; type?: string; error?: string;
+  run_id?: string; status?: string; case_id?: string; passed?: boolean;
+  total?: number; completed?: number; failed?: number; pass_rate?: number;
+  started_at?: number | null; finished_at?: number | null;
+}
+
+export interface EvalMetricDelta {
+  name: string;
+  mean_a: number; mean_b: number; mean_delta: number;
+  pass_rate_a: number; pass_rate_b: number; pass_rate_delta: number;
+}
+
+/* Two runs, differenced. The flip lists are the payload — a mean that moved
+   0.02 is not actionable, whereas "these four cases stopped passing" is a list
+   of things to go and read.
+   Both namings of the flip lists are accepted because this contract is being
+   built in parallel: a rename on the server then shows up as an empty list
+   rather than as a screen that renders nothing. */
+export interface EvalComparison {
+  run_a: EvalRunSummary; run_b: EvalRunSummary;
+  metrics: EvalMetricDelta[];
+  pass_to_fail?: string[]; fail_to_pass?: string[];
+  regressed?: string[]; improved?: string[];
+  pass_rate_a?: number; pass_rate_b?: number; pass_rate_delta?: number;
+}
+
+/* Every evals endpoint the UI calls, in one place — same reason as
+   `knowledgeSourceApi` above: repointing the UI is one edit, not a hunt. */
+export const evalsApi = {
+  datasets: () => "/api/evals/datasets",
+  dataset: (id: string) => `/api/evals/datasets/${encodeURIComponent(id)}`,
+  generate: () => "/api/evals/datasets/generate",
+  runs: (datasetId = "", limit = 50) =>
+    `/api/evals/runs?limit=${limit}`
+    + (datasetId ? `&dataset_id=${encodeURIComponent(datasetId)}` : ""),
+  run: (id: string) => `/api/evals/runs/${encodeURIComponent(id)}`,
+  startRun: () => "/api/evals/runs",
+  cancelRun: (id: string) => `/api/evals/runs/${encodeURIComponent(id)}/cancel`,
+  runEvents: (id: string) => `/api/evals/runs/${encodeURIComponent(id)}/events`,
+  compare: () => "/api/evals/runs/compare",
+  targets: () => "/api/evals/targets",
+  metrics: () => "/api/evals/metrics",
+};
 
 /**
  * Poll `fn` every `intervalMs`, but only while the tab is visible. When the tab

@@ -373,6 +373,67 @@ MAX_TURN_STEPS = 200
 TOOL_RESULT_PREVIEW = 200
 
 
+# Knowledge-first answering. Appended to CHAT_SYSTEM when the
+# `chat_knowledge_grounded` setting is on, which it is by default.
+#
+# The problem it fixes: CHAT_SYSTEM says to "use" retrieved KNOWLEDGE, which a
+# model reads as "here is some context to weave in". So an answer that the
+# ingested documents state outright came back as the documents' answer blended
+# with the model's own — fluent, plausible, and impossible for the reader to
+# separate. That is worse than either half alone: the model's contribution
+# inherits the documents' authority, and a wrong sentence from training sits
+# inside a paragraph the reader believes came from their handbook.
+#
+# A separate block rather than an edit to CHAT_SYSTEM's opening because the rule
+# is conditional on the deployment; a prompt that always carried it would
+# describe behaviour the server is not running whenever the setting is off.
+#
+# NOT applied to SHARED_CHAT_SYSTEM. That prompt is already strictly grounded
+# and must stay that way: a public share link falling back to model knowledge
+# would answer questions about material the link's owner never published, and
+# the "ask if they want more" escape hatch here is exactly the door that must
+# not exist there.
+KNOWLEDGE_GROUNDING = """
+KNOWLEDGE COMES FIRST — this section overrides the guidance above wherever they
+disagree.
+
+A KNOWLEDGE block holds passages from the documents this deployment ingested.
+They are the answer of record. Your own training is not a substitute for them
+and must never be blended into them.
+
+Work out which case you are in, and make it visible to the reader:
+
+1. KNOWLEDGE answers the question.
+   Answer from KNOWLEDGE **only**. Use its wording, its numbers, its terms. Add
+   no background it did not give, no caveats it did not state, no "additionally"
+   or "in general" from your own training — however tempting or helpful it
+   seems. Cite as [KB:scope:title]. Then end with this line, alone:
+   *Want me to explain this further?*
+   Then stop. Do not explain pre-emptively; the offer is the whole point.
+
+2. KNOWLEDGE answers only part of it.
+   Give the covered part from KNOWLEDGE alone, cited. Then name the gap in one
+   sentence — "The documents don't say X." Then end with this line, alone:
+   *Want me to answer the rest from general knowledge?*
+
+3. KNOWLEDGE does not cover the question, or none was supplied.
+   Say so in the first line — "The knowledge base doesn't cover this." — then
+   answer normally from your own knowledge. No offer line is needed; you have
+   already told the reader where the answer came from.
+
+If the user then asks for more ("yes", "explain", "go on", "tell me more"), you
+are released for that question: explain freely, and mark plainly which parts are
+your own knowledge rather than the documents'.
+
+Two rules that decide the awkward cases:
+- A fact that is in KNOWLEDGE *and* in your training is a KNOWLEDGE fact. Cite
+  it. Do not treat "I also know this" as permission to restate it as your own.
+- Never merge the documents' answer and your own into one paragraph. If both
+  appear in a reply they are separated, labelled, and in that order.
+
+This applies to questions the documents are meant to answer. Greetings, small
+talk, and requests to act on the repository or a connector are unaffected."""
+
 # Prompt for shared read-only links. Deliberately NOT built from CHAT_SYSTEM:
 # that prompt teaches the tool-call protocol, and the cheapest way to guarantee
 # a public visitor never triggers a tool is for the model to never learn there
@@ -469,7 +530,7 @@ class ConversationManager:
                  get_flows=None, get_flow_runs=None, pending=None,
                  get_specialists=None, get_connector_catalog=None,
                  get_cicd=None, get_notifiers=None, get_gitlab=None,
-                 get_gcp=None):
+                 get_gcp=None, get_settings=None):
         self.db = db
         self.llm = llm
         self.retriever = retriever
@@ -488,6 +549,10 @@ class ConversationManager:
         # turn without restarting — same pattern the flow engine uses. The
         # SAME getters gate write tools, and are called again at approval time
         # so a policy change after propose still blocks execution.
+        # A getter for the same reason as the connector ones below: settings are
+        # replaced wholesale on a runtime reconfigure, so a stored reference
+        # would serve the configuration the user just changed until a restart.
+        self.get_settings = get_settings or (lambda: None)
         self.get_github = get_github or (lambda: None)
         self.get_gitlab = get_gitlab or (lambda: None)
         self.get_tracker = get_tracker or (lambda: None)
@@ -572,7 +637,22 @@ class ConversationManager:
             "retry the same write hoping it executes; approval happens in the "
             "UI, not by you calling the tool again.\n"
         ) if write_lines else ""
-        return system.replace("{write_tools}", write_block)
+        system = system.replace("{write_tools}", write_block)
+        # Appended last so it is the final word in the prompt: it deliberately
+        # overrides the formatting guidance above ("lead with the answer, then
+        # give full detail"), which otherwise reads as licence to elaborate on
+        # top of a passage that already answered the question.
+        if self._knowledge_grounded():
+            system += "\n" + KNOWLEDGE_GROUNDING
+        return system
+
+    def _knowledge_grounded(self) -> bool:
+        """Whether to answer from ingested documents first. Defaults to True
+        when no settings are wired (the SDK and most tests construct the manager
+        directly) — grounded is the safer default, and a caller that wants
+        blending can say so."""
+        settings = self.get_settings()
+        return bool(getattr(settings, "chat_knowledge_grounded", True))
 
     def _progress(self, conversation_id: str, detail: str, kind: str = "info") -> None:
         """Live 'what am I doing' feed for the UI (chat.progress events).

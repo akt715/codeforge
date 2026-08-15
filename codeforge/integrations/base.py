@@ -258,13 +258,17 @@ def create_cicd_provider(settings) -> CICDProvider | None:
 
 def create_doc_connectors(settings) -> list[DocConnector]:
     _load_builtins()
-    from codeforge.integrations.doc_connectors import sharepoint_configured
+    from codeforge.integrations.doc_connectors import gdrive_configured, sharepoint_configured
     out = []
     if settings.confluence_base_url and settings.confluence_api_token:
         out.append(_DOCS["confluence"](settings=settings))
     if settings.notion_api_key:
         out.append(_DOCS["notion"](settings=settings))
-    if settings.google_drive_access_token:
+    # Via the shared predicate, not `google_drive_access_token`: gating on the
+    # static token alone meant a Drive configured with the refresh-token trio —
+    # the shape the docs recommend, and the only one that survives a long sync —
+    # silently produced no connector at all.
+    if gdrive_configured(settings):
         out.append(_DOCS["google_drive"](settings=settings))
     if sharepoint_configured(settings):
         out.append(_DOCS["sharepoint"](settings=settings))

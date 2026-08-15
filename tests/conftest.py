@@ -43,6 +43,12 @@ def settings(tmp_path: Path) -> Settings:
         embedding_provider="local",
         llm_provider="mock",
         sync_interval_minutes=0,
+        # Local-folder indexing is default-deny in production (see
+        # codeforge/sync/local_folder.py). Tests build their fixtures under
+        # tmp_path, so allowing exactly that — and nothing else — is both what
+        # a correctly-configured server looks like and a guard: a test that
+        # reaches for a real path on the machine running the suite fails.
+        knowledge_local_roots=str(tmp_path),
     )
 
 

@@ -31,6 +31,7 @@ PURPOSE_KINDS: dict[str, str] = {
     "agents": "document",      # per-agent profiles (LLM routing, availability)
     "auth": "document",        # API keys (hashed) + org policies
     "audit": "document",       # audit trail
+    "evals": "document",       # evaluation datasets + scored runs
     "cache": "cache",
 }
 

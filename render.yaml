@@ -1,0 +1,45 @@
+# Render blueprint for CodeForge. Commit this, then:
+#   Render dashboard → New → Blueprint → pick this repository.
+#
+# READ THIS FIRST: Render's free plan has no persistent disk. The filesystem is
+# wiped on every redeploy, restart and spin-down — and free services spin down
+# after 15 minutes without traffic. Everything CodeForge indexes lives in SQLite
+# under /data, so on this plan the knowledge base is a cache, not a store.
+#
+# That makes free Render a fine place for a demo you re-seed on boot, and the
+# wrong place for anything somebody depends on. For a persistent instance use a
+# VM (`deploy_free.sh vm`) or attach a Render disk on a paid plan.
+services:
+  - type: web
+    name: codeforge
+    runtime: docker
+    plan: free
+    dockerfilePath: ./deploy/Dockerfile
+    dockerContext: .
+    healthCheckPath: /api/health
+    envVars:
+      # Generated once by Render and kept across deploys. Without it the
+      # entrypoint refuses to start rather than serve an anonymous admin API.
+      - key: CODEFORGE_AUTH_TOKEN
+        generateValue: true
+      # Acknowledges the disk situation above; turns the warning into a log line
+      # instead of a surprise.
+      - key: CODEFORGE_EPHEMERAL
+        value: "1"
+      - key: CODEFORGE_DATA_DIR
+        value: /data
+      - key: CODEFORGE_VECTOR_BACKEND
+        value: sqlite-hybrid
+      # Set these in the dashboard, not here — sync:false keeps them out of git.
+      - key: CODEFORGE_LLM_PROVIDER
+        value: mock
+      - key: CODEFORGE_ANTHROPIC_API_KEY
+        sync: false
+      - key: CODEFORGE_OPENAI_API_KEY
+        sync: false
+      - key: CODEFORGE_GOOGLE_DRIVE_CLIENT_ID
+        sync: false
+      - key: CODEFORGE_GOOGLE_DRIVE_CLIENT_SECRET
+        sync: false
+      - key: CODEFORGE_GOOGLE_DRIVE_REFRESH_TOKEN
+        sync: false
