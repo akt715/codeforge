@@ -82,6 +82,12 @@ export default function Chat({ repo, onOpenStudio }: {
   const [pendingCards, setPendingCards] = useState<PendingCard[]>([]);
   const [history, setHistory] = useState<ConvoMeta[]>([]);
   const [loadingConvo, setLoadingConvo] = useState(false);
+  // Deleting history is irreversible, so the panel is opt-in and the bulk
+  // clear inside it is a second, separate confirmation.
+  const [managing, setManaging] = useState(false);
+  const [confirmClear, setConfirmClear] = useState(false);
+  const [clearing, setClearing] = useState(false);
+  const [historyNote, setHistoryNote] = useState("");
   const bottom = useRef<HTMLDivElement>(null);
   const scroller = useRef<HTMLDivElement>(null);
   // Whether the user is parked at the bottom. Auto-scroll only when they are,
@@ -108,6 +114,50 @@ export default function Chat({ repo, onOpenStudio }: {
   const refreshHistory = (rid?: string) =>
     api.get<ConvoMeta[]>(rid ? `/api/conversations?repo_id=${rid}` : "/api/conversations")
       .then(setHistory).catch(() => setHistory([]));
+
+  /* Reset the view when the conversation being deleted is the one on screen —
+     otherwise the transcript stays up and the next message would be sent to an
+     id the server has already forgotten. */
+  const forgetIfOpen = (cid: string) => {
+    if (convoId !== cid) return;
+    setConvoId(""); setMessages([]); setFlowCards([]); setPendingCards([]);
+    localStorage.removeItem(lastKey);
+  };
+
+  const deleteConversation = async (cid: string, title: string) => {
+    if (!window.confirm(
+      `Delete "${title || "Untitled"}"?\n\nThis removes the transcript and any `
+      + "pending actions in it. It cannot be undone.")) return;
+    try {
+      const r = await api.del<{ messages: number }>(`/api/conversations/${cid}`);
+      forgetIfOpen(cid);
+      setHistoryNote(`Deleted "${(title || "Untitled").slice(0, 40)}" `
+                     + `(${r.messages} message${r.messages === 1 ? "" : "s"}).`);
+      refreshHistory(repo?.id);
+    } catch (e) { setHistoryNote(String(e)); }
+  };
+
+  /* Scoped to the selected repo when there is one: "clear history" from inside
+     a repo's chat should not silently take the conversations belonging to every
+     other repo as well. */
+  const clearAll = async (includeShared: boolean) => {
+    setClearing(true);
+    try {
+      const params = new URLSearchParams({ confirm: "delete" });
+      if (repo?.id) params.set("repo_id", repo.id);
+      if (includeShared) params.set("include_shared", "true");
+      const r = await api.del<{ deleted: number; preserved_shared: number }>(
+        `/api/conversations?${params}`);
+      setConvoId(""); setMessages([]); setFlowCards([]); setPendingCards([]);
+      localStorage.removeItem(lastKey);
+      setHistoryNote(
+        `Deleted ${r.deleted} conversation${r.deleted === 1 ? "" : "s"}.`
+        + (r.preserved_shared
+            ? ` Kept ${r.preserved_shared} started from a shared link.` : ""));
+      setConfirmClear(false);
+      refreshHistory(repo?.id);
+    } catch (e) { setHistoryNote(String(e)); } finally { setClearing(false); }
+  };
 
   // Load a past conversation's transcript + its flow/pending cards so a resumed
   // chat shows everything, including previously proposed workflow/action cards.
@@ -445,7 +495,92 @@ export default function Chat({ repo, onOpenStudio }: {
             ))}
           </select>
         )}
+        {history.length > 0 && (
+          <button className="small" disabled={busy}
+            title="Delete individual conversations, or clear the whole history"
+            onClick={() => { setManaging(!managing); setConfirmClear(false); }}>
+            <Icon name="trash" size={13} /> Manage history
+          </button>
+        )}
       </div>
+
+      {managing && (
+        <div className="card" style={{ marginTop: 10 }}>
+          <div className="row spread" style={{ alignItems: "center" }}>
+            <strong>Chat history</strong>
+            <span className="small muted">
+              {history.length} conversation{history.length === 1 ? "" : "s"}
+              {repo ? ` in ${repo.name}` : ""}
+            </span>
+          </div>
+
+          {historyNote && (
+            <div className="small" style={{ marginTop: 6 }}>
+              <span className="badge green">done</span> {historyNote}
+            </div>
+          )}
+
+          <div style={{ maxHeight: 240, overflowY: "auto", margin: "8px 0" }}>
+            {history.map((h) => (
+              <div key={h.id} className="row spread"
+                style={{ alignItems: "center", padding: "4px 0",
+                         borderBottom: "1px solid var(--border, rgba(127,127,127,0.2))" }}>
+                <span className="small" style={{ overflow: "hidden",
+                                                 textOverflow: "ellipsis",
+                                                 whiteSpace: "nowrap" }}>
+                  {h.title || "Untitled"}
+                  {h.id === convoId && <span className="badge blue"
+                    style={{ marginLeft: 6 }}>open</span>}
+                </span>
+                <span className="row" style={{ flexShrink: 0 }}>
+                  {h.created_at && (
+                    <span className="small muted">
+                      {new Date(h.created_at * 1000).toLocaleDateString()}
+                    </span>
+                  )}
+                  <button className="small" disabled={busy}
+                    title="Delete this conversation"
+                    onClick={() => deleteConversation(h.id, h.title || "")}>
+                    <Icon name="trash" size={12} />
+                  </button>
+                </span>
+              </div>
+            ))}
+          </div>
+
+          {/* Two steps, deliberately. The first click only reveals the choice;
+              nothing is destroyed until a second, explicitly labelled one. */}
+          {!confirmClear ? (
+            <button className="small" disabled={busy || history.length === 0}
+              onClick={() => setConfirmClear(true)}>
+              Clear all history{repo ? ` for ${repo.name}` : ""}…
+            </button>
+          ) : (
+            <div>
+              <div className="small" style={{ marginBottom: 6 }}>
+                <span className="badge red">irreversible</span>{" "}
+                Delete {repo ? `every conversation in ${repo.name}` : "every conversation"},
+                including transcripts and any pending actions inside them?
+                Conversations started from a shared link are kept unless you
+                choose otherwise.
+              </div>
+              <div className="row">
+                <button className="small" disabled={clearing}
+                  onClick={() => setConfirmClear(false)}>Cancel</button>
+                <button className="small" disabled={clearing}
+                  onClick={() => clearAll(false)}>
+                  {clearing ? "Deleting…" : "Delete my conversations"}
+                </button>
+                <button className="small" disabled={clearing}
+                  title="Also delete conversations visitors started through a shared link"
+                  onClick={() => clearAll(true)}>
+                  {clearing ? "Deleting…" : "Delete everything, including shared"}
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
       <div className="chat-box">
         <div className="chat-messages" ref={scroller} onScroll={onScroll}>
           {loadingConvo && <div className="muted">Loading conversation…</div>}

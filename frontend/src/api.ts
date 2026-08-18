@@ -180,6 +180,15 @@ export interface Repo {
   last_indexed_commit: string | null;
   graph?: { total_nodes: number; total_edges: number; nodes: Record<string, number>; edges: Record<string, number> };
   embeddings?: number;
+  /* The in-flight run for this repo, if any — lets the dashboard show sync
+     progress without a per-repo request. Null when nothing is running. */
+  active_run?: ActiveRun | null;
+}
+
+export interface ActiveRun {
+  id: string; repo_id: string; kind: string; status: string;
+  total_files: number; done: number; percent: number;
+  current_file: string; error?: string | null;
 }
 
 export interface Run {

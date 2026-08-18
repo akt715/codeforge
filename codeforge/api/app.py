@@ -1172,6 +1172,43 @@ def create_app(container: Container | None = None) -> FastAPI:
     def list_conversations(repo_id: str | None = None) -> list[dict]:
         return c.chat.list(repo_id)
 
+    @app.delete("/api/conversations", dependencies=dep)
+    def clear_conversations(request: Request, repo_id: str | None = None,
+                            include_shared: bool = False,
+                            confirm: str = Query("", description="must be 'delete'")) -> dict:
+        """Delete conversations in bulk. Irreversible.
+
+        `confirm=delete` is required. A destructive, unrecoverable bulk action
+        reachable by a bare `DELETE /api/conversations` is one stray fetch — or
+        one over-eager API client following a link — away from wiping the
+        history, and no UI confirmation dialog protects the endpoint itself.
+
+        Conversations started through a public share link are preserved unless
+        `include_shared=true`: they belong to visitors and carry captured leads,
+        so "clear my chat history" must not silently take them too. The response
+        reports how many were spared, so the caller can say so rather than
+        leaving the user to wonder why a count looks short.
+        """
+        if confirm != "delete":
+            raise HTTPException(422, "pass confirm=delete to clear conversations")
+        result = c.chat.clear(repo_id=repo_id, include_shared=include_shared)
+        c.audit.record(getattr(request.state, "actor", "unknown"),
+                       "DELETE /api/conversations", detail=result)
+        return result
+
+    @app.delete("/api/conversations/{conversation_id}", dependencies=dep)
+    def delete_conversation(conversation_id: str, request: Request) -> dict:
+        """Delete one conversation, its messages, its pending actions and any
+        share binding. Irreversible, but single-target, so it needs no
+        confirmation token the way the bulk route does."""
+        try:
+            result = c.chat.delete(conversation_id)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc).strip("'\"")) from exc
+        c.audit.record(getattr(request.state, "actor", "unknown"),
+                       "DELETE /api/conversations/{id}", detail=result)
+        return result
+
     @app.get("/api/conversations/{conversation_id}/messages", dependencies=dep)
     def conversation_history(conversation_id: str) -> list[dict]:
         return c.chat.history(conversation_id)

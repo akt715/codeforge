@@ -190,6 +190,25 @@ class ShareService:
         self.store.put(self.BINDINGS, conversation_id,
                        {"share_id": share_id, "created_at": time.time()})
 
+    def unbind_conversation(self, conversation_id: str) -> bool:
+        """Forget a share's claim on a conversation that no longer exists.
+
+        A binding outliving its conversation is not harmless: `owns_conversation`
+        would keep returning True for an id the chat tables no longer hold, and
+        the share's transcript list would carry an entry that opens to nothing.
+        """
+        return self.store.delete(self.BINDINGS, conversation_id)
+
+    def is_shared_conversation(self, conversation_id: str) -> bool:
+        """Whether any share started this conversation.
+
+        Used by bulk history clearing, which spares these by default: a
+        visitor's conversation through a public link is a business record with
+        a lead attached, not the operator's own chat history, and "clear my
+        chats" should not quietly destroy someone else's.
+        """
+        return self.store.get(self.BINDINGS, conversation_id) is not None
+
     def owns_conversation(self, share_id: str, conversation_id: str) -> bool:
         """Whether this share started this conversation. Guards the public
         message endpoint against reading another share's history."""

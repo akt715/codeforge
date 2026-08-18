@@ -70,6 +70,11 @@ class PipelineService:
         self._controls: dict[str, _RunControl] = {}
         self._threads: dict[str, threading.Thread] = {}
         self._lock = threading.Lock()
+        # Serialises the active-run check against its claim write in start_run.
+        # Separate from _lock (which guards the thread/control registries) so
+        # planning never contends with a running worker.
+        self._start_lock = threading.Lock()
+        self._planning: set[str] = set()
         self.recover_after_restart()
 
     # ================= repository registration =========================
@@ -107,12 +112,39 @@ class PipelineService:
         return dict(row)
 
     def list_repos(self) -> list[dict]:
+        active = self.active_runs_by_repo()
         out = []
         for row in self.db.query("SELECT * FROM repos ORDER BY created_at DESC"):
             d = dict(row)
             d["graph"] = self.graph.stats(d["id"])
             d["embeddings"] = self.vectors.count(d["id"])
+            d["active_run"] = active.get(d["id"])
             out.append(d)
+        return out
+
+    def active_runs_by_repo(self) -> dict[str, dict]:
+        """Progress of the in-flight run per repo, so a repo list can show live
+        sync state. Two queries regardless of repo count — the dashboard polls
+        this every couple of seconds while a sync is running."""
+        runs = [dict(r) for r in self.db.query(
+            "SELECT id, repo_id, kind, status, total_files, error, created_at"
+            " FROM pipeline_runs WHERE status IN ('pending','running','paused','stopping')"
+            " ORDER BY created_at")]
+        if not runs:
+            return {}
+        placeholders = ",".join("?" * len(runs))
+        done = {r["run_id"]: r["c"] for r in self.db.query(
+            f"SELECT run_id, COUNT(*) c FROM file_tasks WHERE run_id IN ({placeholders})"
+            " AND status IN ('completed','failed','skipped') GROUP BY run_id",
+            tuple(r["id"] for r in runs))}
+        out: dict[str, dict] = {}
+        for run in runs:
+            total = run["total_files"] or 0
+            run["done"] = done.get(run["id"], 0)
+            run["percent"] = round(run["done"] / total * 100, 1) if total else 0.0
+            ctl = self._controls.get(run["id"])
+            run["current_file"] = ctl.current_file if ctl else ""
+            out[run["repo_id"]] = run      # ORDER BY created_at: newest wins
         return out
 
     def delete_repo(self, repo_id: str) -> None:
@@ -131,48 +163,77 @@ class PipelineService:
     def start_run(self, repo_id: str, kind: str = "full",
                   only_paths: list[str] | None = None) -> dict:
         repo = self.get_repo(repo_id)
-        active = self.db.query_one(
-            "SELECT id FROM pipeline_runs WHERE repo_id=? AND status IN "
-            "('pending','running','paused','stopping')", (repo_id,))
-        if active:
-            raise ValueError(f"run {active['id']} is already active for this repo")
-
-        repo_dir = Path(repo["local_path"])
-        if kind == "incremental" and repo["last_indexed_commit"] and gitops.is_git_repo(repo_dir):
-            if repo["url"]:
-                # managed clone: mirror the remote, then diff commit → commit
-                gitops.fetch_and_update(repo_dir, repo["default_branch"])
-                new_commit = gitops.head_commit(repo_dir)
-                changes = gitops.diff_commits(repo_dir, repo["last_indexed_commit"], new_commit)
-            else:
-                # developer working copy: the truth is on disk, not in HEAD —
-                # pick up uncommitted edits and untracked files too
-                new_commit = gitops.head_commit(repo_dir)
-                changes = gitops.diff_working_tree(repo_dir, repo["last_indexed_commit"])
-            for path in changes.to_remove:
-                self._remove_file_from_index(repo_id, path)
-            paths = [p for p in changes.to_index if self._indexable(repo_dir / p, p)]
-            if not paths:
-                self.db.execute("UPDATE repos SET last_indexed_commit=?, updated_at=? WHERE id=?",
-                                (new_commit, time.time(), repo_id))
-                return {"id": None, "status": COMPLETED, "message": "no changes to index",
-                        "removed": len(changes.to_remove)}
-        elif only_paths is not None:
-            paths = [p for p in only_paths if self._indexable(repo_dir / p, p)]
-            kind = "reprocess"
-        else:
-            kind = "full"
-            paths = self._discover_files(repo_dir)
-
+        # Claim the repo *before* planning the run. Planning a managed
+        # incremental fetches the remote first, and on a large repo that takes
+        # long enough (tens of seconds) for a second Sync click to sail past a
+        # check-then-insert guard — which is how one repo ended up with two
+        # concurrent runs grinding through the same 1810 files. The claim row
+        # is written while holding the lock, so the loser of the race sees it
+        # and gets the usual "already active" rejection.
         run_id = uuid.uuid4().hex[:12]
         now = time.time()
-        self.db.execute(
-            "INSERT INTO pipeline_runs (id, repo_id, kind, status, total_files, created_at)"
-            " VALUES (?,?,?,?,?,?)", (run_id, repo_id, kind, PENDING, len(paths), now))
-        self.db.executemany(
-            "INSERT INTO file_tasks (run_id, path, status) VALUES (?,?,?)",
-            [(run_id, p, PENDING) for p in paths])
-        self._spawn_worker(run_id, repo_id)
+        with self._start_lock:
+            active = self.db.query_one(
+                "SELECT id FROM pipeline_runs WHERE repo_id=? AND status IN "
+                "('pending','running','paused','stopping')", (repo_id,))
+            if active:
+                raise ValueError(f"run {active['id']} is already active for this repo")
+            self.db.execute(
+                "INSERT INTO pipeline_runs (id, repo_id, kind, status, total_files,"
+                " created_at) VALUES (?,?,?,?,?,?)",
+                (run_id, repo_id, kind, PENDING, 0, now))
+            # Exempt from orphan-healing until the worker exists: the row is
+            # legitimately PENDING-with-no-thread for as long as planning runs.
+            self._planning.add(run_id)
+
+        repo_dir = Path(repo["local_path"])
+        try:
+            if kind == "incremental" and repo["last_indexed_commit"] and gitops.is_git_repo(repo_dir):
+                if repo["url"]:
+                    # managed clone: mirror the remote, then diff commit → commit
+                    gitops.fetch_and_update(repo_dir, repo["default_branch"])
+                    new_commit = gitops.head_commit(repo_dir)
+                    changes = gitops.diff_commits(repo_dir, repo["last_indexed_commit"], new_commit)
+                else:
+                    # developer working copy: the truth is on disk, not in HEAD —
+                    # pick up uncommitted edits and untracked files too
+                    new_commit = gitops.head_commit(repo_dir)
+                    changes = gitops.diff_working_tree(repo_dir, repo["last_indexed_commit"])
+                for path in changes.to_remove:
+                    self._remove_file_from_index(repo_id, path)
+                paths = [p for p in changes.to_index if self._indexable(repo_dir / p, p)]
+                if not paths:
+                    self.db.execute("UPDATE repos SET last_indexed_commit=?, updated_at=? WHERE id=?",
+                                    (new_commit, time.time(), repo_id))
+                    # Nothing to run — drop the claim rather than leaving an
+                    # empty run in the history (and blocking the next sync).
+                    self.db.execute("DELETE FROM pipeline_runs WHERE id=?", (run_id,))
+                    return {"id": None, "status": COMPLETED, "message": "no changes to index",
+                            "removed": len(changes.to_remove)}
+            elif only_paths is not None:
+                paths = [p for p in only_paths if self._indexable(repo_dir / p, p)]
+                kind = "reprocess"
+            else:
+                kind = "full"
+                paths = self._discover_files(repo_dir)
+
+            self.db.execute("UPDATE pipeline_runs SET kind=?, total_files=? WHERE id=?",
+                            (kind, len(paths), run_id))
+            self.db.executemany(
+                "INSERT INTO file_tasks (run_id, path, status) VALUES (?,?,?)",
+                [(run_id, p, PENDING) for p in paths])
+            self._spawn_worker(run_id, repo_id)
+        except Exception as exc:
+            # Anything that goes wrong before the worker is up leaves a claim
+            # in 'pending', which would wedge the repo against every later run
+            # — send it terminal with the reason attached instead (a failed
+            # fetch is exactly what the dashboard should be able to show).
+            self.db.execute("UPDATE pipeline_runs SET error=? WHERE id=?", (str(exc), run_id))
+            self._set_status(run_id, FAILED, finished=True)
+            raise
+        finally:
+            self._planning.discard(run_id)
+
         self.bus.publish("pipeline.started", run_id=run_id, repo_id=repo_id,
                          kind=kind, total=len(paths))
         return self.run_status(run_id)
@@ -275,7 +336,11 @@ class PipelineService:
             with self._lock:
                 thread = self._threads.get(run_id)
                 alive = thread is not None and thread.is_alive()
-            if not alive:
+            # A run still inside start_run's planning phase has no worker yet
+            # and is not an orphan — healing it would park a claim as paused
+            # (and, on a slow fetch, the dashboard poll would hit that window
+            # every time).
+            if not alive and run_id not in self._planning:
                 log.warning("run %s is %s with no live worker — healing to paused",
                             run_id, run["status"])
                 self._set_status(run_id, PAUSED)
@@ -338,6 +403,12 @@ class PipelineService:
 
     # ================= restart recovery & scheduled sync ==================
     def recover_after_restart(self) -> None:
+        # A claim row (see start_run) whose process died mid-planning has no
+        # file_tasks, so there is nothing to resume — parking it paused would
+        # leave it "active" forever and block every future run on that repo.
+        self.db.execute(
+            "DELETE FROM pipeline_runs WHERE status IN ('running','pending','stopping')"
+            " AND id NOT IN (SELECT run_id FROM file_tasks)")
         self.db.execute(
             "UPDATE pipeline_runs SET status='paused' WHERE status IN ('running','pending','stopping')")
         self.db.execute(

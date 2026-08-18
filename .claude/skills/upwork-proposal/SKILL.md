@@ -1,0 +1,120 @@
+---
+name: upwork-proposal
+description: Drafts an Upwork proposal in easy English, 150-220 words, that names and answers the concerns the client raised in their job post. Use when the user says "write an Upwork proposal", "draft a cover letter for this job", "apply to this Upwork post", "help me reply to this client", or pastes a job post and asks what to send.
+---
+
+# Upwork proposal
+
+Write one proposal for one job post. The point of difference is Step 3: the
+draft must name the client's own worry and answer it. Everything else serves
+that.
+
+Never submit anything. This skill produces text the user copies and pastes.
+
+## Step 1 — Get the job post
+
+In this order of preference:
+
+1. **The user pasted it.** Use that. Don't go looking for anything else.
+2. **A URL.** Fetch it. Upwork often blocks fetches; on a login wall or an empty
+   page, say so and ask the user to paste the text.
+3. **Nothing given.** Ask for the post. Never guess at a job's contents, and
+   never draft from the job title alone — the concerns live in the body.
+
+You need the body text, not a summary. If all you have is a title and a budget,
+say the draft will be generic and ask for the full post.
+
+## Step 2 — Get the profile
+
+Read `profile.md` next to this file. It holds the freelancer's headline, skills
+and proof points.
+
+If it is missing or still has the placeholder text, ask the user for:
+
+- their headline (one line, what they do),
+- one or two **proof points** — a concrete past result, with the outcome.
+
+Then offer to save the answers into `profile.md` so later runs skip this step.
+
+`proof_points` is the **only** sanctioned source of experience claims.
+
+Never invent an employer, a client, a metric, a tool, a number of years, or
+availability. If you cannot source it, leave it out.
+
+## Step 3 — Extract the concerns
+
+Before writing a word, list to yourself every worry in the post.
+
+- **Explicit:** the client said it. "Our last developer disappeared." "This is
+  the budget we have." "It must not break the live site."
+- **Implied:** the situation says it. A rewrite of a working system implies fear
+  of breakage. A re-post implies a hire that failed. "No documentation" implies
+  they cannot check your work. A non-technical description implies they cannot
+  tell who is lying to them.
+
+Then pick the **one or two that would actually stop them hiring**. Not the
+easiest to answer, the load-bearing ones. Plan the concrete answer to each.
+
+Open `references/concerns-playbook.md` now. It has the signal phrases, the fear
+underneath, and good and bad answers for the ten recurring concerns.
+
+If the post genuinely raises no concern, do not invent one. Instead say what
+usually goes wrong on this kind of job, and how you would avoid it.
+
+## Step 4 — Draft
+
+Structure, in this order, written as flowing prose:
+
+1. **Opening, 1-2 sentences.** The client's problem in your own words, using one
+   specific detail from their post.
+2. **The concern paragraph.** Name the worry in their framing, then answer it
+   with what you would actually do. This is the heart. Give it the most room.
+3. **Approach, 2-3 sentences.** Concrete first steps, in order. Week one.
+4. **One proof point** from the profile. Closest match only, with the outcome.
+   Exactly one. Two reads as a list.
+5. **Close.** One specific question about the project, and a plain line on
+   availability.
+
+Five parts, but 3-4 paragraphs: the proof point and the close normally share the
+final paragraph. Never give the proof point a paragraph of its own.
+
+Read `references/easy-english.md` for the word swaps and sentence rules.
+Read `references/examples.md` for three finished proposals in this shape.
+
+### Hard rules
+
+- **150-220 words.** Count them. If over, cut adjectives and repeats, never the
+  concern paragraph. 3-4 short paragraphs.
+- Short sentences. Common words. Active voice. Contractions are fine.
+- Aim at a 6th-8th grade reading level. A tired non-native reader must get every
+  line on one pass.
+- Never open with a greeting, your name, "I came across your post", "I am
+  writing to express my interest", or "I am excited".
+- Banned: leverage, seamless, cutting-edge, passionate, synergy, robust, proven
+  track record, "I am confident that", fast-paced, delve, tapestry.
+- No exclamation marks, no emoji, no bullet lists, no headings inside the
+  proposal, no em-dash tic.
+- Plain prose only. Upwork's box strips formatting.
+- Never fabricate. Anything not in the profile or the post does not exist. A
+  thin profile means a shorter, honest proposal, not a padded one.
+- Don't name a price or a delivery date unless the post or profile gives you one.
+- Don't use a technical word the client didn't use first, unless you explain it
+  in the same sentence.
+
+## Step 5 — Show your work
+
+Print the proposal alone. Then a separator. Then this block:
+
+```
+Concerns found: <every one you listed, explicit and implied>
+Addressed in draft: <the one or two>
+Proof point used: <which profile entry>
+Word count: <n>
+```
+
+The user needs to check you invented nothing, and needs to copy the proposal
+without the notes. Keep the two clearly apart.
+
+## Step 6 — Remind
+
+Close with one line: Upwork submission is manual. Nothing has been sent.

@@ -69,6 +69,23 @@ class PendingActions:
         doc["status"] = status
         return self.store.put(COLLECTION, action_id, doc)
 
+    def delete_for_conversation(self, conversation_id: str) -> int:
+        """Remove every action belonging to a conversation. Returns the count.
+
+        Called when a conversation is deleted. These records are only ever
+        addressed through their conversation, so leaving them behind would
+        create rows nothing can reach, read or approve — and one of the kinds
+        here is a *connector write awaiting approval*, which should not outlive
+        the conversation that proposed it.
+        """
+        removed = 0
+        for doc in self.store.find(COLLECTION,
+                                   filters={"conversation_id": conversation_id},
+                                   limit=1000):
+            if self.store.delete(COLLECTION, doc["id"]):
+                removed += 1
+        return removed
+
     def supersede_pending(self, conversation_id: str, kind: str) -> list[str]:
         """Discard every still-pending action of `kind` in a conversation (used
         when a fresh proposal replaces an in-flight one). Returns the ids

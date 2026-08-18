@@ -166,6 +166,23 @@ CONNECTOR_TOOL_HELP = {
     "gcp_logs": '- gcp_logs: {"project"?: "...", "filter"?: "...", '
                 '"severity"?: "ERROR", "hours"?: 1, "limit"?: 30}  '
                 "→ tail Cloud Logging entries (read-only, runs immediately)\n",
+    "gmail_search": '- gmail_search: {"sender"?: "...", "subject"?: "...", '
+                    '"label"?: "...", "query"?: "...", "limit"?: 10, '
+                    '"newer_than"?: "7d" | "2w" | "6m" | "1y"}  '
+                    "→ read the user's mail — THE tool for \"read my mail\", "
+                    "\"check my email\", \"did X email me\", \"find the email "
+                    "about Y\" (read-only, runs immediately). sender/subject "
+                    "match substrings (sender \"upwork.com\"); newer_than bounds "
+                    "the window in d/w/m/y, so \"mails from upwork from the last "
+                    "3 months\" is {\"sender\": \"upwork.com\", \"newer_than\": \"3m\"}. "
+                    "Newest first, previews only — use gmail_read_message for a "
+                    "full body\n",
+    "gmail_read_message": '- gmail_read_message: {"message_id": "..."}          '
+                          "→ one message's full text, by an id from gmail_search "
+                          "(read-only, runs immediately)\n",
+    "gmail_labels": '- gmail_labels: {}                                  '
+                    "→ the mailbox's label/folder names (read-only, runs "
+                    "immediately)\n",
     "trigger_ci": '- trigger_ci: {"pipeline": "...", "repo"?: "...", "ref"?: "main", '
                   '"inputs"?: {...}}  '
                   "→ PROPOSE starting a CI/CD pipeline run (stages for approval; "
@@ -530,7 +547,8 @@ class ConversationManager:
                  get_flows=None, get_flow_runs=None, pending=None,
                  get_specialists=None, get_connector_catalog=None,
                  get_cicd=None, get_notifiers=None, get_gitlab=None,
-                 get_gcp=None, get_settings=None):
+                 get_gcp=None, get_gmail=None, get_settings=None,
+                 get_shares=None):
         self.db = db
         self.llm = llm
         self.retriever = retriever
@@ -576,6 +594,10 @@ class ConversationManager:
         self.get_cicd = get_cicd or (lambda: None)
         # Google Cloud (read-only inventory tools): same getter pattern.
         self.get_gcp = get_gcp or (lambda: None)
+        # Gmail (read-only: search/read/labels, never send or modify): same
+        # getter pattern, so connecting a mailbox in Settings arms the tools on
+        # the next turn instead of after a restart.
+        self.get_gmail = get_gmail or (lambda: None)
         self.get_notifiers = get_notifiers or (lambda: [])
         # The full connector catalog (same payload as GET /api/connectors),
         # for the connector_status meta-tool: lets the model actively
@@ -587,6 +609,11 @@ class ConversationManager:
         # kind="connector_write" and kind="rag_fix". None on deployments
         # without the store — proposing tools then report unavailable.
         self.pending = pending
+        # A getter, not the service: shares are only consulted when a
+        # conversation is deleted, and wiring the object directly would make
+        # this manager unconstructable in the many tests that have no share
+        # service at all.
+        self._get_shares = get_shares
 
     def _system_prompt(self) -> str:
         """Only advertise connector tools that are actually configured (and
@@ -619,6 +646,10 @@ class ConversationManager:
                            + CONNECTOR_TOOL_HELP["gcp_logs"])
             write_lines += (CONNECTOR_TOOL_HELP["gcp_build_run"]
                             + CONNECTOR_TOOL_HELP["gcp_instance_power"])
+        if self.get_gmail():
+            help_lines += (CONNECTOR_TOOL_HELP["gmail_search"]
+                           + CONNECTOR_TOOL_HELP["gmail_read_message"]
+                           + CONNECTOR_TOOL_HELP["gmail_labels"])
         if self.get_notifiers():
             write_lines += CONNECTOR_TOOL_HELP["send_notification"]
         if self.get_specialists() is not None:
@@ -695,6 +726,93 @@ class ConversationManager:
         if repo_id:
             sql, params = sql + " WHERE repo_id=?", (repo_id,)
         return [dict(r) for r in self.db.query(sql + " ORDER BY created_at DESC LIMIT 50", params)]
+
+    def delete(self, conversation_id: str) -> dict:
+        """Delete one conversation and everything reachable only through it.
+
+        Order matters and is not incidental: `messages.conversation_id` is a
+        real foreign key and the schema has no `ON DELETE CASCADE`, with
+        `PRAGMA foreign_keys=ON`. Deleting the conversation row first does not
+        orphan the messages — it raises, and the delete fails outright.
+
+        Beyond the two tables, a conversation owns pending actions (including
+        connector writes awaiting approval) and possibly a share binding. Those
+        live in document stores that SQLite knows nothing about, so nothing
+        cleans them up implicitly; missing them leaves approvals nobody can
+        reach and a share pointing at a transcript that no longer exists.
+
+        Returns what was removed rather than a bare boolean, so the caller can
+        report it and an audit entry can record it.
+        """
+        row = self.db.query_one("SELECT id FROM conversations WHERE id=?",
+                                (conversation_id,))
+        if row is None:
+            raise KeyError(f"no conversation {conversation_id!r}")
+
+        counted = self.db.query_one(
+            "SELECT COUNT(*) AS n FROM messages WHERE conversation_id=?",
+            (conversation_id,))
+        message_count = int(counted["n"]) if counted is not None else 0
+
+        self.db.execute("DELETE FROM messages WHERE conversation_id=?", (conversation_id,))
+        self.db.execute("DELETE FROM conversations WHERE id=?", (conversation_id,))
+
+        pending_removed = 0
+        if self.pending is not None:
+            pending_removed = self.pending.delete_for_conversation(conversation_id)
+        shares = self._shares()
+        unbound = bool(shares and shares.unbind_conversation(conversation_id))
+
+        # A turn in flight for this conversation would otherwise keep writing
+        # steps against an id that no longer exists.
+        self._steps.pop(conversation_id, None)
+
+        return {"id": conversation_id, "deleted": True, "messages": message_count,
+                "pending_actions": pending_removed, "share_binding_removed": unbound}
+
+    def clear(self, repo_id: str | None = None, include_shared: bool = False) -> dict:
+        """Delete conversations in bulk — the "clear history" action.
+
+        Two choices worth stating, because both are the difference between a
+        useful button and a destructive one:
+
+        *Shared conversations are spared by default.* A conversation started
+        through a public share link belongs to a visitor, carries a captured
+        lead, and is a record of a business interaction. An operator clearing
+        their own chat history almost never means "and delete the enquiries
+        strangers sent me". `include_shared=True` is available and is an
+        explicit, separate decision.
+
+        *It does not reuse `list()`.* That method caps at 50 rows for the
+        picker; clearing through it would delete the newest 50 and silently
+        leave the rest, which is the worst possible outcome for an action whose
+        entire promise is that nothing is left.
+        """
+        sql = "SELECT id FROM conversations"
+        params: tuple = ()
+        if repo_id:
+            sql, params = sql + " WHERE repo_id=?", (repo_id,)
+        ids = [r["id"] for r in self.db.query(sql, params)]
+
+        shares = self._shares()
+        deleted, preserved, messages = 0, 0, 0
+        for cid in ids:
+            if not include_shared and shares and shares.is_shared_conversation(cid):
+                preserved += 1
+                continue
+            try:
+                result = self.delete(cid)
+            except KeyError:                    # raced with another deleter
+                continue
+            deleted += 1
+            messages += result["messages"]
+        return {"deleted": deleted, "preserved_shared": preserved,
+                "messages": messages, "scope": repo_id or "all"}
+
+    def _shares(self):
+        """The share service, or None when chat was wired without one (tests,
+        and any embedding that does not expose public links)."""
+        return self._get_shares() if self._get_shares else None
 
     def history(self, conversation_id: str, limit: int = 100) -> list[dict]:
         """Messages oldest-first, each answer carrying the steps that produced it.
@@ -1806,6 +1924,68 @@ class ConversationManager:
             return json.dumps(gcp.list_build_triggers(project=project))
         return json.dumps(gcp.list_bq_datasets(project=project))
 
+    #: A mail search answers "what arrived" — one line per message is enough
+    #: for that, and full bodies for 25 hits would crowd out the rest of the
+    #: turn's context. The full text is one gmail_read_message away.
+    GMAIL_SNIPPET_CHARS = 200
+    GMAIL_BODY_CHARS = 4000
+    GMAIL_MAX_RESULTS = 25
+
+    @staticmethod
+    def _gmail_int(value, default: int | None) -> int | None:
+        """A model routinely sends a number as a string ("limit": "10"), and
+        occasionally as prose. Coerce, and fall back rather than failing the
+        whole call over one malformed filter."""
+        if value in (None, ""):
+            return default
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return default
+
+    def _run_gmail_search(self, gmail, args: dict) -> str:
+        """gmail_search: newest-first previews, never bodies."""
+        limit = max(1, min(self.GMAIL_MAX_RESULTS,
+                           self._gmail_int(args.get("limit"), 10)))
+        messages = gmail.search(
+            sender=str(args.get("sender") or "") or None,
+            subject=str(args.get("subject") or "") or None,
+            label=str(args.get("label") or "") or None,
+            query=str(args.get("query") or "") or None,
+            limit=limit,
+            include_body=False,
+            # Two spellings of the same window: "7d"/"2w"/"6m"/"1y" (or a bare
+            # number of days) and the older day count. Unparseable values are
+            # dropped by the connector, so pass them through unvalidated.
+            newer_than=str(args.get("newer_than") or "") or None,
+            newer_than_days=self._gmail_int(args.get("newer_than_days"), None))
+        hits = [{"id": m.get("id", ""), "subject": m.get("subject", ""),
+                 "from": m.get("from", ""), "date": m.get("date", ""),
+                 "labels": m.get("labels", []),
+                 "snippet": str(m.get("snippet") or "")[:self.GMAIL_SNIPPET_CHARS]}
+                for m in messages]
+        return json.dumps(hits) if hits else "no matching mail found"
+
+    def _run_gmail_read_message(self, gmail, args: dict) -> str:
+        """gmail_read_message: one message's full text, bounded."""
+        message_id = str(args.get("message_id") or "").strip()
+        if not message_id:
+            return "error: gmail_read_message requires args.message_id (from gmail_search)"
+        message = gmail.get_message(message_id, include_body=True)
+        body = str(message.get("body_text") or "")
+        if len(body) > self.GMAIL_BODY_CHARS:
+            body = (body[:self.GMAIL_BODY_CHARS]
+                    + f"\n\n[truncated at {self.GMAIL_BODY_CHARS} characters — "
+                      "open the message in Gmail for the rest]")
+        # body_html is deliberately dropped: it is the same text wrapped in
+        # markup the model cannot use and the context window cannot afford.
+        return json.dumps({
+            "id": message.get("id", ""), "thread_id": message.get("thread_id", ""),
+            "from": message.get("from", ""), "to": message.get("to", ""),
+            "subject": message.get("subject", ""), "date": message.get("date", ""),
+            "labels": message.get("labels", []), "url": message.get("url", ""),
+            "body_text": body})
+
     def _run_tool(self, repo_id: str | None, call: dict,
                   conversation_id: str = "") -> str:
         args = call.get("args", {})
@@ -1941,6 +2121,17 @@ class ConversationManager:
                         hours=int(args.get("hours", 1)),
                         limit=int(args.get("limit", 30))))
                 return self._run_gcp_resources(gcp, args)
+            if tool in ("gmail_search", "gmail_read_message", "gmail_labels"):
+                gmail = self.get_gmail()
+                if gmail is None:
+                    return ("error: Gmail is not connected — add the Gmail "
+                            "credentials in Settings → Connectors → Gmail")
+                if tool == "gmail_search":
+                    return self._run_gmail_search(gmail, args)
+                if tool == "gmail_read_message":
+                    return self._run_gmail_read_message(gmail, args)
+                labels = gmail.labels()
+                return json.dumps(labels) if labels else "no labels found"
         except Exception as exc:  # noqa: BLE001 — tool errors go back to the model
             return f"tool error: {exc}"
         return "unknown tool"

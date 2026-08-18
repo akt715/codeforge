@@ -29,3 +29,6 @@ settings.overrides.json
 # OS / editor
 .DS_Store
 server.log
+
+# Personal Upwork profile used by the upwork-proposal skill (the skill itself is shared)
+.claude/skills/upwork-proposal/profile.md

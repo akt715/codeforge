@@ -1,6 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, OrgOverviewData, pollWhileVisible, Repo } from "../api";
-import { Icon, useLocalStorage } from "./ui";
+import { Icon, toast, useLocalStorage } from "./ui";
 
 /* Portfolio rollup across every repo: latest review verdict, open findings by
    severity, and recurring-run status. Hidden until there's a review to show,
@@ -141,6 +141,38 @@ export default function Dashboard({ repos, onChanged, onOpen, onNavigate }:
   const [localPath, setLocalPath] = useState("");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
+  const [starting, setStarting] = useState<Record<string, boolean>>({});
+
+  // Live sync progress. Syncing a large repo takes minutes, and a Sync click
+  // used to refresh the list exactly once — the moment the POST returned, i.e.
+  // before the worker had indexed a single file — so the card sat frozen until
+  // App's 30s background poll happened to come round. While any run is in
+  // flight, refresh every 2s; when none is, this stays quiet and the slow
+  // background poll is enough.
+  const anyActive = repos.some((r) => r.active_run);
+  const changed = useRef(onChanged);
+  changed.current = onChanged;
+  useEffect(() => {
+    if (!anyActive) return;
+    return pollWhileVisible(() => changed.current(), 2000);
+  }, [anyActive]);
+
+  // Planning a managed sync fetches the remote before the run row exists, so
+  // on a big repo the POST itself takes a while — track it per repo to keep
+  // the button honest during that window.
+  const syncRepo = async (repoId: string) => {
+    setStarting((s) => ({ ...s, [repoId]: true }));
+    try {
+      const run = await api.post<{ id: string | null; message?: string }>(
+        `/api/repos/${repoId}/sync`);
+      if (!run.id) toast(run.message || "Already up to date", "info");
+    } catch (e) {
+      toast(e, "error");
+    } finally {
+      setStarting((s) => { const next = { ...s }; delete next[repoId]; return next; });
+      onChanged();
+    }
+  };
 
   const addRepo = async () => {
     setBusy(true); setErr("");
@@ -191,14 +223,33 @@ export default function Dashboard({ repos, onChanged, onOpen, onNavigate }:
               <div className="stat"><div className="value">{r.embeddings ?? 0}</div>
                 <div className="label">embeddings</div></div>
             </div>
+            {r.active_run && (
+              <div style={{ margin: "8px 0" }} onClick={(e) => e.stopPropagation()}>
+                <div className="progress-outer">
+                  <div className="progress-inner" style={{ width: `${r.active_run.percent}%` }} />
+                </div>
+                <div className="row spread small muted" style={{ marginTop: 4 }}>
+                  <span>{r.active_run.kind} · {r.active_run.status}</span>
+                  <span>{r.active_run.done}/{r.active_run.total_files} files
+                    {" "}({r.active_run.percent}%)</span>
+                </div>
+                {r.active_run.current_file && (
+                  <div className="small muted mono ellipsis" title={r.active_run.current_file}>
+                    {r.active_run.current_file}
+                  </div>
+                )}
+              </div>
+            )}
+
             <div className="row spread">
               <span className="small muted">
                 {r.last_indexed_commit ? `@ ${r.last_indexed_commit.slice(0, 8)}` : "not indexed"}
               </span>
               <span className="row" style={{ gap: 6 }}>
-                <button onClick={(e) => { e.stopPropagation();
-                  api.post(`/api/repos/${r.id}/sync`).then(onChanged).catch((x) => alert(x)); }}>
-                  Sync
+                <button disabled={!!r.active_run || !!starting[r.id]}
+                  title={r.active_run ? "a run is already in progress for this repo" : ""}
+                  onClick={(e) => { e.stopPropagation(); syncRepo(r.id); }}>
+                  {r.active_run || starting[r.id] ? "Syncing…" : "Sync"}
                 </button>
                 <button className="danger" onClick={(e) => { e.stopPropagation();
                   if (confirm(`Delete ${r.name} from the index?`))

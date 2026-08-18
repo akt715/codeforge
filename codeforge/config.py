@@ -76,6 +76,7 @@ EDITABLE_CONNECTOR_FIELDS = frozenset({
     "google_drive_access_token", "google_drive_folder_id",
     "google_drive_shared_drive_id", "google_drive_client_id",
     "google_drive_client_secret", "google_drive_refresh_token",
+    "gmail_client_id", "gmail_client_secret", "gmail_refresh_token",
     "sharepoint_access_token", "sharepoint_tenant_id", "sharepoint_client_id",
     "sharepoint_client_secret", "sharepoint_site_id",
     "gcp_auth_mode", "gcp_service_account_json", "gcp_project_id",
@@ -103,6 +104,7 @@ SECRET_FIELDS = frozenset({
     "confluence_api_token", "notion_api_key",
     "google_drive_access_token", "google_drive_client_secret",
     "google_drive_refresh_token",
+    "gmail_client_secret", "gmail_refresh_token",
     "sharepoint_access_token", "sharepoint_client_secret",
     "gcp_service_account_json",
     "claims_azure_key", "claims_google_key", "claims_textract_token",
@@ -312,6 +314,11 @@ class Settings(BaseSettings):
     google_drive_refresh_token: str = ""   # scope drive.readonly; mints access tokens
     google_drive_folder_id: str = ""       # default folder ("" = everything the token can see)
     google_drive_shared_drive_id: str = ""  # optional: scope listing to one Shared Drive
+    # Gmail, read-only. Same refresh-token grant as Drive above, but a separate
+    # OAuth client/scope so mail access is granted (and revoked) on its own.
+    gmail_client_id: str = ""              # OAuth client (Desktop app), Google Cloud Console
+    gmail_client_secret: str = ""
+    gmail_refresh_token: str = ""          # scope gmail.readonly; mints access tokens
     # SharePoint via Microsoft Graph: either a pre-minted bearer token, or the
     # tenant/client id/secret trio for app-only client-credentials auth (no
     # MSAL — see SharePointConnector._mint_client_credentials_token).
