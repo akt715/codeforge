@@ -300,6 +300,19 @@ hybrid            0.600    0.692    0.858    0.925    0.390  0.075
 See [ADR 0010](docs/adr/0010-accurate-rag-retrieval.md) for the full rationale and
 trade-offs.
 
+### Demo: PDFs in, cited answers out
+
+```bash
+python scripts/demo_pdf_rag.py --pdf-dir ~/some-pdfs      # or omit for sample PDFs
+```
+
+Indexes a folder of PDFs through the real pipeline and answers questions from
+them, printing the retrieval stack it used, the cited passage behind every
+claim, and a quote re-verified against the stored text — plus one question the
+documents do not cover, which comes back as *not in the knowledge base* rather
+than as an invention. `--report FILE` writes the transcript as Markdown.
+Run-book for showing this to someone: [`docs/DEMO-PDF-RAG.md`](docs/DEMO-PDF-RAG.md).
+
 ### Web UI
 
 ```bash

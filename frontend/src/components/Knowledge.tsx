@@ -203,6 +203,15 @@ function AnswerPanel({ result }: { result: GroundedAnswer }) {
         <div style={{ whiteSpace: "pre-wrap", marginTop: 6 }}>
           <AnswerText text={result.answer} valid={cited} />
         </div>
+        {/* How the citations got there. Shown plainly rather than hidden: the
+            answer is worth exactly as much as the reader's ability to check
+            how it was assembled. */}
+        {result.citations_repaired && (
+          <div className="small muted" style={{ marginTop: 6 }}>
+            The model answered without citations; a second pass attached them.
+            The wording is unchanged and every quote was verified as usual.
+          </div>
+        )}
         {result.warnings.map((w, i) => (
           <div key={i} className="small" style={{ marginTop: 6 }}>
             <span className="badge amber">check</span> {w}

@@ -26,17 +26,21 @@ say the draft will be generic and ask for the full post.
 
 ## Step 2 — Get the profile
 
-Read `profile.md` next to this file. It holds the freelancer's headline, skills
-and proof points.
+Read `profile.md` next to this file. It holds the freelancer's **Headline**,
+**Skills**, **Proof points**, **Rates** and **Notes**.
 
-If it is missing or still has the placeholder text, ask the user for:
+If the file is missing, or if **Headline** or **Proof points** is empty or still
+placeholder text, ask the user for:
 
 - their headline (one line, what they do),
 - one or two **proof points** — a concrete past result, with the outcome.
 
+Placeholder text left in **Rates** or **Notes** is not a reason to stop. Both
+are optional. Draft without them.
+
 Then offer to save the answers into `profile.md` so later runs skip this step.
 
-`proof_points` is the **only** sanctioned source of experience claims.
+**Proof points** is the **only** sanctioned source of experience claims.
 
 Never invent an employer, a client, a metric, a tool, a number of years, or
 availability. If you cannot source it, leave it out.
@@ -65,15 +69,17 @@ usually goes wrong on this kind of job, and how you would avoid it.
 
 Structure, in this order, written as flowing prose:
 
-1. **Opening, 1-2 sentences.** The client's problem in your own words, using one
+1. **Opening, 1-3 sentences.** The client's problem in your own words, using one
    specific detail from their post.
 2. **The concern paragraph.** Name the worry in their framing, then answer it
    with what you would actually do. This is the heart. Give it the most room.
 3. **Approach, 2-3 sentences.** Concrete first steps, in order. Week one.
 4. **One proof point** from the profile. Closest match only, with the outcome.
    Exactly one. Two reads as a list.
-5. **Close.** One specific question about the project, and a plain line on
-   availability.
+5. **Close.** One specific question about the project. Add a plain line on
+   availability **only** if the profile's **Notes** section gives you one. If it
+   doesn't, end on the question and say nothing about timing. A vague line about
+   when you are free is worse than no line.
 
 Five parts, but 3-4 paragraphs: the proof point and the close normally share the
 final paragraph. Never give the proof point a paragraph of its own.
@@ -86,8 +92,8 @@ Read `references/examples.md` for three finished proposals in this shape.
 - **150-220 words.** Count them. If over, cut adjectives and repeats, never the
   concern paragraph. 3-4 short paragraphs.
 - Short sentences. Common words. Active voice. Contractions are fine.
-- Aim at a 6th-8th grade reading level. A tired non-native reader must get every
-  line on one pass.
+- Aim at an 8th-grade reading level or simpler. Simpler is never a defect. A
+  tired non-native reader must get every line on one pass.
 - Never open with a greeting, your name, "I came across your post", "I am
   writing to express my interest", or "I am excited".
 - Banned: leverage, seamless, cutting-edge, passionate, synergy, robust, proven

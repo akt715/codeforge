@@ -173,3 +173,45 @@ def test_factory_builds_llm_reranker_with_settings(tmp_path):
     rr = create_reranker(s, FakeLLM())
     assert isinstance(rr, LLMReranker)
     assert (rr.max_candidates, rr.min_score, rr.max_chars) == (12, 4.5, 333)
+
+
+# ---------------- passage fitting -------------------------------------------
+# A chunk is routinely longer than the per-candidate budget, so *which* part of
+# it the reranker gets to see decides the score. These pin the behaviour that a
+# relevant sentence low down in a passage is still shown.
+def test_long_passage_keeps_the_window_the_query_is_about():
+    from codeforge.vector.rerank import fit_passage
+
+    text = ("Northwind Platform service level agreement. " * 20
+            + "unrelated filler about billing. " * 60
+            + "The recovery time objective (RTO) is 4 hours for the Freight API. "
+            + "more unrelated filler. " * 60)
+    out = fit_passage(text, "What is the recovery time objective for the Freight API?",
+                      600)
+    assert len(out) <= 600
+    assert "recovery time objective (RTO) is 4 hours" in out
+    # The opening is kept too: it is what identifies the document.
+    assert out.startswith("Northwind Platform service level agreement.")
+
+
+def test_fit_passage_returns_short_text_untouched():
+    from codeforge.vector.rerank import fit_passage
+
+    assert fit_passage("  short passage  ", "anything", 1200) == "short passage"
+
+
+def test_fit_passage_falls_back_to_head_when_nothing_matches():
+    from codeforge.vector.rerank import fit_passage
+
+    out = fit_passage("X" * 5000, "the user question", 300)
+    assert out == "X" * 300
+
+
+def test_reranker_shows_the_relevant_window_to_the_model():
+    llm = FakeLLM([{"id": 1, "score": 9}, {"id": 2, "score": 1}])
+    buried = RerankCandidate(
+        id="c1", title="SLA",
+        text="Availability commitment. " * 40 + "The RTO is 4 hours. " + "tail " * 200)
+    LLMReranker(llm, max_chars=400).rerank("what is the RTO", [buried] + _cands(1), k=2)
+    _system, prompt = llm.calls[0]
+    assert "The RTO is 4 hours." in prompt

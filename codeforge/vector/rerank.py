@@ -33,9 +33,10 @@ have no answer.
 from __future__ import annotations
 
 import logging
-import re
 from dataclasses import dataclass
 from typing import Any, Protocol, Sequence
+
+from codeforge.vector.chunking import fit_passage
 
 log = logging.getLogger("codeforge.rerank")
 
@@ -197,7 +198,7 @@ class LLMReranker:
         parts = [f"Question: {query}\n", "Candidates:"]
         for i, c in enumerate(cands, start=1):
             head = f"[{i}]" + (f" {c.title}" if c.title else "")
-            body = re.sub(r"\n{3,}", "\n\n", (c.text or "").strip())[: self.max_chars]
+            body = fit_passage(c.text, query, self.max_chars)
             parts.append(f"{head}\n{body}\n")
         parts.append(f"Score all {len(cands)} candidates as a JSON array.")
         return "\n".join(parts)

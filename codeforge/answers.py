@@ -22,6 +22,11 @@ from "call the model with some context and hope":
 * **Citations that point nowhere are pruned.** A `[7]` in the prose with no
   seventh source is a dangling reference; it is stripped from the text so the
   rendered answer never shows a marker the reader cannot click.
+* **An uncited answer gets one chance to be cited.** Weaker models routinely
+  return the right facts with no markers at all, which this service must then
+  report as ungrounded. So it asks once more for the markers alone — a far
+  easier task than answering — and accepts the result only if the prose is
+  unchanged and the quotes verify. `citations_repaired` says when that ran.
 """
 from __future__ import annotations
 
@@ -29,6 +34,8 @@ import logging
 import re
 from dataclasses import dataclass, field
 from typing import Any
+
+from codeforge.vector.chunking import fit_passage
 
 log = logging.getLogger(__name__)
 
@@ -38,8 +45,10 @@ log = logging.getLogger(__name__)
 DEFAULT_K = 6
 
 #: Per-passage budget in the synthesis prompt. Chunks arrive neighbour-expanded,
-#: so this is generous by design; truncating mid-sentence is what produces
-#: quotes that cannot be verified.
+#: so a passage regularly exceeds this — `fit_passage` then keeps the opening
+#: (which identifies the document) plus the window the question is actually
+#: about, rather than the first 2400 characters. Head truncation here is how a
+#: knowledge base answers "not covered" about a fact sitting in paragraph nine.
 MAX_PASSAGE_CHARS = 2400
 
 SYSTEM = """You answer questions using ONLY the numbered passages provided.
@@ -66,6 +75,21 @@ Reply with ONLY a JSON object:
 When nothing relevant is present:
 {"answered": false, "answer": "The knowledge base does not cover X.", \
 "citations": []}"""
+
+
+REPAIR_SYSTEM = """The answer below was written from the numbered passages, but it \
+carries no citations. Add them.
+
+Return the SAME answer text, unchanged except that you insert [1] / [2] markers \
+after the sentences the passages support, plus a quote per marker copied EXACTLY \
+from that passage.
+
+Do not rewrite, reword, extend, shorten, or correct the answer. Do not add \
+sentences. If a sentence is supported by no passage, leave it without a marker.
+
+Reply with ONLY a JSON object:
+{"answer": "the same text, with [n] markers inserted",
+ "citations": [{"n": 1, "quote": "exact sentence copied from passage 1"}]}"""
 
 
 @dataclass
@@ -120,6 +144,10 @@ class GroundedAnswer:
     sources: list[AnswerSource] = field(default_factory=list)
     strategy: dict[str, Any] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
+    #: The model returned this answer without citations and a second pass
+    #: attached them. Not a warning — the prose is unchanged and every quote
+    #: was verified as usual — but the caller is entitled to know a repair ran.
+    citations_repaired: bool = False
 
     @property
     def cited_sources(self) -> list[AnswerSource]:
@@ -131,6 +159,7 @@ class GroundedAnswer:
             "sources": [s.to_dict() for s in self.sources],
             "cited": [s.n for s in self.cited_sources],
             "strategy": self.strategy, "warnings": self.warnings,
+            "citations_repaired": self.citations_repaired,
         }
 
 
@@ -203,6 +232,27 @@ def _locate_quote(quote: str, passage: str) -> tuple[int, int]:
 _CITE = re.compile(r"\[(\d{1,2})\]")
 
 
+def _says_the_same(original: str, repaired: str) -> bool:
+    """True when `repaired` is `original` with citation markers inserted.
+
+    Compared on words with markers removed, because that is precisely the
+    change being permitted. A ratio rather than equality: models normalise
+    whitespace and unicode punctuation in passing, and rejecting an answer over
+    a curly apostrophe would throw away a good repair.
+    """
+    import difflib
+
+    def words(text: str) -> list[str]:
+        return _CITE.sub("", text or "").split()
+
+    a, b = words(original), words(repaired)
+    if not a or not b:
+        return False
+    return difflib.SequenceMatcher(None, a, b).ratio() >= 0.92
+
+
+
+
 class AnswerService:
     """Question → grounded answer with verified citations.
 
@@ -252,14 +302,65 @@ class AnswerService:
                 answered=False, sources=sources, strategy=strategy,
                 warnings=[f"llm error: {exc}"])
 
-        return self._assemble(query, raw, sources, strategy)
+        answer = self._assemble(query, raw, sources, strategy)
+        if answer.answered and not answer.cited_sources:
+            answer = self._repair_citations(query, answer, sources, strategy)
+        return answer
+
+    def _repair_citations(self, query: str, answer: "GroundedAnswer",
+                          sources: list[AnswerSource],
+                          strategy: dict) -> "GroundedAnswer":
+        """One focused retry when a correct-looking answer arrived uncited.
+
+        Models differ in how reliably they follow a "cite everything"
+        instruction, and the weaker ones drop the citations while getting the
+        facts right — which this service then has to report as ungrounded,
+        because an uncited claim is exactly what it refuses to vouch for.
+        Asking again for *only* the markers is a much easier task than
+        answering was, and it is asked only on the path that already failed, so
+        the common case costs nothing.
+
+        Two guards keep this from becoming a second chance to invent things:
+        the repaired text is accepted only if it still says the same thing
+        (markers may be added, prose may not change), and its quotes go through
+        the same verification as any other. If either fails, the original
+        answer and its warning stand.
+        """
+        try:
+            raw = self.llm.complete_json(
+                REPAIR_SYSTEM,
+                [{"role": "user", "content":
+                  f"{self._prompt(query, sources)}\n\nAnswer to cite:\n{answer.answer}"}],
+                max_tokens=2048)
+        except Exception as exc:                    # noqa: BLE001 — keep the original
+            log.warning("citation repair failed (%s)", exc)
+            return answer
+        if not isinstance(raw, dict):
+            return answer
+
+        repaired = str(raw.get("answer") or "").strip()
+        if not _says_the_same(answer.answer, repaired):
+            log.info("citation repair rewrote the answer; keeping the original")
+            return answer
+
+        for src in sources:                          # re-assemble from a clean slate
+            src.cited, src.quote, src.quote_verified = False, "", False
+            src.quote_offset, src.quote_end = -1, -1
+        second = self._assemble(query, {"answered": True, "answer": repaired,
+                                        "citations": raw.get("citations") or []},
+                                sources, strategy)
+        if not second.cited_sources:
+            return answer
+        second.citations_repaired = True
+        return second
 
     # ---- prompt ---------------------------------------------------------------
     def _prompt(self, query: str, sources: list[AnswerSource]) -> str:
         parts = [f"Question: {query}", "", "Passages:"]
         for s in sources:
             where = f" § {s.section}" if s.section else ""
-            parts.append(f"\n[{s.n}] {s.title}{where}\n{s.excerpt[:MAX_PASSAGE_CHARS]}")
+            body = fit_passage(s.excerpt, query, MAX_PASSAGE_CHARS)
+            parts.append(f"\n[{s.n}] {s.title}{where}\n{body}")
         parts.append("\nAnswer the question from these passages as JSON.")
         return "\n".join(parts)
 

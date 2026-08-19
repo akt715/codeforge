@@ -195,3 +195,99 @@ def test_ask_endpoint_returns_sources_with_urls(client, container, kb, monkeypat
 def test_ask_endpoint_rejects_unknown_scope(client):
     resp = client.post("/api/knowledge/ask", json={"query": "x", "scopes": ["nope"]})
     assert resp.status_code == 422
+
+
+def test_passage_window_follows_the_question_not_the_first_2400_chars():
+    """A fact late in a neighbour-expanded passage must still reach the model.
+
+    Regression: passages were head-truncated into the synthesis prompt, so a
+    long document whose answer sat past the budget produced a confident
+    "the knowledge base does not cover this" — the most expensive wrong answer
+    this service can give, because it is indistinguishable from a correct one.
+    """
+    from codeforge.answers import AnswerService, MAX_PASSAGE_CHARS
+
+    long_body = ("Availability commitment and scheduled maintenance. " * 60
+                 + "The recovery time objective is 4 hours for the Freight API. "
+                 + "Rate limits and burst allowances. " * 60)
+    assert len(long_body) > MAX_PASSAGE_CHARS
+
+    source = AnswerService._to_source(1, {
+        "title": "SLA.pdf", "section": "", "text": long_body, "score": 9.0})
+    prompt = AnswerService._prompt(None, "what is the recovery time objective?",
+                                   [source])
+    assert "recovery time objective is 4 hours" in prompt
+    assert len(prompt) < len(long_body)        # still budgeted, just aimed better
+
+
+# ---------------- citation repair -------------------------------------------
+# Weaker models routinely return a factually correct answer with no markers.
+# The service must not simply report that as ungrounded when one cheap retry
+# recovers the citations — nor may that retry become a second chance to write a
+# different answer.
+class TwoTurnLLM:
+    """Replays one payload per call, in order, recording every prompt."""
+
+    def __init__(self, *payloads, fail_second: bool = False):
+        self.payloads = list(payloads)
+        self.fail_second = fail_second
+        self.prompts: list[str] = []
+
+    def complete_json(self, system, messages, max_tokens=4096, retries=2):
+        self.prompts.append(messages[-1]["content"])
+        if self.fail_second and len(self.prompts) > 1:
+            raise RuntimeError("provider exploded")
+        return json.loads(json.dumps(self.payloads[min(len(self.prompts) - 1,
+                                                       len(self.payloads) - 1)]))
+
+
+UNCITED = {"answered": True, "citations": [],
+           "answer": "Payments are retried three times with exponential backoff."}
+
+
+def test_uncited_answer_is_repaired_into_a_cited_one(kb):
+    llm = TwoTurnLLM(UNCITED, {
+        "answer": "Payments are retried three times with exponential backoff. [1]",
+        "citations": [{"n": 1, "quote": "Payments are retried three times with "
+                                        "exponential backoff."}]})
+    result = AnswerService(kb, llm).ask("how many payment retries?", scopes=["org"])
+
+    assert len(llm.prompts) == 2                      # the repair pass ran
+    assert result.answered and result.cited_sources
+    assert result.cited_sources[0].quote_verified
+    assert result.citations_repaired          # reported as a fact, not a warning
+    assert "ungrounded" not in " ".join(result.warnings)
+    assert result.to_dict()["citations_repaired"] is True
+
+
+def test_repair_that_rewrites_the_answer_is_rejected(kb):
+    llm = TwoTurnLLM(UNCITED, {
+        # Same topic, different claim: this is the failure mode the guard exists
+        # for — a "repair" that quietly changes what the system asserted.
+        "answer": "Payments are retried five times, then refunded in full. [1]",
+        "citations": [{"n": 1, "quote": "Payments are retried three times with "
+                                        "exponential backoff."}]})
+    result = AnswerService(kb, llm).ask("how many payment retries?", scopes=["org"])
+
+    assert result.answer == UNCITED["answer"]
+    assert not result.cited_sources
+    assert any("ungrounded" in w for w in result.warnings)
+
+
+def test_repair_failure_leaves_the_original_answer_intact(kb):
+    llm = TwoTurnLLM(UNCITED, fail_second=True)
+    result = AnswerService(kb, llm).ask("how many payment retries?", scopes=["org"])
+
+    assert result.answered
+    assert result.answer == UNCITED["answer"]
+    assert any("ungrounded" in w for w in result.warnings)
+
+
+def test_an_already_cited_answer_costs_no_extra_call(kb):
+    llm = TwoTurnLLM({
+        "answered": True,
+        "answer": "Payments are retried three times. [1]",
+        "citations": [{"n": 1, "quote": "Payments are retried three times with "
+                                        "exponential backoff."}]})
+    AnswerService(kb, llm).ask("how many payment retries?", scopes=["org"])
+    assert len(llm.prompts) == 1

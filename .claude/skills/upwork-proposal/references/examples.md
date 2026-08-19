@@ -27,11 +27,11 @@ above it.
 
 ### Profile used
 
-- headline: Automation developer for small ecommerce shops
-- proof_points: "Built a Shopify-to-Sheets stock sync for a homeware shop;
+- Headline: Automation developer for small ecommerce shops
+- Proof points: "Built a Shopify-to-Sheets stock sync for a homeware shop;
   overselling went from weekly to zero", "Cut a wholesaler's manual order entry
   from 3 hours a day to 20 minutes"
-- extra_notes: available now, roughly full time this month
+- Notes: available now, roughly full time this month
 
 ### Concerns extracted
 
@@ -63,8 +63,8 @@ only, Shopify to sheet, so a bug can't overwrite your store while we test.
 Once you've watched it run clean for a few days, I'd turn on the other
 direction.
 
-I built the same sync for another homeware shop last year. Their overselling
-went from weekly to zero. One question: when the sheet and Shopify disagree,
+I built the same sync for another homeware shop. Their overselling went
+from weekly to zero. One question: when the sheet and Shopify disagree,
 which one should win? I'm free now and can work on this most of this month.
 ```
 
@@ -93,11 +93,11 @@ without naming it as a fear.
 
 ### Profile used
 
-- headline: Django developer, maintenance and takeovers
-- proof_points: "Took over an undocumented Django store after the original team
+- Headline: Django developer, maintenance and takeovers
+- Proof points: "Took over an undocumented Django store after the original team
   left; still maintaining it 14 months on", "Reduced a client's failed-checkout
   rate from 6% to under 1%"
-- extra_notes: about 20 hours a week free, overlaps 9am-1pm US Eastern
+- Notes: about 20 hours a week free, overlaps 9am-1pm US Eastern
 
 ### Concerns extracted
 
@@ -117,13 +117,13 @@ inside your site right now.
 
 You wrote that the main thing is that I actually stay. You can't tell that
 from a proposal, so I'd rather make a gap cheap for you than promise it won't
-happen. Every change goes into your repo, in your account, the same day I
-make it, with a short note in plain English saying what I touched and why. I
-send a status note every Monday, even a one-liner when there's nothing to
-report. If I go quiet for three working days, treat me as gone and hire
-someone else. They'll be able to pick it up.
+happen. Every change goes into the folder with your code, in your account,
+the same day I make it, with a short note in plain English saying what I
+touched and why. I send a status note every Monday, even a one-liner when
+nothing happened. If I go quiet for three working days, treat me as gone and
+hire someone else. They can pick it up.
 
-Week one I'd get your site running on my machine from your repo alone. If I
+Week one I'd get your site running on my machine from that folder alone. If I
 can't, that gap is your real risk and I'd write it down before touching
 anything. Then I'd reproduce the Canada checkout bug on a copy, not on the
 live site, and send you the cause before I change code.
@@ -156,11 +156,11 @@ fear in seven words.
 
 ### Profile used
 
-- headline: Python developer, data collection and pipelines
-- proof_points: "Maintain a daily supplier price scraper for a
+- Headline: Python developer, data collection and pipelines
+- Proof points: "Maintain a daily supplier price scraper for a
   building-materials firm, live 14 months", "Built an alerting layer that cut a
   client's silent data failures to zero"
-- extra_notes: available to start this week
+- Notes: available to start this week
 
 ### Concerns extracted
 

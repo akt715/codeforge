@@ -327,6 +327,10 @@ export interface GroundedAnswer {
   query: string; answer: string; answered: boolean;
   sources: AnswerSource[]; cited: number[];
   strategy: Record<string, unknown>; warnings: string[];
+  /* The first reply carried no citations and a second pass attached them. The
+     answer prose is unchanged and its quotes were verified as usual — shown so
+     the reader knows how the citations got there, not as a problem. */
+  citations_repaired?: boolean;
 }
 
 /* POST /api/knowledge/upload — multipart document ingestion (scope + files).

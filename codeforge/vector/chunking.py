@@ -112,6 +112,84 @@ def truncate_tokens(text: str, limit: int) -> str:
 
 
 # ---------------------------------------------------------------------------
+# fitting a passage into a prompt budget
+# ---------------------------------------------------------------------------
+#: Opening slice always kept when a passage is too long to show whole. It holds
+#: the contextual prefix — document title, heading breadcrumb — which is what
+#: lets the reranker tell two passages from different documents apart.
+LEAD_CHARS = 240
+
+_TERM_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9'’\-]{2,}")
+# Words that appear in every question and therefore separate nothing.
+_STOPWORDS = frozenset("""
+the a an and or of for to in on at by with from as is are was were be been being
+what which who whom whose when where why how do does did can could should would
+will shall may might must if then than that this these those it its our your their
+about into over under not no yes any all some more most much many
+""".split())
+
+
+def _query_terms(query: str) -> list[str]:
+    """Distinctive lowercase terms from a question, longest first."""
+    terms = {t.lower() for t in _TERM_RE.findall(query or "")}
+    return sorted((t for t in terms if t not in _STOPWORDS), key=len, reverse=True)
+
+
+def fit_passage(text: str, query: str, max_chars: int) -> str:
+    """A view of `text` no longer than `max_chars` that still contains the
+    part the query is about.
+
+    Head truncation is the obvious implementation and it is wrong in a specific,
+    invisible way: a chunk is a few hundred tokens, `max_chars` is smaller than
+    that, and the sentence answering the question is as likely to sit in the
+    second half as the first. Cut it off and the reranker scores a passage that
+    *does* answer the question as irrelevant — and because reranking also drops
+    everything under `min_score`, the answer service then reports, with complete
+    confidence, that the knowledge base does not cover it. A wrong "not covered"
+    is the most expensive failure this stack can produce, and it looks exactly
+    like a correct one.
+
+    So: keep the opening (the contextual prefix identifying the document), then
+    spend the remaining budget on the window of the passage where the query's
+    terms are densest. The prompt does not grow — only its aim improves.
+    """
+    text = re.sub(r"\n{3,}", "\n\n", (text or "").strip())
+    if len(text) <= max_chars:
+        return text
+
+    terms = _query_terms(query)
+    lead = min(LEAD_CHARS, max_chars // 4)
+    gap = " […] "
+    budget = max_chars - lead - len(gap)
+    if not terms or budget < 120:
+        return text[:max_chars]
+
+    haystack = text.lower()
+    # Score candidate windows by how many *distinct* query terms they contain,
+    # with repeats as a tie-break. Distinct-first matters: a passage that names
+    # both "recovery" and "objective" is the definition; one that says
+    # "recovery" eight times is a paragraph about something else.
+    best_at, best_score = lead, -1.0
+    stride = max(budget // 4, 1)
+    for start in range(lead, max(len(text) - budget, lead) + 1, stride):
+        window = haystack[start:start + budget]
+        hits = [window.count(t) for t in terms]
+        score = sum(1 for h in hits if h) + 0.05 * sum(hits)
+        if score > best_score:
+            best_at, best_score = start, score
+
+    if best_score <= 0:
+        return text[:max_chars]
+    if best_at <= lead:                      # the good part is already at the top
+        return text[:lead + len(gap) + budget]
+    # Snap to a word boundary so the window does not open mid-token.
+    space = text.find(" ", best_at, best_at + 40)
+    if space != -1:
+        best_at = space + 1
+    return text[:lead] + gap + text[best_at:best_at + budget]
+
+
+# ---------------------------------------------------------------------------
 # chunk model
 # ---------------------------------------------------------------------------
 @dataclass

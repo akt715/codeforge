@@ -1,8 +1,8 @@
 # Easy English
 
 The reader is often a busy client skimming twenty proposals, and often not a
-native English speaker. Every line must land on one pass. Aim at a 6th-8th grade
-reading level.
+native English speaker. Every line must land on one pass. Aim at an 8th-grade
+reading level or simpler.
 
 This is not about writing simply because the client is simple. Plain writing is
 how you prove you understand the problem. Vague writing is where people hide.
@@ -12,7 +12,8 @@ how you prove you understand the problem. Vague writing is where people hide.
 - **One idea per sentence.** If you need a comma to bolt on a second idea, use a
   full stop instead.
 - **Keep most sentences under 15 words.** Vary the length so it doesn't sound
-  like a robot, but never write a 40-word sentence.
+  like a robot. Over 25 words, check that it carries one idea and not two.
+  Never write a sentence over 40 words.
 - **Active voice.** "I'd test it on a copy", not "it would be tested on a copy".
   Passive voice hides who does the work, which is the one thing they want to know.
 - **Contractions are fine** and make it read like a person: I'd, you'll, don't,
@@ -105,7 +106,8 @@ The second could only have been sent to this one.
 
 Read the draft out loud in your head. Then check:
 
-1. Any sentence over 25 words? Split it.
+1. Any sentence over 25 words? Re-read it. If it carries two ideas, split it.
+   Over 40 words, split it regardless.
 2. Any word from the swap table? Replace it.
 3. Any sentence that would be true for a different job? Cut or make it specific.
 4. Any claim you cannot trace to the post or the profile? Delete it.
