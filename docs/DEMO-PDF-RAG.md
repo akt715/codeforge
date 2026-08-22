@@ -15,6 +15,19 @@ It is the three things buyers actually ask about after the first meeting:
 
 ---
 
+## The recorded version
+
+`../demo-video/demo-pdf-rag.mp4` — 60 seconds, no narration: upload two PDFs,
+ask a question, follow the citation into the highlighted passage, then ask
+something the documents do not cover and watch it decline. Send it ahead of a
+call, or play it when the customer's own documents are not available yet.
+
+Re-record it with `node record-pdf-rag.js` in `demo-video/` (needs the server on
+:8100 and `scripts/check_ui_build.sh --fix` first), then
+`MARKERS=markers-pdf-rag.json ./splice-crawl.sh demo-pdf-rag.mp4` to cut the
+embedding and answer waits out. `DEMO_PDF_DIR=~/their-pdfs DEMO_QUERY="…"
+DEMO_QUERY_2="…"` records the same story against a customer's own documents.
+
 ## Option A — live in the UI (best for a first meeting)
 
 1. Start CodeForge: `./run.sh` → <http://localhost:8100>

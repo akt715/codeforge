@@ -13,7 +13,11 @@ interface Msg { role: string; content: string; steps?: ChatStep[] }
 interface ConvoMeta { id: string; title?: string; created_at?: number }
 interface ProgressEvent {
   id: string; topic: string; conversation_id?: string; detail?: string; kind?: string;
+  ts?: number;   // server clock; the only thing that dates a step to a turn
 }
+
+/* The bus keeps a ring buffer, so this returns recent steps from *any* turn. */
+const PROGRESS_EVENTS = "/api/events?topic=chat.progress&limit=20";
 
 const STEP_ICON: Record<string, string> = {
   retrieval: "search", knowledge: "book", tool: "terminal",
@@ -74,6 +78,9 @@ export default function Chat({ repo, onOpenStudio }: {
   // every step would be appended several times.
   const [liveSteps, setLiveSteps] = useState<ChatStep[]>([]);
   const seenSteps = useRef<Set<string>>(new Set());
+  /* Timestamp of the newest step that already existed when this turn started —
+     the line between what this turn did and what earlier ones did. */
+  const stepFloor = useRef(0);
   // Mirror of liveSteps for the send() closure, which is created before the
   // first step exists and would otherwise read an empty array at the end.
   const liveStepsRef = useRef<ChatStep[]>([]);
@@ -371,8 +378,9 @@ export default function Chat({ repo, onOpenStudio }: {
   useEffect(() => {
     if (!busy || !convoId) return;
     const t = setInterval(() => {
-      api.get<ProgressEvent[]>("/api/events?topic=chat.progress&limit=20").then((evs) => {
-        const mine = evs.filter((e) => e.conversation_id === convoId);
+      api.get<ProgressEvent[]>(PROGRESS_EVENTS).then((evs) => {
+        const mine = evs.filter((e) => e.conversation_id === convoId
+                                    && (e.ts ?? 0) > stepFloor.current);
         if (mine.length) setStage(mine[mine.length - 1].detail || "");
         const fresh = mine.filter((e) => !seenSteps.current.has(e.id));
         if (fresh.length) {
@@ -408,6 +416,33 @@ export default function Chat({ repo, onOpenStudio }: {
     } catch { /* keep the polled preview */ }
   };
 
+  /* Anchor the live step feed to *this* turn.
+
+     Every step of the conversation is still sitting in the bus's ring buffer,
+     and the poll asks for the last 20 on the topic regardless of which turn
+     produced them — they all carry this conversation's id, so filtering by
+     conversation keeps them all. Forgetting which ids were seen is not enough
+     on its own: the same ids come back on the very next fetch and, with no
+     memory of them, read as new. So record where the buffer already ends and
+     take only what is published after it.
+
+     The floor goes to Infinity synchronously first, because the poll starts
+     the moment `busy` flips and would otherwise get a tick in against the
+     previous turn's floor while this fetch is still in flight. */
+  const anchorSteps = async () => {
+    stepFloor.current = Infinity;
+    try {
+      const evs = await api.get<ProgressEvent[]>(PROGRESS_EVENTS);
+      seenSteps.current = new Set(evs.map((e) => e.id));
+      stepFloor.current = evs.reduce((newest, e) => Math.max(newest, e.ts ?? 0), 0);
+    } catch {
+      /* Couldn't read the buffer. Drop back to id-dedup alone rather than
+         leaving the floor at Infinity, which would swallow the whole turn's
+         preview; ids are never reused, so the set still filters the replay. */
+      stepFloor.current = 0;
+    }
+  };
+
   const send = async () => {
     if (!text.trim()) return;
     const userText = text;
@@ -417,7 +452,7 @@ export default function Chat({ repo, onOpenStudio }: {
     setStage("starting…");
     setLiveSteps([]);
     liveStepsRef.current = [];
-    seenSteps.current.clear();
+    void anchorSteps();
     let cid = convoId;
     try {
       if (!cid) {

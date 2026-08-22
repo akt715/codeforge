@@ -159,7 +159,7 @@ class Container:
         self.doc_connectors = create_doc_connectors(self.settings)
         self.cicd = create_cicd_provider(self.settings)
         self.gcp = create_gcp_provider(self.settings)
-        self.gmail = create_gmail_provider(self.settings)
+        self.gmail = self._create_mail_provider()
         self.approval_tokens = ApprovalTokens(self.settings.approval_secret,
                                               self.settings.data_dir)
         self.api_keys = ApiKeyService(self.storage.store("auth"))
@@ -498,7 +498,7 @@ class Container:
             self.reconfigure_llm(bridge_url=self.settings.bridge_url)
         self.cicd = create_cicd_provider(self.settings)
         self.gcp = create_gcp_provider(self.settings)
-        self.gmail = create_gmail_provider(self.settings)
+        self.gmail = self._create_mail_provider()
         self.workflows.pr_manager.git_provider = self.git_provider
         save_overrides(self.settings.data_dir, changes)
         return self.connector_catalog()
@@ -529,6 +529,23 @@ class Container:
             if holder is not None:
                 holder.settings = self.settings
 
+    def _create_mail_provider(self):
+        """The mailbox provider behind the three `gmail_*` chat tools.
+
+        "gmail" is the attribute name because the chat tool path is wired to it
+        (`get_gmail=lambda: self._allowed(self.gmail)`); the thing it holds is
+        whichever provider can read mail. Gmail's OAuth grant wins when both are
+        configured: it is scoped to gmail.readonly, revocable on its own from the
+        Google account page, and never puts a password that opens the whole
+        mailbox (and every other app using it) into CodeForge's secret store.
+        IMAP is the fallback for users who have an app password and no OAuth app.
+        """
+        gmail = create_gmail_provider(self.settings)
+        if gmail is not None:
+            return gmail
+        from codeforge.integrations.imap_mail import create_imap_mail_provider
+        return create_imap_mail_provider(self.settings)
+
     def _allowed(self, integration):
         """The integration, unless org policy disabled it."""
         if integration is None or not self.policies.connector_allowed(integration.name):
@@ -540,10 +557,16 @@ class Container:
                 if self.policies.connector_allowed(n.name)]
 
     def connector_catalog(self) -> list[dict]:
+        from codeforge.integrations.imap_mail import imap_mail_detected
         from codeforge.integrations.manifest import describe_connectors
         active = {p.name for p in [self.git_provider, self.github_browser,
                                    self.gitlab_browser, self.issue_tracker,
                                    self.cicd, self.gcp, self.gmail] if p}
+        # `self.gmail` holds only the winner of the two mail providers, so a
+        # configured IMAP mailbox would show as inactive whenever Gmail OAuth
+        # is also set. Both cards are honest about being usable credentials.
+        if imap_mail_detected(self.settings):
+            active.add("imap_mail")
         active |= {n.name for n in self.notifiers}
         active |= {d.name for d in self.doc_connectors}
         active |= self._active_agent_clis()

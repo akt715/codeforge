@@ -272,6 +272,7 @@ class GmailProvider:
         self._token_exp: float = 0.0
         self._label_ids: dict[str, str] | None = None  # name.lower() -> id
         self._label_names_by_id: dict[str, str] = {}   # id -> display name
+        self._address: str | None = None              # /profile emailAddress
 
     # ---------------- auth ----------------
 
@@ -352,6 +353,18 @@ class GmailProvider:
         return [self._label_names_by_id.get(lid, lid) for lid in label_ids]
 
     # ---------------- read ----------------
+
+    @property
+    def address(self) -> str:
+        """The mailbox being read, from /profile. Cached because it is asked
+        once per tool call and never changes for a given refresh token; ""
+        when unreachable, since this only ever decorates an answer."""
+        if self._address is None:
+            try:
+                self._address = str(self._api_get("/profile").get("emailAddress") or "")
+            except Exception:  # noqa: BLE001 — naming the account is best-effort
+                self._address = ""
+        return self._address
 
     def test_connection(self) -> bool:
         """True when the credentials actually open the mailbox. Never raises —

@@ -1,0 +1,43 @@
+# What `gcloud builds submit` uploads as the build context.
+#
+# Explicit rather than inherited: with no .gcloudignore, gcloud falls back to
+# .gitignore, which excludes codeforge/ui and frontend/dist. That is correct
+# for git and wrong-looking for a build — so the Cloud Run image builds the UI
+# from source in its own stage instead of depending on either being present.
+#
+# The rule of thumb here is that the context should contain sources and
+# nothing else. data/ alone is ~550 MB of SQLite; uploading it to a builder
+# that does not need it is slow, costs money, and puts your knowledge base and
+# credentials somewhere they have no reason to be.
+
+.git/
+.gitignore
+
+# Local state — never belongs in a build context.
+data/
+*.db
+*.db-wal
+*.db-shm
+secrets.json
+settings.overrides.json
+.env
+.env.*
+
+# Build artifacts, rebuilt inside the image.
+.venv/
+node_modules/
+frontend/dist/
+codeforge/ui/
+dist/
+build/
+*.egg-info/
+
+# Caches and logs.
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+*.log
+codeforge.out
+server_live.log
+.DS_Store

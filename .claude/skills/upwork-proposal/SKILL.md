@@ -75,7 +75,9 @@ Structure, in this order, written as flowing prose:
    with what you would actually do. This is the heart. Give it the most room.
 3. **Approach, 2-3 sentences.** Concrete first steps, in order. Week one.
 4. **One proof point** from the profile. Closest match only, with the outcome.
-   Exactly one. Two reads as a list.
+   Exactly one. Two reads as a list. If that proof point carries no number, use
+   the change it describes and stop there. Never attach a figure the profile
+   does not give you.
 5. **Close.** One specific question about the project. Add a plain line on
    availability **only** if the profile's **Notes** section gives you one. If it
    doesn't, end on the question and say nothing about timing. A vague line about

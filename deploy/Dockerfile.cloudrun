@@ -1,0 +1,80 @@
+# CodeForge for Google Cloud Run: the standard image plus Litestream.
+#
+#   gcloud builds submit --config deploy/cloudbuild.yaml
+#
+# Everything about the app is identical to deploy/Dockerfile — same UI build,
+# same runtime, same entrypoint and its guards. The only difference is that
+# SQLite is continuously replicated to GCS, because Cloud Run's filesystem does
+# not survive a restart and CodeForge keeps all of its state in SQLite.
+
+# --- stage 1: UI ---------------------------------------------------------
+FROM node:20-alpine AS ui
+WORKDIR /ui
+COPY frontend/package*.json ./
+RUN npm install
+COPY frontend/ ./
+RUN npm run build
+
+# --- stage 2: litestream -------------------------------------------------
+# Pinned deliberately. Litestream is the thing standing between a redeploy and
+# an empty knowledge base; it is not a dependency to float. Check
+# github.com/benbjohnson/litestream/releases before bumping.
+FROM debian:bookworm-slim AS litestream
+ARG LITESTREAM_VERSION=v0.3.13
+# No default: TARGETARCH is a predeclared BuildKit arg, filled with the arch
+# actually being built for. Defaulting it to amd64 would silently install an
+# x86 binary into an arm64 image on an Apple Silicon laptop — which builds
+# fine and then fails at exec time with "no such file or directory", the least
+# informative error in the entire toolchain.
+#
+# Cloud Run itself is x86-64 only, so when building locally to push (rather
+# than via Cloud Build, which is already amd64) pass --platform linux/amd64.
+ARG TARGETARCH
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
+    && curl -fsSL "https://github.com/benbjohnson/litestream/releases/download/${LITESTREAM_VERSION}/litestream-${LITESTREAM_VERSION}-linux-${TARGETARCH}.tar.gz" \
+       | tar -xz -C /usr/local/bin litestream \
+    && rm -rf /var/lib/apt/lists/*
+
+# --- stage 3: runtime ----------------------------------------------------
+FROM python:3.12-slim
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY pyproject.toml README.md ./
+COPY codeforge/ ./codeforge/
+
+# The UI must be at codeforge/ui BEFORE pip install, not copied in afterwards.
+# `pip install .` installs the package into site-packages, and create_app()
+# resolves the bundle relative to the *installed* package
+# (codeforge/api/app.py:3267) — so a dist sitting in the build directory is
+# never found. codeforge/ui is declared as package-data in pyproject, which is
+# the path that actually survives the install.
+#
+# This also has to come from the ui stage rather than the build context:
+# codeforge/ui is gitignored, and `gcloud builds submit` falls back to
+# .gitignore when there is no .gcloudignore, so the context arrives without it.
+COPY --from=ui /ui/dist ./codeforge/ui
+
+ARG CODEFORGE_EXTRAS="rag,docs"
+RUN if [ -n "$CODEFORGE_EXTRAS" ]; then \
+        pip install --no-cache-dir ".[$CODEFORGE_EXTRAS]"; \
+    else \
+        pip install --no-cache-dir .; \
+    fi
+
+COPY --from=litestream /usr/local/bin/litestream /usr/local/bin/litestream
+COPY deploy/litestream.yml /etc/litestream.yml
+COPY deploy/entrypoint.sh /usr/local/bin/codeforge-entrypoint
+COPY deploy/entrypoint-cloudrun.sh /usr/local/bin/codeforge-cloudrun
+RUN chmod +x /usr/local/bin/codeforge-entrypoint /usr/local/bin/codeforge-cloudrun
+
+ENV CODEFORGE_DATA_DIR=/data \
+    CODEFORGE_API_HOST=0.0.0.0 \
+    CODEFORGE_API_PORT=8080
+EXPOSE 8080
+
+# No HEALTHCHECK: Cloud Run ignores Docker health checks and runs its own
+# startup/liveness probes. Leaving one here just burns CPU you are paying for.
+ENTRYPOINT ["/usr/local/bin/codeforge-cloudrun"]

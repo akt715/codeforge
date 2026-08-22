@@ -77,6 +77,7 @@ EDITABLE_CONNECTOR_FIELDS = frozenset({
     "google_drive_shared_drive_id", "google_drive_client_id",
     "google_drive_client_secret", "google_drive_refresh_token",
     "gmail_client_id", "gmail_client_secret", "gmail_refresh_token",
+    "imap_host", "imap_port", "imap_username", "imap_password", "imap_folder",
     "sharepoint_access_token", "sharepoint_tenant_id", "sharepoint_client_id",
     "sharepoint_client_secret", "sharepoint_site_id",
     "gcp_auth_mode", "gcp_service_account_json", "gcp_project_id",
@@ -104,7 +105,7 @@ SECRET_FIELDS = frozenset({
     "confluence_api_token", "notion_api_key",
     "google_drive_access_token", "google_drive_client_secret",
     "google_drive_refresh_token",
-    "gmail_client_secret", "gmail_refresh_token",
+    "gmail_client_secret", "gmail_refresh_token", "imap_password",
     "sharepoint_access_token", "sharepoint_client_secret",
     "gcp_service_account_json",
     "claims_azure_key", "claims_google_key", "claims_textract_token",
@@ -319,6 +320,16 @@ class Settings(BaseSettings):
     gmail_client_id: str = ""              # OAuth client (Desktop app), Google Cloud Console
     gmail_client_secret: str = ""
     gmail_refresh_token: str = ""          # scope gmail.readonly; mints access tokens
+    # IMAP, read-only: a second way to satisfy the same three mail tools, for
+    # users who already have an app password and no wish to register an OAuth
+    # app in Google Cloud Console just to read their own inbox. The trade-off
+    # is a credential with the whole mailbox's reach and no per-scope revoke,
+    # which is why the container still prefers OAuth when both are configured.
+    imap_host: str = "imap.gmail.com"      # any IMAP server; Gmail is the common case
+    imap_port: int = 993                   # implicit TLS — plaintext IMAP is not offered
+    imap_username: str = ""                # full email address
+    imap_password: str = ""                # Gmail app password, NOT the account password
+    imap_folder: str = "INBOX"             # mailbox every search opens (read-only)
     # SharePoint via Microsoft Graph: either a pre-minted bearer token, or the
     # tenant/client id/secret trio for app-only client-credentials auth (no
     # MSAL — see SharePointConnector._mint_client_credentials_token).

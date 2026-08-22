@@ -1,0 +1,33 @@
+# Litestream: continuously replicate CodeForge's SQLite databases to GCS.
+#
+# This is what makes Cloud Run's ephemeral filesystem survivable. Litestream
+# tails each database's WAL and ships frames to object storage roughly once a
+# second; on boot the entrypoint restores from the replica before the server
+# starts. The local file is a working copy — GCS is the durable one.
+#
+# Credentials: none here. The GCS replica type uses Application Default
+# Credentials, which on Cloud Run is the service account the revision runs as.
+# Grant it roles/storage.objectAdmin on the bucket and nothing else.
+
+dbs:
+  # The main database: knowledge, vectors, jobs, audit, API keys.
+  - path: /data/codeforge.db
+    replicas:
+      - type: gcs
+        bucket: ${CODEFORGE_LITESTREAM_BUCKET}
+        path: codeforge.db
+        # Keep a day of point-in-time recovery. Raise if you want a longer
+        # window to roll back a bad ingest; each generation costs storage.
+        retention: 24h
+        snapshot-interval: 1h
+
+  # The embedding cache. Strictly speaking this is a cache and could be
+  # rebuilt — but rebuilding it means paying your embedding provider again for
+  # text you have already embedded, so it is replicated too.
+  - path: /data/embedding_cache.db
+    replicas:
+      - type: gcs
+        bucket: ${CODEFORGE_LITESTREAM_BUCKET}
+        path: embedding_cache.db
+        retention: 24h
+        snapshot-interval: 6h

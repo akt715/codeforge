@@ -201,6 +201,32 @@ def probe_connector(connector_id: str, s) -> dict:
                            "(credentials not verified without sending)")
         return _http_probe(call)
 
+    if connector_id == "imap_mail":
+        # The SMTP probe above only proves a socket opens; this one has to prove
+        # *reading* works, because that is the whole claim the connector makes to
+        # the chat tools — an app password that was revoked still accepts TCP.
+        from codeforge.integrations.imap_mail import (create_imap_mail_provider,
+                                                      imap_mail_detected)
+        if not imap_mail_detected(s):
+            return _fail("not configured: set an IMAP username and app password "
+                         "in Settings → Connectors (a Gmail app password, not "
+                         "the account password)")
+        def call():
+            provider = create_imap_mail_provider(s)
+            if provider is None:
+                return _fail("not configured")
+            # Report the username the provider actually resolved, not the raw
+            # setting: it is empty whenever the credentials came from the SMTP
+            # fallback, and a probe that says "signed in as " helps nobody.
+            who = provider.username or "(unknown)"
+            if not provider.test_connection():
+                return _fail(f"could not read {s.imap_folder or 'INBOX'} as "
+                             f"{who} — check the app password and "
+                             "that IMAP is enabled on the mailbox")
+            return _ok(f"signed in to {s.imap_host} as {who} · "
+                       f"{s.imap_folder or 'INBOX'} opened read-only")
+        return _http_probe(call)
+
     if connector_id == "local_docs":
         return _untestable("reads local files at sync time — nothing to probe")
 

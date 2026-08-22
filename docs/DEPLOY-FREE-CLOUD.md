@@ -24,7 +24,7 @@ worth deciding which you are doing *before* you spend an hour ingesting a Drive.
 | **Oracle Cloud Always Free** | Yes, indefinitely | **Yes** — 200 GB block storage | **The only genuinely free option that remembers anything.** 2 OCPU / 12 GB ARM. |
 | **Render** | Yes — 750 instance-hours/mo | No — ephemeral | Demo only. Spins down after 15 min idle; ~1 min cold start. |
 | **Hugging Face Spaces** | Yes | No — 50 GB ephemeral, resets on restart | Demo only. Persistent storage is a paid add-on from $5/mo. |
-| **Google Cloud Run** | Yes — 2M req, 180k vCPU-s, 360k GiB-s/mo | No — stateless containers | Needs an external store; not a drop-in for SQLite. |
+| **Google Cloud Run** | Yes — 2M req, 180k vCPU-s, 360k GiB-s/mo | No — stateless containers | Not free in practice for CodeForge: needs a pinned always-on instance. Workable with SQLite replicated to GCS — see [DEPLOY-CLOUD-RUN.md](DEPLOY-CLOUD-RUN.md). |
 | **Fly.io** | **No** | n/a | Free tier ended. New orgs get a 2 VM-hour / 7-day trial. Legacy accounts keep old allowances. |
 | **Koyeb** | **No, for new users** | n/a | Free Starter tier closed to signups after the Mistral acquisition (Feb 2026). |
 
@@ -241,11 +241,19 @@ HOST=https://your-host
 
 curl -fsS -H "Authorization: Bearer $TOKEN" $HOST/api/health
 curl -fsS -H "Authorization: Bearer $TOKEN" $HOST/api/knowledge/retrieval   # what actually built
-curl -fsS $HOST/api/health                                                  # expect 401
+curl -fsS -o /dev/null -w '%{http_code}\n' $HOST/api/settings              # expect 401
 ```
 
 The third call is the one worth running. **A 200 there means the deployment is
 open** — the guard was bypassed, or a token was set and later removed.
+
+Note that it probes `/api/settings`, not `/api/health`. Health is deliberately
+unauthenticated ([`codeforge/api/app.py`](../codeforge/api/app.py) registers it
+without `dependencies=dep`) because load balancers and container platforms probe
+it before they have any credentials to probe with — so an unauthenticated 200
+there is correct behaviour and proves nothing either way. `/metrics` is
+unauthenticated for the same reason. Test a route that actually guards
+something.
 
 `/api/knowledge/retrieval` reports what the server actually constructed, which
 can differ from what you configured: every layer degrades rather than fails (no

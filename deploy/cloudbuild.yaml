@@ -1,0 +1,33 @@
+# Build the Cloud Run image and push it to Artifact Registry.
+#
+#   gcloud builds submit --config deploy/cloudbuild.yaml \
+#       --substitutions _REGION=us-central1,_REPO=codeforge
+#
+# Built by Cloud Build rather than locally because the UI stage plus the
+# `rag,docs` extras is a slow build on a laptop and a fast one on a big
+# builder — and because the resulting image lands in Artifact Registry in the
+# same region as the service, which is where Cloud Run wants to pull it from.
+substitutions:
+  _REGION: us-central1
+  _REPO: codeforge
+  _IMAGE: codeforge
+
+options:
+  machineType: E2_HIGHCPU_8
+  logging: CLOUD_LOGGING_ONLY
+
+images:
+  - '${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPO}/${_IMAGE}:${SHORT_SHA}'
+  - '${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPO}/${_IMAGE}:latest'
+
+steps:
+  - name: gcr.io/cloud-builders/docker
+    args:
+      - build
+      - -f
+      - deploy/Dockerfile.cloudrun
+      - -t
+      - '${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPO}/${_IMAGE}:${SHORT_SHA}'
+      - -t
+      - '${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPO}/${_IMAGE}:latest'
+      - .

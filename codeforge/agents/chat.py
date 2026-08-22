@@ -73,7 +73,9 @@ is today — MUST go through a tool. Whatever you remember about a repository
 (even a famous public one) is stale; never present remembered issue numbers,
 titles, or counts as live data. No connector tool for it → say so.
 The tool list above is regenerated fresh from live settings on EVERY turn —
-it is the only trustworthy source for "is X connected". A connector can be
+it is the only trustworthy source for "is X connected" — with one exception:
+a tool carrying a NOT CONNECTED note is listed so you can tell the user what
+to connect, and returns setup instructions until they do. A connector can be
 configured, reconfigured, or disconnected between turns of this same
 conversation, so an earlier turn (yours or the user's) saying a tool was
 missing, broken, or unavailable is NOT evidence about right now — re-check
@@ -183,6 +185,22 @@ CONNECTOR_TOOL_HELP = {
     "gmail_labels": '- gmail_labels: {}                                  '
                     "→ the mailbox's label/folder names (read-only, runs "
                     "immediately)\n",
+    #: Appended when the credential trio is missing. The three tools above stay
+    #: listed either way — see `_system_prompt` for why.
+    "gmail_not_connected": (
+        "  ^ NOT CONNECTED: the three gmail tools above are listed because "
+        "CodeForge does read mail, but this mailbox has no credentials yet, so "
+        "calling them returns setup instructions instead of messages. Never "
+        "answer a mail request with \"I can't read email\" or \"I have no "
+        "access to your inbox\" — that tells the user the product cannot do "
+        "it, when the truth is one setup step. Say the mailbox is not "
+        "connected and point them at Settings → Connectors, where they can "
+        "either connect Gmail with OAuth or, more simply, fill in the IMAP "
+        "host/username/app-password fields — which can reuse the "
+        "username and app password an SMTP/email-notification setup "
+        "already has, since one Google app password covers both. An "
+        "SMTP host on its own still sends mail rather than reading "
+        "it.\n"),
     "trigger_ci": '- trigger_ci: {"pipeline": "...", "repo"?: "...", "ref"?: "main", '
                   '"inputs"?: {...}}  '
                   "→ PROPOSE starting a CI/CD pipeline run (stages for approval; "
@@ -208,10 +226,41 @@ RAG_TOOL_HELP = (
     "PROPOSE its concrete fixes (stages each for approval)\n")
 
 
+#: How much of a past turn's tool trace to replay. Enough to carry facts the
+#: answer left out (which account, which ids), far short of re-pasting whole
+#: tool payloads into every later turn's context.
+_REPLAY_STEPS = 6
+_REPLAY_CHARS = 600
+
+
+def _replayed_steps(steps: list[dict]) -> str:
+    """Compact record of what a past turn actually ran, for the model's context.
+
+    Only tool activity is replayed — the "asking the model…" progress chatter
+    tells the model nothing it does not already know, and every replayed
+    character is paid for on every later turn of the conversation.
+    """
+    lines = []
+    for step in steps:
+        if step.get("kind") not in ("tool", "tool_result"):
+            continue
+        detail = str(step.get("detail") or "").strip()
+        if detail:
+            lines.append(detail[:_REPLAY_CHARS])
+    if not lines:
+        return ""
+    return "[tools you ran that turn: " + " | ".join(lines[-_REPLAY_STEPS:]) + "]"
+
+
 def _arg_hint(args: dict) -> str:
     """Short human-readable summary of a tool call's args for the live
     progress feed — first non-empty field in priority order."""
-    for key in ("query", "path", "node_id", "repo", "key", "number", "name", "flow_id"):
+    for key in ("query", "path", "node_id", "repo", "key", "number", "name", "flow_id",
+                # Mail filters: without these a mail search renders as a bare
+                # "gmail_search()", hiding whether it narrowed to a sender, a
+                # folder, or a date window — exactly what you need to see when
+                # a search comes back empty.
+                "sender", "subject", "label", "newer_than", "message_id"):
         if args.get(key):
             return str(args[key])[:60]
     return ""
@@ -646,10 +695,18 @@ class ConversationManager:
                            + CONNECTOR_TOOL_HELP["gcp_logs"])
             write_lines += (CONNECTOR_TOOL_HELP["gcp_build_run"]
                             + CONNECTOR_TOOL_HELP["gcp_instance_power"])
-        if self.get_gmail():
-            help_lines += (CONNECTOR_TOOL_HELP["gmail_search"]
-                           + CONNECTOR_TOOL_HELP["gmail_read_message"]
-                           + CONNECTOR_TOOL_HELP["gmail_labels"])
+        # Gmail is the one connector advertised even when it is unconfigured.
+        # Hidden, the model concludes mail is outside the product and answers
+        # "I can't read email" — true of that session, wrong about CodeForge,
+        # and it leaves the user nothing to act on (the report behind this had
+        # SMTP set up and assumed that covered reading). Listed with the
+        # NOT-CONNECTED note — and guarded again at call time in `_run_tool` —
+        # the same question yields "connect your mailbox" instead.
+        help_lines += (CONNECTOR_TOOL_HELP["gmail_search"]
+                       + CONNECTOR_TOOL_HELP["gmail_read_message"]
+                       + CONNECTOR_TOOL_HELP["gmail_labels"])
+        if not self.get_gmail():
+            help_lines += CONNECTOR_TOOL_HELP["gmail_not_connected"]
         if self.get_notifiers():
             write_lines += CONNECTOR_TOOL_HELP["send_notification"]
         if self.get_specialists() is not None:
@@ -901,8 +958,23 @@ class ConversationManager:
                                kind="knowledge")
 
         history = self.history(conversation_id, limit=20)
-        messages = [{"role": m["role"], "content": m["content"]}
-                    for m in history if m["role"] in ("user", "assistant")]
+        # An answer's tool trace is replayed with it. Within a turn the loop
+        # feeds each TOOL RESULT back to the model, but that lives in a local
+        # list that dies with the turn — so on the next turn the model saw only
+        # its own prose and had to reconstruct (or invent) what the tools had
+        # returned. A follow-up like "which account did you read?" was
+        # unanswerable for exactly that reason. (_prepare_shared needs none of
+        # this: the shared-link path runs no tool loop, so it has no steps.)
+        messages = []
+        for m in history:
+            if m["role"] not in ("user", "assistant"):
+                continue
+            content = m["content"]
+            if m["role"] == "assistant":
+                trace = _replayed_steps(m.get("steps") or [])
+                if trace:
+                    content = f"{content}\n\n{trace}"
+            messages.append({"role": m["role"], "content": content})
         workflow_catalog = self._workflow_catalog_context(text, history)
         if context or kb_context or workflow_catalog:
             parts = []
@@ -1943,7 +2015,7 @@ class ConversationManager:
         except (TypeError, ValueError):
             return default
 
-    def _run_gmail_search(self, gmail, args: dict) -> str:
+    def _run_gmail_search(self, gmail, args: dict, account: str = "") -> str:
         """gmail_search: newest-first previews, never bodies."""
         limit = max(1, min(self.GMAIL_MAX_RESULTS,
                            self._gmail_int(args.get("limit"), 10)))
@@ -1964,9 +2036,10 @@ class ConversationManager:
                  "labels": m.get("labels", []),
                  "snippet": str(m.get("snippet") or "")[:self.GMAIL_SNIPPET_CHARS]}
                 for m in messages]
-        return json.dumps(hits) if hits else "no matching mail found"
+        return (json.dumps({"account": account, "messages": hits}) if hits
+                else f"no matching mail found in {account}")
 
-    def _run_gmail_read_message(self, gmail, args: dict) -> str:
+    def _run_gmail_read_message(self, gmail, args: dict, account: str = "") -> str:
         """gmail_read_message: one message's full text, bounded."""
         message_id = str(args.get("message_id") or "").strip()
         if not message_id:
@@ -1980,6 +2053,7 @@ class ConversationManager:
         # body_html is deliberately dropped: it is the same text wrapped in
         # markup the model cannot use and the context window cannot afford.
         return json.dumps({
+            "account": account,
             "id": message.get("id", ""), "thread_id": message.get("thread_id", ""),
             "from": message.get("from", ""), "to": message.get("to", ""),
             "subject": message.get("subject", ""), "date": message.get("date", ""),
@@ -2126,12 +2200,18 @@ class ConversationManager:
                 if gmail is None:
                     return ("error: Gmail is not connected — add the Gmail "
                             "credentials in Settings → Connectors → Gmail")
+                # Every mail result names the mailbox it came from. Without
+                # it the model cannot answer "which account are you reading
+                # from?" and — as it did — invents a connected integration
+                # that was never configured. Cheap: one cached lookup.
+                account = getattr(gmail, "address", "") or "(unknown account)"
                 if tool == "gmail_search":
-                    return self._run_gmail_search(gmail, args)
+                    return self._run_gmail_search(gmail, args, account)
                 if tool == "gmail_read_message":
-                    return self._run_gmail_read_message(gmail, args)
+                    return self._run_gmail_read_message(gmail, args, account)
                 labels = gmail.labels()
-                return json.dumps(labels) if labels else "no labels found"
+                return (json.dumps({"account": account, "labels": labels})
+                        if labels else f"no labels found in {account}")
         except Exception as exc:  # noqa: BLE001 — tool errors go back to the model
             return f"tool error: {exc}"
         return "unknown tool"
