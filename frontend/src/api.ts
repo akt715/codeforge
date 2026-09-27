@@ -173,7 +173,44 @@ export const api = {
     const resp = await fetch(`${BASE}${path}`, { method: "GET", headers, signal });
     await readNdjson(resp, onEvent);
   },
+  /* Non-JSON bodies (rendered HTML), authenticated like everything else — a
+     plain <a href> would not carry the bearer token once auth is on. */
+  text: async (method: "GET" | "POST", path: string, body?: unknown): Promise<string> => {
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    const token = getApiToken();
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const resp = await fetch(`${BASE}${path}`, {
+      method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+    if (!resp.ok) throw new Error(errorText(resp.status, await resp.text()));
+    return resp.text();
+  },
 };
+
+/* Open server-rendered HTML (an evidence pack) in a new tab via a blob URL, so
+   it works with auth on. The page is static — no scripts — so a blob origin
+   loses nothing. */
+export async function openHtml(method: "GET" | "POST", path: string, body?: unknown) {
+  const win = window.open("", "_blank");
+  try {
+    const html = await api.text(method, path, body);
+    const url = URL.createObjectURL(new Blob([html], { type: "text/html" }));
+    if (win) win.location.href = url; else window.open(url, "_blank");
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+  } catch (e) {
+    win?.close();
+    throw e;
+  }
+}
+
+/* Save a JSON value as a file. */
+export function downloadJson(name: string, value: unknown) {
+  const url = URL.createObjectURL(new Blob([JSON.stringify(value, null, 2)],
+    { type: "application/json" }));
+  const a = document.createElement("a");
+  a.href = url; a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
 
 export interface Repo {
   id: string; name: string; url: string; local_path: string; default_branch: string;
@@ -923,4 +960,168 @@ export function pollWhileVisible(fn: () => void, intervalMs: number): () => void
   document.addEventListener("visibilitychange", onVis);
   if (!document.hidden) start();
   return () => { stop(); document.removeEventListener("visibilitychange", onVis); };
+}
+
+/* ---------------- trust layer ----------------------------------------------
+
+   Blast radius (POST /api/repos/{id}/impact, GET /api/workflows/{id}/impact):
+   what a change can break, read off the persistent code graph. */
+
+export interface ImpactSymbol {
+  name: string; qualified_name: string; kind: string; line: number;
+  caller_files: string[]; caller_count: number; external_callers: number;
+}
+
+export interface ImpactChanged {
+  path: string; status: string; in_graph: boolean; is_test: boolean; loc: number;
+  added: number; deleted: number; direct_dependents: number;
+  transitive_dependents: number; tests: string[]; test_count: number;
+  centrality_pct: number; churn_commits: number;
+  authors: { name: string; commits: number }[]; symbols: ImpactSymbol[];
+}
+
+export interface ImpactDependent {
+  path: string; depth: number; via: string; is_test: boolean; centrality_pct: number;
+}
+
+export interface ImpactResult {
+  repo_id: string; computed_at: number; max_depth: number;
+  changed: ImpactChanged[]; dependents: ImpactDependent[];
+  tests: { path: string; depth: number }[]; untested: string[];
+  suggested_reviewers: { name: string; commits: number }[];
+  risk: { score: number; level: "low" | "medium" | "high" | string;
+    factors: Record<string, number>; reasons: string[] };
+  totals: { changed: number; direct: number; transitive: number; tests: number;
+    files_in_repo: number };
+  coverage: { files_indexed: number; edges_scanned: number;
+    uncorroborated_dropped: number; git_history: boolean; graph_age_s: number };
+  duration_ms: number;
+}
+
+export interface WorkflowImpact {
+  workflow_id: string; plan: ImpactResult | null; diff: ImpactResult | null;
+  available: boolean;
+}
+
+export interface WorkflowDecision {
+  gate: string; decision: string; actor: string; role: string; note: string; ts: number;
+}
+
+/* ---- review jury (POST/GET /api/workflows/{id}/jury) ---- */
+
+export interface JurorInfo {
+  provider: string; model: string; label: string; vendor: string;
+  available?: boolean; error?: string;
+}
+export interface JuryConfig {
+  jurors: JurorInfo[]; errors: string[]; vendor_count: number; auto: boolean; spec: string;
+}
+export interface JurorResult extends JurorInfo {
+  status: "ok" | "error" | "unavailable" | "pending";
+  verdict?: string; score?: number | null; summary?: string; latency_ms?: number;
+  findings?: { severity: string; file: string; line: number | null; category: string;
+    issue: string; suggestion: string }[];
+}
+export interface JuryFinding {
+  file: string; line: number | null; severity: string; category: string; issue: string;
+  suggestion: string; jurors: string[]; support: number; agreement: number;
+  level: "consensus" | "majority" | "minority" | "solo"; disputed: boolean;
+  members: { juror: string; severity: string; line: number | null; issue: string }[];
+}
+export interface JuryResult {
+  jurors: JurorResult[];
+  consensus?: "approve" | "request_changes" | "split" | "no_quorum";
+  unanimous?: boolean; agreement?: number;
+  tally?: { approve: number; request_changes: number; abstain: number; failed: number };
+  jurors_total?: number; jurors_voting?: number; vendors?: string[]; vendor_count?: number;
+  mean_score?: number | null; score_spread?: number; findings?: JuryFinding[];
+  consensus_findings?: number; disputed_findings?: number; headline?: string; error?: string;
+}
+export interface Jury {
+  id: string; workflow_id: string; status: "running" | "completed" | "failed";
+  spec: string; diff_sha256: string; requested_by: string; created_at: number;
+  finished_at: number | null; result: JuryResult; stale?: boolean;
+}
+
+/* ---- risk-adaptive gates ---- */
+
+export interface GatePolicy {
+  enabled: boolean; risk_threshold: number; require_jury: boolean; min_role: string;
+  two_person: boolean; block_automation: boolean;
+}
+export interface GateCheck {
+  gate: string; policy: GatePolicy; applies: boolean;
+  risk: { score: number; level: string; reasons: string[] } | null;
+  requirements: { id: string; label: string; ok: boolean; detail: string }[];
+  violations: string[];
+}
+
+/* ---- evidence packs ---- */
+
+export interface EvidenceCheck { name: string; ok: boolean; detail: string; critical: boolean }
+export interface EvidenceVerification {
+  valid: boolean; checks: EvidenceCheck[]; workflow_id?: string; issued_at?: string;
+  seq?: number; key_id?: string;
+}
+export interface EvidenceKey {
+  alg: string; key_id: string; public_key: string; public_key_hex: string; fingerprint: string;
+}
+export interface LedgerEntry {
+  seq: number; workflow_id: string; payload_sha256: string; entry_hash: string;
+  reason: string; issued_at: number; key_id: string; goal: string | null; state: string | null;
+}
+export interface LedgerStatus {
+  entries: LedgerEntry[];
+  chain: { intact: boolean; entries: number; head: string | null;
+    broken_at: { seq: number; problem: string } | null };
+  key: EvidenceKey;
+}
+
+/* ---- reviewer canary ---- */
+
+export interface CanaryTrial {
+  id: string; kind: "canary" | "control"; path: string; function: string; language: string;
+  operator: string; operator_label: string; description: string; cover: string;
+  lines: number[]; diff: string; plan_summary: string;
+}
+export interface CanaryVerdict {
+  status: "ok" | "error" | "unavailable"; verdict?: string; score?: number;
+  flagged?: boolean; caught?: boolean; noticed?: boolean; outcome: string;
+  findings?: { severity: string; file: string; line: number | null; issue: string }[];
+  latency_ms?: number; error?: string;
+}
+export interface RateCI { k: number; n: number; rate: number | null; ci: [number, number] }
+export interface CanaryScore extends JurorInfo {
+  is_mock: boolean; runs?: number; catch: RateCI; false_alarm: RateCI; noticed: number;
+  lucky_flags: number; trust_score: number | null; rating: string;
+  by_operator: Record<string, { total: number; caught: number }>;
+  errors: number; latency_ms_p50: number | null;
+}
+export interface CanaryRun {
+  id: string; repo_id: string; status: "running" | "completed" | "failed" | "cancelled";
+  config: { canaries: number; controls: number; seed: number; spec: string;
+    jurors: JurorInfo[] };
+  error: string; requested_by: string; created_at: number; finished_at: number | null;
+  result?: { trials: CanaryTrial[]; jurors: JurorInfo[];
+    verdicts: Record<string, Record<string, CanaryVerdict>>;
+    progress: { done: number; total: number }; scoreboard?: CanaryScore[] };
+  progress?: { done: number; total: number }; scoreboard?: CanaryScore[];
+  trial_count?: number;
+}
+
+/* ---- Trust Center overview ---- */
+
+export interface TrustOverview {
+  workflows: number; with_diff: number;
+  risk: { low: number; medium: number; high: number; mean: number | null;
+    over_threshold: number };
+  gates: { approved_by_humans: number; approved_by_automation: number; rejected: number;
+    cancelled: number; approvers: { actor: string; approvals: number }[] };
+  juries: { convened: number; consensus: Record<string, number>; unanimous: number;
+    disputed_findings: number };
+  evidence: { packs: number; workflows: number; key_id: string };
+  policy: GatePolicy; jury_config: JuryConfig;
+  recent: { id: string; repo_id: string; goal: string; state: string; created_at: number;
+    updated_at: number; risk: { stage: string; score: number; level: string } | null;
+    jury: { consensus: string; agreement: number; disputed: number } | null }[];
 }

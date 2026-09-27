@@ -52,7 +52,8 @@ class PRManager:
             f"## Rollout\n{pr_content['rollout_notes']}\n\n"
             f"## Rollback\n{pr_content['rollback_notes']}\n\n"
             f"## Release notes\n{pr_content['release_notes']}\n\n"
-            "---\n*Opened by CodeForge after human approval of plan and diff.*"
+            + (f"{pr_content['trust_report']}\n\n" if pr_content.get("trust_report") else "")
+            + "---\n*Opened by CodeForge after human approval of plan and diff.*"
         )
         return self.git_provider.create_pull_request(
             repo_url=repo_url, title=pr_content["title"], body=body,

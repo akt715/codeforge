@@ -29,6 +29,10 @@ KEYWORDS = {"if", "for", "while", "switch", "catch", "return", "function", "cons
 
 
 def _line_of(content: str, pos: int) -> int:
+    # Callers pass the start of the declared *name* (`m.start(1)`), not of the
+    # match: the declaration regexes open with `^\s*` under re.M, and `\s*`
+    # happily consumes the blank lines above a declaration — which put every
+    # function after a blank line one or more lines too early in the graph.
     return content.count("\n", 0, pos) + 1
 
 
@@ -54,7 +58,7 @@ class JsTsParser(CodeParser):
         for m in CLASS_RE.finditer(content):
             name, base, implements = m.group(1), m.group(2), m.group(3)
             qname = f"{module}.{name}"
-            line = _line_of(content, m.start())
+            line = _line_of(content, m.start(1))
             out.symbols.append(Symbol(kind=NodeKind.CLASS, name=name, qualified_name=qname,
                                       start_line=line, end_line=line,
                                       signature=m.group(0).strip()))
@@ -67,7 +71,7 @@ class JsTsParser(CodeParser):
 
         for m in INTERFACE_RE.finditer(content):
             qname = f"{module}.{m.group(1)}"
-            line = _line_of(content, m.start())
+            line = _line_of(content, m.start(1))
             out.symbols.append(Symbol(kind=NodeKind.INTERFACE, name=m.group(1), qualified_name=qname,
                                       start_line=line, end_line=line, signature=m.group(0).strip()))
             if m.group(2):
@@ -79,7 +83,7 @@ class JsTsParser(CodeParser):
                 name = m.group(1)
                 if name in KEYWORDS:
                     continue
-                line = _line_of(content, m.start())
+                line = _line_of(content, m.start(1))
                 enclosing = next((q for start, q in reversed(class_spans) if start < m.start()), "")
                 qname = f"{enclosing or module}.{name}"
                 out.symbols.append(Symbol(

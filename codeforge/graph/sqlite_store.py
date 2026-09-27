@@ -51,6 +51,11 @@ CREATE INDEX IF NOT EXISTS idx_ge_repo_path ON graph_edges(repo_id, path);
 """
 
 
+def _glob_escape(text: str) -> str:
+    """Make `text` match itself literally inside a GLOB pattern."""
+    return "".join(f"[{ch}]" if ch in "*?[" else ch for ch in text)
+
+
 @register_graph_store("sqlite")
 class SqliteGraphStore(GraphStore):
     def __init__(self, settings=None, db: Database | None = None):
@@ -166,8 +171,11 @@ class SqliteGraphStore(GraphStore):
         return [{"node": GraphNode.from_row(r), "depth": r["depth"]} for r in rows]
 
     def resolve_qualified(self, repo_id: str, suffix: str, kinds: list[str] | None = None) -> list[GraphNode]:
-        sql = "SELECT * FROM graph_nodes WHERE repo_id=? AND (qualified_name=? OR qualified_name LIKE ?)"
-        params: list[Any] = [repo_id, suffix, f"%.{suffix}"]
+        # GLOB, not LIKE: LIKE is case-insensitive for ASCII, so every
+        # `Path(...)` call resolved to any function named `path` anywhere in
+        # the repo. Case-sensitive also matches the Neo4j store's ENDS WITH.
+        sql = "SELECT * FROM graph_nodes WHERE repo_id=? AND (qualified_name=? OR qualified_name GLOB ?)"
+        params: list[Any] = [repo_id, suffix, "*." + _glob_escape(suffix)]
         if kinds:
             sql += f" AND kind IN ({','.join('?' * len(kinds))})"
             params += kinds

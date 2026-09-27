@@ -193,14 +193,22 @@ class ClaimExtractor:
     @staticmethod
     def _sources(submission: ClaimSubmission,
                  documents: list[ExtractedDocument]) -> list[tuple[ExtractedDocument | None, str]]:
-        """Documents plus the covering note, as (document, text) pairs.
+        """Text-bearing documents as (document, text) pairs; the covering note
+        only as a fallback.
 
-        The email body is a source in its own right even when it produced no
-        attachment — for a large share of real submissions it is the only place
-        the incident is described at all.
+        Contract section 6 is one extraction call per *document*. The covering
+        note (subject + body) is read only when no document carries any text —
+        a body-only submission, or one whose attachments are all photos — where
+        it is the only place the incident is described at all. When documents
+        do exist the note is redundant or near-redundant: email intake keeps
+        the message itself as `message.eml`, so extracting the body as well
+        paid a second model call per claim to read the same sentences twice and
+        doubled their weight in the merge.
         """
         sources: list[tuple[ExtractedDocument | None, str]] = [
             (doc, doc.full_text) for doc in documents if doc.full_text.strip()]
+        if sources:
+            return sources
         note = "\n".join(part for part in (submission.subject, submission.body) if part).strip()
         if note:
             sources.append((None, note))

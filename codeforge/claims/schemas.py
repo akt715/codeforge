@@ -26,7 +26,23 @@ from pydantic import Field as PydField
 T = TypeVar("T")
 
 
-class ClaimStatus(str, Enum):
+class _ValueEnum(str, Enum):
+    """A `str` enum that renders as its value everywhere.
+
+    Python 3.11 changed `format()` for mixed-in enums: `f"{ReviewLevel.AUTO}"`
+    is `"auto"` on 3.10 but `"ReviewLevel.AUTO"` on 3.11+. Queue names, log
+    lines and exception details in this module are built with f-strings, so on
+    a modern interpreter they silently leaked the class name (a queue called
+    `commercial-property-ReviewLevel.AUTO` routes nowhere). Pinning `__str__`
+    and `__format__` to `str`'s own implementations is exactly what 3.11's
+    `StrEnum` does, and keeps the behaviour identical on 3.10.
+    """
+
+    __str__ = str.__str__
+    __format__ = str.__format__
+
+
+class ClaimStatus(_ValueEnum):
     RECEIVED = "received"
     PROCESSING = "processing"
     NEEDS_REVIEW = "needs_review"
@@ -37,40 +53,40 @@ class ClaimStatus(str, Enum):
     COMPLETED = "completed"
 
 
-class Severity(str, Enum):
+class Severity(_ValueEnum):
     LOW = "low"
     MEDIUM = "medium"
     HIGH = "high"
     CRITICAL = "critical"
 
 
-class Urgency(str, Enum):
+class Urgency(_ValueEnum):
     ROUTINE = "routine"
     EXPEDITED = "expedited"
     URGENT = "urgent"
 
 
-class Complexity(str, Enum):
+class Complexity(_ValueEnum):
     SIMPLE = "simple"
     MODERATE = "moderate"
     COMPLEX = "complex"
 
 
-class ReviewLevel(str, Enum):
+class ReviewLevel(_ValueEnum):
     AUTO = "auto"
     STANDARD = "standard"
     SENIOR = "senior"
     SPECIALIST = "specialist"
 
 
-class IssueSeverity(str, Enum):
+class IssueSeverity(_ValueEnum):
     INFO = "info"
     WARNING = "warning"
     ERROR = "error"
     BLOCKER = "blocker"
 
 
-class FieldMethod(str, Enum):
+class FieldMethod(_ValueEnum):
     OCR = "ocr"
     LLM = "llm"
     RULE = "rule"
@@ -79,7 +95,7 @@ class FieldMethod(str, Enum):
     DEFAULT = "default"
 
 
-class DocType(str, Enum):
+class DocType(_ValueEnum):
     ACORD_FORM = "acord_form"
     CLAIM_FORM = "claim_form"
     MEDICAL_REPORT = "medical_report"
@@ -93,7 +109,7 @@ class DocType(str, Enum):
     UNKNOWN = "unknown"
 
 
-class Channel(str, Enum):
+class Channel(_ValueEnum):
     EMAIL = "email"
     WEB_FORM = "web_form"
     REST_API = "rest_api"
@@ -102,7 +118,7 @@ class Channel(str, Enum):
     MANUAL = "manual"
 
 
-class GateKind(str, Enum):
+class GateKind(_ValueEnum):
     RECORD_CREATION = "record_creation"
     POLICY_OVERRIDE = "policy_override"
     ESCALATION = "escalation"

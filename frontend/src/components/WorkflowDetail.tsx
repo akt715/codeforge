@@ -1,5 +1,8 @@
 import { useEffect, useState } from "react";
-import { api, BusEvent, Workflow } from "../api";
+import { useLiveEvents, useLiveRefresh } from "../live";
+import { api, BusEvent, downloadJson, openHtml, Workflow, WorkflowDecision } from "../api";
+import { WorkflowBlastRadius } from "./BlastRadius";
+import { GateChecklist, JuryPanel } from "./Jury";
 import LiveDiff from "./LiveDiff";
 import { Icon, toast } from "./ui";
 
@@ -37,37 +40,58 @@ export default function WorkflowDetail({ workflowId, onRestarted }: {
   const [wf, setWf] = useState<Workflow | null>(null);
   const [activity, setActivity] = useState<BusEvent[]>([]);
   const [error, setError] = useState("");
+  // Approval note: recorded with the gate decision and signed into the
+  // evidence pack; required to override a jury that asked for changes.
+  const [note, setNote] = useState("");
+  const [gateBlocked, setGateBlocked] = useState(false);
+  useEffect(() => { setGateBlocked(false); }, [workflowId]);
 
-  useEffect(() => {
-    const load = () =>
-      api.get<Workflow>(`/api/workflows/${workflowId}`)
-        .then((w) => { setWf(w); setError(""); })
-        .catch((e) => setError(String(e)));
-    load();
-    const t = setInterval(load, 2000);
-    return () => clearInterval(t);
-  }, [workflowId]);
+  const terminal = wf != null && TERMINAL_STATES.includes(wf.state);
+  // Refetched when this workflow transitions (pushed), not on a 2 s timer.
+  useLiveRefresh(() => {
+    api.get<Workflow>(`/api/workflows/${workflowId}`)
+      .then((w) => { setWf(w); setError(""); })
+      .catch((e) => setError(String(e)));
+  }, { topics: ["workflow."], fallbackMs: 2000, safetyMs: 20000,
+       enabled: !terminal || wf?.id !== workflowId,
+       filter: (e) => e.workflow_id === workflowId && e.topic !== "workflow.progress" },
+     [workflowId]);
 
   // Live sub-step feed while an agent stage runs (plan/edit/validate/review/PR):
   // the state badge alone leaves minutes of silence during long stages.
+  // Seeded once from the ring buffer, then appended from the push stream.
   const working = wf != null && !TERMINAL_STATES.includes(wf.state)
     && !wf.state.startsWith("AWAITING");
-  useEffect(() => {
-    if (!working) { setActivity([]); return; }
-    const load = () =>
-      api.get<BusEvent[]>("/api/events?topic=workflow.progress&limit=200")
-        .then((evs) => setActivity(evs.filter((e) => e.workflow_id === workflowId)))
-        .catch(() => {});
-    load();
-    const t = setInterval(load, 1500);
-    return () => clearInterval(t);
+  useLiveRefresh(() => {
+    api.get<BusEvent[]>("/api/events?topic=workflow.progress&limit=200")
+      .then((evs) => setActivity(evs.filter((e) => e.workflow_id === workflowId)))
+      .catch(() => {});
+  }, { topics: [], fallbackMs: 1500, safetyMs: 60000, enabled: working,
+       filter: () => false }, [workflowId]);
+  useEffect(() => { if (!working) setActivity([]); }, [working]);
+  useLiveEvents(["workflow.progress"], (e) => {
+    if (working && e.workflow_id === workflowId) {
+      setActivity((cur) => cur.some((x) => x.id === e.id) ? cur
+        : [...cur, e].slice(-200));
+    }
   }, [working, workflowId]);
 
   if (error) return <div className="error-text">{error}</div>;
   if (!wf) return <div className="muted">Loading workflow…</div>;
 
   const action = (path: string, body?: unknown) =>
-    api.post(`/api/workflows/${wf.id}/${path}`, body).catch((e) => alert(e));
+    api.post(`/api/workflows/${wf.id}/${path}`, body)
+      .then(() => {
+        toast(path.startsWith("approve") ? "Approved" : "Done", "success");
+        if (path.startsWith("approve")) setNote("");
+      })
+      .catch((e) => toast(e, "error"));
+
+  const gateNote = (
+    <input className="gate-note" value={note} onChange={(e) => setNote(e.target.value)}
+      placeholder="Note for the record (optional — signed into the evidence pack)"
+      maxLength={1000} />
+  );
 
   return (
     <>
@@ -194,7 +218,8 @@ export default function WorkflowDetail({ workflowId, onRestarted }: {
           </div>
           {wf.state === "AWAITING_PLAN_APPROVAL" && (
             <div className="row" style={{ marginTop: 12 }}>
-              <button className="success" onClick={() => action("approve-plan")}>
+              {gateNote}
+              <button className="success" onClick={() => action("approve-plan", { note })}>
                 Approve plan — start implementation
               </button>
               <button className="danger" onClick={() => {
@@ -205,6 +230,8 @@ export default function WorkflowDetail({ workflowId, onRestarted }: {
           )}
         </div>
       )}
+
+      {wf.plan && !wf.diff_text && <WorkflowBlastRadius workflowId={wf.id} stage="plan" />}
 
       {["EDITING", "VALIDATING", "REVIEWING", "COMMITTING"].includes(wf.state) && (
         <LiveDiff workflowId={wf.id} state={wf.state} />
@@ -246,13 +273,25 @@ export default function WorkflowDetail({ workflowId, onRestarted }: {
         </div>
       )}
 
+      {wf.diff_text && <WorkflowBlastRadius workflowId={wf.id} stage="diff" />}
+      {wf.diff_text && <JuryPanel workflowId={wf.id}
+        live={wf.state === "AWAITING_DIFF_APPROVAL"} />}
+
       {wf.diff_text && (
         <div className="card">
           <h3 style={{ marginTop: 0 }}>Generated diff</h3>
           <Diff text={wf.diff_text} />
           {wf.state === "AWAITING_DIFF_APPROVAL" && (
+            <GateChecklist workflowId={wf.id} state={wf.state} note={note}
+              onBlocked={setGateBlocked} />
+          )}
+          {wf.state === "AWAITING_DIFF_APPROVAL" && (
             <div className="row" style={{ marginTop: 12 }}>
-              <button className="success" onClick={() => action("approve-diff")}>
+              {gateNote}
+              <button className="success" onClick={() => action("approve-diff", { note })}
+                disabled={gateBlocked}
+                title={gateBlocked ? "the gate policy has unmet requirements (listed above)"
+                  : undefined}>
                 Approve diff — commit changes
               </button>
               <button className="danger" onClick={() => {
@@ -276,9 +315,13 @@ export default function WorkflowDetail({ workflowId, onRestarted }: {
             <span className="k">Release notes</span><span>{wf.pr.content.release_notes}</span>
           </div>
           {wf.state === "AWAITING_PR_APPROVAL" && (
+            <GateChecklist workflowId={wf.id} state={wf.state} note={note} />
+          )}
+          {wf.state === "AWAITING_PR_APPROVAL" && (
             <div className="row" style={{ marginTop: 12 }}>
               <span>Would you like me to create the Pull Request?</span>
-              <button className="success" onClick={() => action("approve-pr")}>
+              {gateNote}
+              <button className="success" onClick={() => action("approve-pr", { note })}>
                 Yes — create PR
               </button>
               <button className="danger" onClick={() => {
@@ -300,6 +343,7 @@ export default function WorkflowDetail({ workflowId, onRestarted }: {
 
       <div className="card">
         <h3 style={{ marginTop: 0 }}>Execution timeline</h3>
+        <Decisions workflowId={wf.id} state={wf.state} />
         <div className="timeline">
           {wf.timeline.map((t, i) => (
             <div className="tl-item" key={i}>
@@ -311,5 +355,40 @@ export default function WorkflowDetail({ workflowId, onRestarted }: {
         </div>
       </div>
     </>
+  );
+}
+
+/* Who decided each gate — the human-oversight record an evidence pack signs.
+   Automated approvals (a flow's auto_approve) are labelled as such, never
+   passed off as a person. */
+function Decisions({ workflowId, state }: { workflowId: string; state: string }) {
+  const [rows, setRows] = useState<WorkflowDecision[]>([]);
+  useEffect(() => {
+    api.get<WorkflowDecision[]>(`/api/workflows/${workflowId}/decisions`)
+      .then(setRows).catch(() => {});
+  }, [workflowId, state]);
+  return (
+    <div className="decisions small">
+      {rows.map((d, i) => (
+        <span key={i} className={`badge ${d.decision === "approved" ? "green" : "red"}`}
+          title={d.note || undefined}>
+          <Icon name={d.role === "automation" ? "cpu" : "user-check"} size={11} />{" "}
+          {d.gate} {d.decision} by {d.actor}{d.role ? ` (${d.role})` : ""}
+        </span>
+      ))}
+      <span className="evidence-actions">
+        <button className="ghost small" title="Signed, tamper-evident record of this change: models, findings, approvals — verified by this server"
+          onClick={() => openHtml("GET", `/api/workflows/${workflowId}/evidence?format=html`)
+            .catch((e) => toast(e, "error"))}>
+          <Icon name="shield-check" size={12} /> Evidence pack</button>
+        <button className="ghost small" title="Download the signed pack (JSON) — verifiable offline"
+          onClick={() => api.get<{ payload: { issued: { ledger: { seq: number } } } }>(
+            `/api/workflows/${workflowId}/evidence`)
+            .then((p) => downloadJson(
+              `evidence-${workflowId}-${p.payload.issued.ledger.seq}.json`, p))
+            .catch((e) => toast(e, "error"))}>
+          <Icon name="download" size={12} /> JSON</button>
+      </span>
+    </div>
   );
 }

@@ -57,6 +57,50 @@ export interface Plan {
   confidence?: number;
 }
 
+/** Blast radius (subset of the fields the server returns). */
+export interface ImpactResult {
+  risk: { score: number; level: "low" | "medium" | "high"; reasons: string[] };
+  totals: { changed: number; direct: number; transitive: number; tests: number };
+  untested: string[];
+  suggested_reviewers: Array<{ name: string; commits: number }>;
+  dependents: Array<{ path: string; depth: number; via: string; is_test: boolean }>;
+  [key: string]: unknown;
+}
+
+export interface Jury {
+  id: string;
+  workflow_id: string;
+  status: "running" | "completed" | "failed";
+  stale?: boolean;
+  result: {
+    consensus?: "approve" | "request_changes" | "split" | "no_quorum";
+    unanimous?: boolean;
+    agreement?: number;
+    headline?: string;
+    vendors?: string[];
+    findings?: Array<{ file: string; line: number | null; severity: string; issue: string;
+      jurors: string[]; support: number; level: string; disputed: boolean }>;
+    [key: string]: unknown;
+  };
+}
+
+export interface EvidencePack {
+  payload: Record<string, unknown>;
+  signature: { alg: "Ed25519"; key_id: string; public_key: string; payload_sha256: string;
+    value: string; canonicalization: string };
+}
+
+export interface CanaryRun {
+  id: string;
+  repo_id: string;
+  status: "running" | "completed" | "failed" | "cancelled";
+  result?: { scoreboard?: Array<{ label: string; vendor: string; trust_score: number | null;
+    rating: string; catch: { k: number; n: number; rate: number | null };
+    false_alarm: { k: number; n: number; rate: number | null } }>;
+    [key: string]: unknown };
+  [key: string]: unknown;
+}
+
 export interface ClientOptions {
   baseUrl?: string;
   token?: string;
@@ -170,6 +214,50 @@ export class CodingAgentClient {
 
   reject(id: string, reason = ""): Promise<Workflow> {
     return this.req("POST", `/api/workflows/${id}/reject`, { reason });
+  }
+
+  // ---------------- trust layer ----------------------------------------
+
+  /** Blast radius of a change you are considering: file paths, or a unified diff. */
+  impact(repoId: string, change: { paths?: string[]; diff?: string; maxDepth?: number }):
+      Promise<ImpactResult> {
+    return this.req("POST", `/api/repos/${repoId}/impact`, {
+      paths: change.paths ?? [], diff: change.diff ?? "", max_depth: change.maxDepth ?? 4 });
+  }
+
+  /** Several models review the workflow's diff independently; resolves with the merged verdict. */
+  async conveneJury(id: string, jurors?: string, timeoutMs = 15 * 60 * 1000): Promise<Jury> {
+    let jury = await this.req<Jury>("POST", `/api/workflows/${id}/jury`, { jurors: jurors ?? null });
+    const deadline = Date.now() + timeoutMs;
+    while (jury.status === "running" && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 1000));
+      jury = (await this.req<{ jury: Jury }>("GET", `/api/workflows/${id}/jury`)).jury;
+    }
+    return jury;
+  }
+
+  /** The workflow's signed (Ed25519), hash-chained evidence pack. */
+  evidence(id: string): Promise<EvidencePack> {
+    return this.req("GET", `/api/workflows/${id}/evidence`);
+  }
+
+  verifyEvidence(pack: EvidencePack): Promise<{ valid: boolean; checks: Array<{
+      name: string; ok: boolean; detail: string; critical: boolean }> }> {
+    return this.req("POST", "/api/evidence/verify", pack);
+  }
+
+  /** Plant known bugs in the repository's own code and score each juror on catching them. */
+  async runCanary(repoId: string, opts: { canaries?: number; controls?: number;
+      jurors?: string; seed?: number } = {}, timeoutMs = 60 * 60 * 1000): Promise<CanaryRun> {
+    let run = await this.req<CanaryRun>("POST", "/api/trust/canary", {
+      repo_id: repoId, canaries: opts.canaries ?? 8, controls: opts.controls ?? 4,
+      jurors: opts.jurors ?? null, seed: opts.seed ?? null });
+    const deadline = Date.now() + timeoutMs;
+    while (run.status === "running" && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 2000));
+      run = await this.req<CanaryRun>("GET", `/api/trust/canary/${run.id}`);
+    }
+    return run;
   }
 
   /** Poll until the workflow reaches one of the given states. */

@@ -61,6 +61,8 @@ class WF:
 
     TERMINAL = {COMPLETED, REJECTED, FAILED, CANCELLED}
     AWAITING = {AWAITING_PLAN_APPROVAL, AWAITING_DIFF_APPROVAL, AWAITING_PR_APPROVAL}
+    GATE_OF = {AWAITING_PLAN_APPROVAL: "plan", AWAITING_DIFF_APPROVAL: "diff",
+               AWAITING_PR_APPROVAL: "pr"}
 
 
 class WorkflowCancelled(Exception):
@@ -71,8 +73,23 @@ class WorkflowEngine:
     def __init__(self, db: Database, retriever: Retriever, planner: Planner,
                  generator: CodeGenerator, validator: Validator, reviewer: Reviewer,
                  pr_manager: PRManager, executor: ExecutionEngine, bus: EventBus,
-                 get_repo, context_aggregator: ContextAggregator, max_retries: int = 2):
+                 get_repo, context_aggregator: ContextAggregator, max_retries: int = 2,
+                 impact=None):
         self.db = db
+        # Blast-radius analyzer (codeforge.trust.impact). Optional: when set,
+        # every gate records what the change can reach, and the reviewer is
+        # told who calls the code it is judging.
+        self.impact_analyzer = impact
+        # Optional gate policy (codeforge.trust.gates): called before any gate
+        # decision is recorded; raises GatePolicyError to refuse an approval.
+        self.gate_guard = None
+        # Optional: wf_id -> markdown trust report for the PR description
+        # (blast radius, jury, approvals, evidence hashes). Never blocks a PR.
+        self.trust_report = None
+        # wf_id -> retrieved context, handed from the retrieve step to the plan
+        # step. Keyed per workflow: a single shared slot let two concurrent
+        # workflows with the same goal plan against each other's context.
+        self._ctx_cache: dict[str, object] = {}
         self.retriever = retriever
         self.context_aggregator = context_aggregator
         self.planner = planner
@@ -132,29 +149,151 @@ class WorkflowEngine:
         rows = self.db.query(sql + " ORDER BY created_at DESC LIMIT ?", (*params, limit))
         return [self.get(r["id"]) for r in rows]
 
-    def approve_plan(self, wf_id: str) -> dict:
-        return self._approve(wf_id, WF.AWAITING_PLAN_APPROVAL, WF.EDITING)
+    #: Columns a list row needs. Deliberately excludes the heavy ones —
+    #: `diff_text` alone averaged 2 KB per workflow and up to megabytes.
+    SUMMARY_COLUMNS = ("id", "repo_id", "goal", "state", "branch", "error",
+                       "attempts", "created_at", "updated_at")
 
-    def approve_diff(self, wf_id: str) -> dict:
-        return self._approve(wf_id, WF.AWAITING_DIFF_APPROVAL, WF.COMMITTING)
+    def list_summaries(self, repo_id: str | None = None, limit: int = 50,
+                       states: tuple[str, ...] | None = None) -> list[dict]:
+        """One query, no JSON decoding, no per-row timeline/context reads.
 
-    def approve_pr(self, wf_id: str) -> dict:
-        return self._approve(wf_id, WF.AWAITING_PR_APPROVAL, WF.CREATING_PR)
+        `list()` materialises every workflow in full (plan, diff, review,
+        timeline, context) — right for an export, wrong for anything polled.
+        The Inbox badge, the attention feed and the studio's workflow list only
+        ever render id/goal/state, so they read this instead.
+        """
+        where, params = [], []
+        if repo_id:
+            where.append("repo_id=?")
+            params.append(repo_id)
+        if states:
+            where.append(f"state IN ({','.join('?' * len(states))})")
+            params.extend(states)
+        sql = f"SELECT {', '.join(self.SUMMARY_COLUMNS)} FROM workflows"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        rows = self.db.query(sql + " ORDER BY created_at DESC LIMIT ?", (*params, limit))
+        return [dict(r) for r in rows]
 
-    def reject(self, wf_id: str, reason: str = "") -> dict:
+    def approve_plan(self, wf_id: str, actor: str = "user", role: str = "",
+                     note: str = "") -> dict:
+        return self._approve(wf_id, WF.AWAITING_PLAN_APPROVAL, WF.EDITING, actor, role, note)
+
+    def approve_diff(self, wf_id: str, actor: str = "user", role: str = "",
+                     note: str = "") -> dict:
+        return self._approve(wf_id, WF.AWAITING_DIFF_APPROVAL, WF.COMMITTING, actor, role,
+                             note)
+
+    def approve_pr(self, wf_id: str, actor: str = "user", role: str = "",
+                   note: str = "") -> dict:
+        return self._approve(wf_id, WF.AWAITING_PR_APPROVAL, WF.CREATING_PR, actor, role, note)
+
+    def reject(self, wf_id: str, reason: str = "", actor: str = "user",
+               role: str = "") -> dict:
         wf = self.get(wf_id)
         if wf["state"] in WF.TERMINAL:
             return wf
-        self._set_state(wf_id, wf["state"], WF.REJECTED, f"rejected: {reason[:300]}")
+        self._record_decision(wf_id, WF.GATE_OF.get(wf["state"], wf["state"].lower()),
+                              "rejected", actor, role, reason)
+        self._set_state(wf_id, wf["state"], WF.REJECTED,
+                        f"rejected by {actor}: {reason[:300]}")
         self.executor.cleanup(wf_id)
         return self.get(wf_id)
 
-    def cancel(self, wf_id: str) -> dict:
+    def cancel(self, wf_id: str, actor: str = "user", role: str = "") -> dict:
         wf = self.get(wf_id)
         if wf["state"] not in WF.TERMINAL:
-            self._set_state(wf_id, wf["state"], WF.CANCELLED, "cancelled by user")
+            self._record_decision(wf_id, WF.GATE_OF.get(wf["state"], wf["state"].lower()),
+                                  "cancelled", actor, role, "")
+            self._set_state(wf_id, wf["state"], WF.CANCELLED, f"cancelled by {actor}")
             self.executor.cleanup(wf_id)
         return self.get(wf_id)
+
+    def decisions(self, wf_id: str) -> list[dict]:
+        """Every human decision on this workflow's gates, oldest first."""
+        return [dict(r) for r in self.db.query(
+            "SELECT gate, decision, actor, role, note, ts FROM workflow_decisions "
+            "WHERE workflow_id=? ORDER BY id", (wf_id,))]
+
+    def _record_decision(self, wf_id: str, gate: str, decision: str, actor: str,
+                         role: str, note: str) -> None:
+        self.db.execute(
+            "INSERT INTO workflow_decisions (workflow_id, gate, decision, actor, role, "
+            "note, ts) VALUES (?,?,?,?,?,?,?)",
+            (wf_id, gate, decision, actor or "user", role or "", (note or "")[:1000],
+             time.time()))
+
+    # ------------- model provenance ------------------------------------------
+    def models(self, wf_id: str) -> list[dict]:
+        """Which provider/model produced each step's output, in order. The
+        platform model can be switched at runtime, so "the current setting" is
+        not an answer to "which model wrote this code" — this is."""
+        return [json.loads(r["content"]) for r in self.db.query(
+            "SELECT content FROM agent_memory WHERE kind=? ORDER BY id", (f"models:{wf_id}",))]
+
+    def _record_model(self, wf: dict, step: str, llm) -> None:
+        try:
+            provider = str(getattr(llm, "name", "") or "")
+            model = str(getattr(llm, "model", "") or "")
+        except Exception:                                   # noqa: BLE001
+            provider, model = "", ""
+        self.db.execute("INSERT INTO agent_memory (repo_id, kind, content, created_at) "
+                        "VALUES (?,?,?,?)", (wf["repo_id"], f"models:{wf['id']}",
+                                             json.dumps({"step": step, "provider": provider,
+                                                         "model": model, "ts": time.time()}),
+                                             time.time()))
+
+    # ------------- blast radius ---------------------------------------------
+    def impact(self, wf_id: str, refresh: bool = False) -> dict:
+        """Blast radius recorded at each gate: `plan` (the files the plan
+        names) and `diff` (the change actually produced). Computed on demand
+        for a stage that has not recorded one yet (older workflows)."""
+        wf = self.get(wf_id)
+        out: dict = {"workflow_id": wf_id, "plan": None, "diff": None,
+                     "available": self.impact_analyzer is not None}
+        for stage in ("plan", "diff"):
+            row = self.db.query_one(
+                "SELECT content FROM agent_memory WHERE kind=? ORDER BY id DESC LIMIT 1",
+                (f"impact:{stage}:{wf_id}",))
+            if row and not refresh:
+                out[stage] = json.loads(row["content"])
+        if self.impact_analyzer is None:
+            return out
+        if out["plan"] is None and wf.get("plan"):
+            out["plan"] = self._record_impact(wf, "plan")
+        if out["diff"] is None and wf.get("diff_text"):
+            out["diff"] = self._record_impact(wf, "diff")
+        return out
+
+    def _record_impact(self, wf: dict, stage: str, diff: str = "") -> dict | None:
+        """Compute + persist one stage's blast radius. Never raises: impact is
+        advice for the human, and a graph hiccup must not fail the workflow."""
+        if self.impact_analyzer is None:
+            return None
+        try:
+            if stage == "diff":
+                result = self.impact_analyzer.for_diff(wf["repo_id"], diff or wf.get("diff_text") or "")
+            else:
+                paths = [f.get("path", "") for f in (wf.get("plan") or {}).get(
+                    "files_to_change", []) if f.get("path")]
+                result = self.impact_analyzer.for_paths(wf["repo_id"], paths)
+        except Exception:                                   # noqa: BLE001
+            log.warning("impact analysis failed for workflow %s (%s)", wf["id"], stage,
+                        exc_info=True)
+            return None
+        now = time.time()
+        self.db.execute("INSERT INTO agent_memory (repo_id, kind, content, created_at) "
+                        "VALUES (?,?,?,?)", (wf["repo_id"], f"impact:{stage}:{wf['id']}",
+                                             json.dumps(result), now))
+        # A few bytes beside the full result (tens of KB): what dashboards
+        # aggregate over hundreds of workflows without parsing every graph walk.
+        self.db.execute("INSERT INTO agent_memory (repo_id, kind, content, created_at) "
+                        "VALUES (?,?,?,?)", (wf["repo_id"], f"risk:{stage}:{wf['id']}",
+                                             json.dumps({"score": result["risk"]["score"],
+                                                         "level": result["risk"]["level"]}),
+                                             now))
+        return result
 
     def retry_pr(self, wf_id: str) -> dict:
         """Retry only the push/PR step after a FAILED workflow that had
@@ -225,11 +364,15 @@ class WorkflowEngine:
             threading.Thread(target=self._advance_safe, args=(row["id"],), daemon=True).start()
 
     # ------------- state machine ------------------------------------------
-    def _approve(self, wf_id: str, expected: str, next_state: str) -> dict:
+    def _approve(self, wf_id: str, expected: str, next_state: str, actor: str = "user",
+                 role: str = "", note: str = "") -> dict:
         wf = self.get(wf_id)
         if wf["state"] != expected:
             raise ValueError(f"workflow is in {wf['state']}, not {expected}")
-        self._set_state(wf_id, expected, next_state, "approved by user")
+        if self.gate_guard is not None:
+            self.gate_guard(wf_id, WF.GATE_OF[expected], actor or "user", role, note)
+        self._record_decision(wf_id, WF.GATE_OF[expected], "approved", actor, role, note)
+        self._set_state(wf_id, expected, next_state, f"approved by {actor or 'user'}")
         threading.Thread(target=self._advance_safe, args=(wf_id,), daemon=True).start()
         return self.get(wf_id)
 
@@ -304,13 +447,13 @@ class WorkflowEngine:
                          json.dumps({"files": ctx.file_list(),
                                      "sources_consulted": ctx.sources_consulted,
                                      "confidence": ctx.confidence}), time.time()))
+        self._ctx_cache[wf["id"]] = ctx
         self._set_state(wf["id"], WF.RETRIEVING, WF.PLANNING,
                         f"retrieved {len(ctx.snippets)} snippets from {len(ctx.file_list())} files "
                         f"across {len(ctx.sources_consulted)} source(s), confidence={ctx.confidence}")
-        self._ctx_cache = ctx
 
     def _do_plan(self, wf: dict) -> None:
-        ctx = getattr(self, "_ctx_cache", None)
+        ctx = self._ctx_cache.pop(wf["id"], None)
         if ctx is None or ctx.query != wf["goal"]:
             repo = self.get_repo(wf["repo_id"])
             self.retriever.set_repo_root(wf["repo_id"], repo["local_path"])
@@ -323,6 +466,7 @@ class WorkflowEngine:
             wf["goal"], ctx, ticket_text=ticket["content"] if ticket else ""))
         self.db.execute("UPDATE workflows SET plan_json=?, updated_at=? WHERE id=?",
                         (json.dumps(plan), time.time(), wf["id"]))
+        self._record_model(wf, "plan", self.planner.llm)
         if not plan.get("files_to_change"):
             # The planner declining to name any file is a planning failure, not
             # something to march through EDITING/VALIDATING with a no-op plan
@@ -331,6 +475,12 @@ class WorkflowEngine:
             raise RuntimeError(
                 "planner produced no file changes: "
                 f"{plan.get('summary', 'no reason given')[:500]}")
+        # What the plan can reach, recorded before the gate opens so the
+        # approver sees it with the plan (and the evidence pack can sign it).
+        impact = self._record_impact({**wf, "plan": plan}, "plan")
+        if impact:
+            self._progress(wf["id"], f"blast radius: risk {impact['risk']['score']}/100 "
+                                     f"({impact['risk']['level']})")
         self._set_state(wf["id"], WF.PLANNING, WF.AWAITING_PLAN_APPROVAL,
                         f"plan ready: {len(plan.get('files_to_change', []))} file(s), "
                         f"complexity={plan.get('estimated_complexity')}, "
@@ -380,6 +530,7 @@ class WorkflowEngine:
                                             on_file=on_file)
         if self._is_terminal(wf["id"]):
             raise WorkflowCancelled("editing aborted (workflow is terminal)")
+        self._record_model(wf, "edit", self.generator.llm)
         failures = [r for r in results if not r.get("ok")]
         if failures and len(failures) == len(results):
             raise RuntimeError(f"all file generations failed: {failures[:3]}")
@@ -404,11 +555,17 @@ class WorkflowEngine:
         diff = self.executor.diff(wf["id"])
         if not diff.strip():
             raise RuntimeError("no changes were produced by the generator")
+        impact = self._record_impact(wf, "diff", diff=diff)
+        impact_text = ""
+        if impact:
+            from codeforge.trust.impact import render_impact
+            impact_text = render_impact(impact)
         self._progress(wf["id"], f"reviewing the diff ({len(diff.splitlines())} lines)…")
         review = self._with_retry(wf, "review", lambda: self.reviewer.review(
-            wf["plan"], diff, wf["validation"] or {}))
+            wf["plan"], diff, wf["validation"] or {}, impact=impact_text))
         self.db.execute("UPDATE workflows SET review_json=?, diff_text=?, updated_at=? WHERE id=?",
                         (json.dumps(review), diff, time.time(), wf["id"]))
+        self._record_model(wf, "review", self.reviewer.llm)
         self._set_state(wf["id"], WF.REVIEWING, WF.AWAITING_DIFF_APPROVAL,
                         f"review: {review.get('verdict')} (score {review.get('score')})")
         self.bus.publish("workflow.awaiting_approval", workflow_id=wf["id"], gate="diff")
@@ -424,6 +581,7 @@ class WorkflowEngine:
             wf["plan"] or {}, wf["diff_text"] or "", wf["validation"] or {}))
         self.db.execute("UPDATE workflows SET pr_json=?, updated_at=? WHERE id=?",
                         (json.dumps({"content": pr_content}), time.time(), wf["id"]))
+        self._record_model(wf, "draft_pr", self.pr_manager.llm)
         self._set_state(wf["id"], WF.DRAFTING_PR, WF.AWAITING_PR_APPROVAL,
                         "PR drafted — awaiting approval: 'Would you like me to create the Pull Request?'")
         self.bus.publish("workflow.awaiting_approval", workflow_id=wf["id"], gate="pr")
@@ -458,6 +616,11 @@ class WorkflowEngine:
                                 f"no write access to upstream — using fork {fork['slug']}")
             self.executor.push(wf["id"], push_url, wf["branch"],
                                token=gp.token if gp else "")
+            if self.trust_report is not None:
+                try:
+                    content = {**content, "trust_report": self.trust_report(wf["id"])}
+                except Exception:                           # noqa: BLE001
+                    log.warning("trust report unavailable for %s", wf["id"], exc_info=True)
             created = self._with_retry(wf, "create_pr", lambda: self.pr_manager.create(
                 repo["url"], head, repo["default_branch"], content))
         else:
@@ -474,14 +637,25 @@ class WorkflowEngine:
     # ------------- persistence helpers ------------------------------------
     def _set_state(self, wf_id: str, from_state: str | None, to_state: str, detail: str = "") -> None:
         # A step finishing after a cancel/reject must not resurrect the workflow.
-        cur = self.db.query_one("SELECT state FROM workflows WHERE id=?", (wf_id,))
-        if cur and cur["state"] in WF.TERMINAL and to_state not in WF.TERMINAL:
-            return
-        self.db.execute("UPDATE workflows SET state=?, updated_at=? WHERE id=?",
-                        (to_state, time.time(), wf_id))
+        # The guard is part of the UPDATE itself: a separate SELECT-then-UPDATE
+        # let a cancel land between the two, and the step's write then
+        # overwrote CANCELLED with RETRIEVING — the workflow ran on after the
+        # user stopped it.
+        if to_state in WF.TERMINAL:
+            self.db.execute("UPDATE workflows SET state=?, updated_at=? WHERE id=?",
+                            (to_state, time.time(), wf_id))
+        else:
+            terminal = tuple(WF.TERMINAL)
+            cur = self.db.execute(
+                "UPDATE workflows SET state=?, updated_at=? WHERE id=? "
+                f"AND state NOT IN ({','.join('?' * len(terminal))})",
+                (to_state, time.time(), wf_id, *terminal))
+            if cur.rowcount == 0:
+                return
         if to_state in WF.TERMINAL:
             with self._live_lock:
                 self._live.pop(wf_id, None)
+            self._ctx_cache.pop(wf_id, None)
         self._event(wf_id, from_state, to_state, detail)
         log.info("workflow %s: %s → %s (%s)", wf_id, from_state, to_state, detail,
                  extra={"workflow_id": wf_id})

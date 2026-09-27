@@ -218,6 +218,11 @@ class Container:
             on_repo_registered=lambda repo: self.retriever.set_repo_root(
                 repo["id"], repo["local_path"]))
 
+        # Blast radius over the code graph (trust layer). Built before the
+        # workflow engine so every gate can record what a change reaches.
+        from codeforge.trust.impact import ImpactAnalyzer
+        self.impact = ImpactAnalyzer(self.graph, self.pipeline.get_repo, bus=self.bus)
+
         self.workflows = WorkflowEngine(
             db=self.db,
             retriever=self.retriever,
@@ -232,7 +237,37 @@ class Container:
             get_repo=self.pipeline.get_repo,
             context_aggregator=self.context_aggregator,
             max_retries=self.settings.max_generation_retries,
+            impact=self.impact,
         )
+        # Trust layer, part 2: the same diff judged by several models. Getters,
+        # not references — both the settings (juror list) and the platform LLM
+        # are replaced wholesale on a runtime reconfigure.
+        from codeforge.trust.jury import JuryService
+        self.jury = JuryService(self.db, self.workflows, self.workflows.reviewer, self.bus,
+                                get_settings=lambda: self.settings,
+                                get_llm=lambda: self.llm, usage=self.usage)
+        # Part 3: signed, hash-chained evidence of each change — issued
+        # automatically when a workflow ends, verifiable offline.
+        from codeforge import __version__
+        from codeforge.trust.evidence import EvidenceService, EvidenceSigner
+        self.evidence = EvidenceService(
+            self.db, self.workflows, self.pipeline.get_repo,
+            EvidenceSigner(self.settings.data_dir), bus=self.bus, jury=self.jury,
+            get_brand=lambda: self.settings.brand_name, version=__version__)
+        # Part 4: how good is each reviewer model on THIS codebase? Known bugs
+        # planted in the repo's own functions, scored per model.
+        from codeforge.trust.canary import CanaryService
+        self.canary = CanaryService(self.db, self.graph, self.pipeline.get_repo,
+                                    self.workflows.reviewer, self.jury, self.bus)
+        # Gates that scale with risk: off until an admin turns the policy on.
+        from codeforge.trust.gates import GateGuard
+        self.gates = GateGuard(self.storage.store("auth"), self.workflows, self.jury,
+                               bus=self.bus)
+        self.workflows.gate_guard = self.gates.check
+        # Every PR CodeForge opens carries its own trust report.
+        from codeforge.trust.evidence import trust_report_markdown
+        self.workflows.trust_report = lambda wf_id: trust_report_markdown(
+            self.evidence.issue(wf_id, reason="pull request opened"))
         self.prompts = PromptLibrary(self.storage.store("prompts"), llm=self.llm)
         # Propose-then-approve records for chat-authored actions (workflow
         # drafts today; connector-write approvals later). Generic store, its
@@ -789,6 +824,32 @@ class Container:
         return {"restart_required": False, "reindex_required": False,
                 "saved": [k for k in persist if k not in SECRET_FIELDS],
                 "retrieval": self.knowledge.describe_retrieval()}
+
+    def reconfigure_trust(self, **changes) -> dict:
+        """Apply trust-layer settings (the review jury) and persist them.
+
+        The juror list is validated before anything is saved: an unknown
+        provider is a typo the user should hear about now, not a juror that
+        silently never sits. Whether each juror's *credentials* work is a
+        separate, softer question — `jury.check()` answers it.
+        """
+        allowed = {"jury_jurors", "jury_auto"}
+        changes = {k: v for k, v in changes.items() if k in allowed and v is not None}
+        if not changes:
+            raise ValueError("no trust settings provided")
+        if "jury_jurors" in changes:
+            from codeforge.trust.jury import known_llm_providers, parse_jurors
+            text = str(changes["jury_jurors"]).strip()
+            _, errors = parse_jurors(text, known_llm_providers())
+            if errors:
+                raise ValueError("; ".join(errors))
+            changes["jury_jurors"] = text
+        if "jury_auto" in changes:
+            changes["jury_auto"] = bool(changes["jury_auto"])
+        self.settings = self.settings.model_copy(update=changes)
+        self._rebind_settings()
+        save_overrides(self.settings.data_dir, changes)
+        return self.jury.check()
 
     def reconfigure_retrieval(self, **changes) -> dict:
         """Apply retrieval/chunking tuning at runtime and persist it.

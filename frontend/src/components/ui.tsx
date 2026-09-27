@@ -57,6 +57,16 @@ const ICON_PATHS: Record<string, ReactNode> = {
   sliders: <path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6" />,
   loader: <path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83" />,
   pin: <path d="M12 17v5M9 3h6l1 7 3 2v2H5v-2l3-2 1-7z" />,
+  shield: <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />,
+  "shield-check": <><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" /><path d="M9 12l2 2 4-4" /></>,
+  target: <><circle cx="12" cy="12" r="10" /><circle cx="12" cy="12" r="6" /><circle cx="12" cy="12" r="2" /></>,
+  scale: <><path d="M12 3v18M5 21h14M3 7h18" /><path d="M6 7l-3 7a3 3 0 0 0 6 0L6 7zM18 7l-3 7a3 3 0 0 0 6 0l-3-7z" /></>,
+  activity: <path d="M22 12h-4l-3 9L9 3l-3 9H2" />,
+  lock: <><rect x="3" y="11" width="18" height="11" rx="2" /><path d="M7 11V7a5 5 0 0 1 10 0v4" /></>,
+  award: <><circle cx="12" cy="8" r="7" /><path d="M8.21 13.89L7 23l5-3 5 3-1.21-9.12" /></>,
+  bug: <><rect x="8" y="6" width="8" height="14" rx="4" /><path d="M19 7l-3 2M5 7l3 2M19 19l-3-2M5 19l3-2M20 13h-4M4 13h4M10 4l1 2M14 4l-1 2" /></>,
+  download: <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3" />,
+  radar: <><circle cx="12" cy="12" r="10" /><circle cx="12" cy="12" r="5" /><path d="M12 12l7-7" /></>,
 };
 
 export function Icon({ name, size = 15, className = "", spin = false }: {
@@ -142,8 +152,34 @@ export interface PaletteAction {
   run: () => void;
 }
 
-export function CommandPalette({ actions, onClose }: {
-  actions: PaletteAction[]; onClose: () => void;
+/* ⌘K has two owners: the global palette (App) and any page that binds the
+   shortcut for itself (the flow designer's node palette). A page claims it
+   for as long as it is mounted; the global handler stands down meanwhile. */
+let cmdKClaims = 0;
+export const cmdKClaimed = () => cmdKClaims > 0;
+export function useClaimCmdK() {
+  useEffect(() => {
+    cmdKClaims += 1;
+    return () => { cmdKClaims -= 1; };
+  }, []);
+}
+
+/* Word-prefix scoring: "wf st" matches "Workflow Studio"; an exact substring
+   ranks above scattered word starts; section names match too, weakly. */
+function paletteScore(a: PaletteAction, q: string): number {
+  if (!q) return 1;
+  const title = a.title.toLowerCase();
+  if (title.startsWith(q)) return 100;
+  if (title.includes(q)) return 60;
+  const words = title.split(/[^a-z0-9]+/).filter(Boolean);
+  const terms = q.split(/\s+/).filter(Boolean);
+  if (terms.every((t) => words.some((w) => w.startsWith(t)))) return 40;
+  if ((a.section ?? "").toLowerCase().includes(q)) return 10;
+  return 0;
+}
+
+export function CommandPalette({ actions, onClose, placeholder }: {
+  actions: PaletteAction[]; onClose: () => void; placeholder?: string;
 }) {
   const [query, setQuery] = useState("");
   const [cursor, setCursor] = useState(0);
@@ -151,8 +187,10 @@ export function CommandPalette({ actions, onClose }: {
   useEffect(() => inputRef.current?.focus(), []);
 
   const q = query.trim().toLowerCase();
-  const matches = actions.filter((a) =>
-    !q || a.title.toLowerCase().includes(q) || (a.section ?? "").toLowerCase().includes(q));
+  const matches = q
+    ? actions.map((a) => ({ a, s: paletteScore(a, q) })).filter((x) => x.s > 0)
+        .sort((x, y) => y.s - x.s).map((x) => x.a)
+    : actions;
   const active = Math.min(cursor, Math.max(0, matches.length - 1));
 
   const onKey = (e: React.KeyboardEvent) => {
@@ -168,23 +206,28 @@ export function CommandPalette({ actions, onClose }: {
       <div className="palette-modal">
         <div className="palette-input">
           <Icon name="search" />
-          <input ref={inputRef} value={query} placeholder="Type a command or node name…"
+          <input ref={inputRef} value={query}
+            placeholder={placeholder ?? "Type a command or node name…"}
             onChange={(e) => { setQuery(e.target.value); setCursor(0); }} onKeyDown={onKey} />
           <span className="kbd">esc</span>
         </div>
         <div className="palette-list">
           {matches.length === 0 && <div className="muted small" style={{ padding: 12 }}>No matches</div>}
           {matches.slice(0, 40).map((a, i) => {
-            const header = a.section && a.section !== lastSection ? a.section : "";
+            // Grouped headers only while browsing; ranked results interleave
+            // sections, so a match shows its section inline instead.
+            const header = !q && a.section && a.section !== lastSection ? a.section : "";
             lastSection = a.section ?? lastSection;
             return (
               <div key={a.id}>
                 {header && <div className="palette-section">{header}</div>}
                 <div className={`palette-row ${i === active ? "active" : ""}`}
+                  ref={i === active ? (el) => el?.scrollIntoView({ block: "nearest" }) : undefined}
                   onMouseEnter={() => setCursor(i)}
                   onClick={() => { onClose(); a.run(); }}>
                   <Icon name={a.icon ?? "chevron-right"} />
-                  <span style={{ flex: 1 }}>{a.title}</span>
+                  <span style={{ flex: 1, minWidth: 0 }} className="ellipsis">{a.title}</span>
+                  {q && a.section && <span className="muted small">{a.section}</span>}
                   {a.hint && <span className="kbd">{a.hint}</span>}
                 </div>
               </div>

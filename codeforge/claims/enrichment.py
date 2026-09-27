@@ -145,6 +145,17 @@ class EnrichmentServices:
     attempts: int = 3
     duplicate_window_days: int = 30
 
+    # The pipeline asks the bundle, not the systems behind it. Reaching through
+    # (`enrichment.policy.lookup_policy`) meant any bundle that was not shaped
+    # exactly like this dataclass — a facade over one CRM, a test double —
+    # failed with an AttributeError filed as UNKNOWN, losing the
+    # `EnrichmentError` code the contract says must survive to the exception row.
+    def lookup_policy(self, policy_number: str) -> dict | None:
+        return self.policy.lookup_policy(policy_number)
+
+    def lookup_customer(self, customer_id: str = "", email: str = "") -> dict | None:
+        return self.customer.lookup_customer(customer_id=customer_id, email=email)
+
 
 # --------------------------------------------------------------------------
 # seed data

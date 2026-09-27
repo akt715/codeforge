@@ -294,6 +294,15 @@ def cmd_share_revoke(args) -> int:
     return 0
 
 
+def cmd_evidence(args) -> int:
+    """`codeforge evidence verify PACK.json [--key BASE64]` — offline, no server."""
+    if args.evidence_command != "verify":
+        print("usage: codeforge evidence verify PACK.json [--key BASE64_PUBLIC_KEY]")
+        return 2
+    from codeforge.trust.evidence import _main
+    return _main(["verify", args.pack] + (["--key", args.key] if args.key else []))
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="codeforge", description="CodeForge — AI engineering platform")
@@ -370,6 +379,14 @@ def main(argv: list[str] | None = None) -> int:
     share_revoke.add_argument("share_id")
     share_revoke.add_argument("--data-dir", help="data directory")
 
+    evidence = sub.add_parser("evidence", help="work with signed evidence packs")
+    evidence_sub = evidence.add_subparsers(dest="evidence_command")
+    verify = evidence_sub.add_parser(
+        "verify", help="check a pack's hash and Ed25519 signature offline")
+    verify.add_argument("pack", help="evidence pack JSON file")
+    verify.add_argument("--key", help="base64 public key you expect it to be signed with "
+                                      "(from GET /api/evidence/public-key)")
+
     bridge = sub.add_parser(
         "bridge", help="run the bundled local bridge for the bridge/codex "
                        "providers (needs Node.js + a signed-in CLI)")
@@ -379,7 +396,8 @@ def main(argv: list[str] | None = None) -> int:
     command = args.command or "start"
     return {"start": cmd_start, "stop": cmd_stop, "status": cmd_status,
             "seed-demo": cmd_seed_demo, "seed-client": cmd_seed_client,
-            "share": cmd_share, "bridge": cmd_bridge}[command](args)
+            "share": cmd_share, "bridge": cmd_bridge,
+            "evidence": cmd_evidence}[command](args)
 
 
 if __name__ == "__main__":

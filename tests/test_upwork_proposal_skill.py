@@ -154,3 +154,70 @@ def test_example_sentence_lengths(label, source, proposal):
     assert longest <= 40, f"{label}: {longest}-word sentence exceeds the 40-word cap"
     median = statistics.median(lengths)
     assert median <= 15, f"{label}: median sentence is {median} words, want <= 15"
+
+
+# --- Step 1's truncation gate ------------------------------------------------
+#
+# The failure this guards: a job that arrives in an Upwork alert email carries
+# only the opening lines, cut at "... more". Drafted from as if it were whole,
+# the proposal sounds confident about a spec nobody has read -- the doc types,
+# the volumes and the hosting all live in the part that was cut.
+
+SKILL_TEXT = (SKILL_DIR / "SKILL.md").read_text()
+
+
+def _section(heading_prefix: str) -> str:
+    """The body of one '## <heading_prefix>...' section of SKILL.md."""
+    for block in re.split(r"^## ", SKILL_TEXT, flags=re.M):
+        if block.startswith(heading_prefix):
+            return block
+    raise AssertionError(f"no section starting {heading_prefix!r}")
+
+
+def test_step_one_names_the_cut_off_markers():
+    step1 = _section("Step 1")
+    for marker in ("... more", "… more", "Read more"):
+        assert marker in step1, f"Step 1 does not name the {marker!r} marker"
+
+
+def test_step_one_asks_for_the_rest_before_drafting():
+    step1 = _section("Step 1")
+    assert re.search(r"ask for the rest", step1, re.I), "Step 1 must ask for the full post"
+    assert re.search(r"only if the user says", step1, re.I), (
+        "drafting from a fragment must need the user's go-ahead"
+    )
+
+
+def test_step_one_forbids_inventing_what_the_cut_hid():
+    step1 = _section("Step 1")
+    assert re.search(r"never invent", step1, re.I)
+    for missing in ("document types", "volumes", "hosting", "deadline"):
+        assert missing in step1, f"Step 1 does not name {missing!r} as a thing the cut hides"
+
+
+def test_step_three_does_not_infer_concerns_from_a_fragment():
+    """A half-sentence is the most tempting place to imagine an implied concern."""
+    step3 = _section("Step 3")
+    assert "fragment" in step3.lower()
+    assert re.search(r"not an implied concern|do not read a\s+worry", step3, re.I)
+
+
+def test_word_floor_is_waived_only_for_a_cut_off_post():
+    rule = re.search(r"\*\*150-220 words\.\*\*(.*?)(?=\n- )", _section("Step 4"), re.S)
+    assert rule, "the 150-220 word rule moved; this test must follow it"
+    assert "cut off" in rule.group(1).lower(), (
+        "a fragment must be allowed to run short, and nothing else"
+    )
+
+
+def test_step_five_block_records_whether_the_post_was_whole():
+    step5 = _section("Step 5")
+    blocks = re.findall(r"```\n(.*?)```", step5, re.S)
+    assert blocks, "Step 5 must show the block it wants printed"
+    fields = [line.split(":")[0].strip() for line in blocks[0].strip().splitlines()]
+    assert fields[0] == "Post source", "the source of the post is the first thing to declare"
+    assert "Word count" in fields
+    assert "CUT OFF" in step5, "the block must be able to say the post was cut"
+    assert any(b.strip().startswith("Not in the post") for b in blocks[1:]), (
+        "a cut post needs a line listing what the missing text would have covered"
+    )

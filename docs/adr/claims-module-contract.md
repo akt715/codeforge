@@ -267,7 +267,10 @@ def extract(self, submission, documents: list[ExtractedDocument]) -> ClaimExtrac
 Multi-stage, in this order:
 
 1. **Per-document extraction** — one LLM call per document with `TASK:claims_extract` in
-   the system prompt, JSON-only response, parsed with `llm.complete_json`.
+   the system prompt, JSON-only response, parsed with `llm.complete_json`. The
+   submission's covering note (subject + body) is extracted only as a *fallback*, when no
+   document carries any text (a body-only submission, or photos only). Email intake keeps
+   the message itself as `message.eml`, so the body is never lost when documents exist.
 2. **Merge** — field-level reconciliation across documents. Highest confidence wins;
    ties broken by document priority (`acord_form` > `claim_form` > `police_report` >
    `invoice`/`repair_estimate` > `email` > `unknown`). Disagreement between two

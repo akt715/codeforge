@@ -880,7 +880,9 @@ class MockProvider(LLMProvider):
     """
 
     name = "mock"
-    known_models = ["mock"]
+    # "strict" is the reviewer persona that objects to everything (see
+    # _mock_strict_review) — lets a jury or canary disagree offline.
+    known_models = ["mock", "strict"]
 
     def __init__(self, settings=None):
         self.settings = settings
@@ -919,6 +921,9 @@ class MockProvider(LLMProvider):
                 current = current.split("\n", 1)[1] if "\n" in current else current
             return f"```\n{current.rstrip()}\n\n{marker}\n```"
         if "TASK:review" in system:
+            model = str(getattr(self.settings, "llm_model", "") or "").lower()
+            if "strict" in model:
+                return json.dumps(_mock_strict_review(user_text))
             return json.dumps({"verdict": "approve", "score": 9,
                                "findings": [], "summary": "Mock review: change is minimal and safe."})
         if "TASK:pr" in system:
@@ -962,6 +967,29 @@ class MockProvider(LLMProvider):
             return ("(mock) Based on the retrieved context, here is what I found:\n\n"
                     + user_text[:500])
         return "(mock response)"
+
+
+def _mock_strict_review(user_text: str) -> dict:
+    """The `mock:strict` reviewer persona: objects to every diff, pointing at
+    its first added line.
+
+    It exists so the trust layer can be demonstrated and tested offline with a
+    reviewer that *disagrees* — a jury of `mock` + `mock:strict` splits, and a
+    canary run scores `mock:strict` as what it is: a reviewer that catches a
+    planted bug only when it happens to sit on the first changed line, and
+    raises a false alarm on every clean change. Like the rest of the mock, it
+    reads nothing about the code's meaning.
+    """
+    from codeforge.trust.diffs import parse_diff
+    diff = user_text.split("```diff", 1)[1] if "```diff" in user_text else user_text
+    target = next((c for c in parse_diff(diff) if c.new_lines), None)
+    finding = {"severity": "medium", "category": "bug",
+               "file": target.path if target else "",
+               "line": min(target.new_lines) if target else None,
+               "issue": "(mock:strict) This change needs a closer look before merging.",
+               "suggestion": "Add a test that pins the behaviour of the changed lines."}
+    return {"verdict": "request_changes", "score": 4, "findings": [finding],
+            "summary": "Mock strict review: objects to every change (offline persona)."}
 
 
 # --------------------------------------------------------------------------

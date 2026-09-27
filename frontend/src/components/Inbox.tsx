@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { api, Attention, AttentionItem } from "../api";
 import { EmptyState, Icon, toast } from "./ui";
-import { StudioView } from "./Flows";
+import type { StudioView } from "./Flows";
+import { useLiveRefresh } from "../live";
 
 /* Inbox — everything competing for the operator's attention, from
    GET /api/attention: open approval gates (flow runs + coding workflows),
@@ -27,11 +28,9 @@ export default function Inbox({ onOpenStudio }: {
 
   const refresh = () =>
     api.get<Attention>("/api/attention").then(setData).catch(() => {});
-  useEffect(() => {
-    refresh();
-    const t = setInterval(refresh, 4000);
-    return () => clearInterval(t);
-  }, []);
+  // A gate lands here the moment it opens (pushed), not up to 4 s later.
+  useLiveRefresh(refresh, { topics: ["workflow.", "flow."], fallbackMs: 4000,
+    safetyMs: 30000, filter: (e) => e.topic !== "workflow.progress" });
 
   // flow_gate / flow_failed / flow_run open the run monitor; workflow items
   // open the code-change console.

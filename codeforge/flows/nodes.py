@@ -870,6 +870,8 @@ def _coding_workflow(config, ctx, svc, node_def):
     approve = {"AWAITING_PLAN_APPROVAL": svc.workflows.approve_plan,
                "AWAITING_DIFF_APPROVAL": svc.workflows.approve_diff,
                "AWAITING_PR_APPROVAL": svc.workflows.approve_pr}
+    from codeforge.trust.gates import GatePolicyError
+    escalated: set[str] = set()
     while time.time() < deadline:
         wf = svc.workflows.get(wf["id"])
         state = wf["state"]
@@ -878,7 +880,20 @@ def _coding_workflow(config, ctx, svc, node_def):
         if state in approve:
             if not auto:
                 break     # leave it gated — approve via this node in the run monitor
-            approve[state](wf["id"])
+            # Recorded as an automated decision, never as a person: evidence
+            # packs distinguish human oversight from a flow's auto-approval.
+            try:
+                approve[state](wf["id"], actor=f"flow-run:{run_id or 'unknown'}",
+                               role="automation", note="auto_approve")
+            except GatePolicyError as exc:
+                # High-risk change under the gate policy: automation may not
+                # pass this gate. Wait for a person to (the run keeps going
+                # once they do) instead of failing or skipping the gate.
+                if state not in escalated:
+                    escalated.add(state)
+                    svc.workflows.bus.publish(
+                        "workflow.progress", workflow_id=wf["id"],
+                        detail=f"waiting for a person: {exc}")
         time.sleep(0.2)
     else:
         # Re-read before reporting: the engine runs in its own threads, so the

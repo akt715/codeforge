@@ -2,6 +2,20 @@
 
 *Research date: 2026-07-16. Sources at the bottom — the landscape moves monthly; re-verify before big bets.*
 
+> **Status 2026-09-27 — Tier 1 shipped as the trust layer** (ADR 0012, Trust Center in the UI).
+> F1 **evidence packs**: Ed25519-signed, hash-chained ledger, issued automatically when a change
+> ends and when its PR opens; per-step model provenance; human vs automated approvals; offline
+> verification (`codeforge evidence verify`). F3 **cross-vendor jury**: findings clustered across
+> jurors with agreement levels, minority high-severity findings surfaced as *disputed*.
+> F4 **canary trust scorecards**: eleven realistic bug classes planted in the repo's own
+> functions inside behaviour-preserving refactors, plus clean controls; per-model catch rate,
+> false-alarm rate (Wilson intervals), balanced-accuracy trust score, blind spots per bug class.
+> New beyond the original list: **blast radius** at every gate (dependents, covering tests,
+> centrality, churn, owners, risk score with reasons), **risk-adaptive gates** (high-risk changes
+> need a jury, a senior second person, no auto-approval — the F10 idea applied to risk), and a
+> **trust report in every PR** CodeForge opens. Still open: F2 (coverage certificates — can reuse
+> the evidence signer), F5–F9.
+
 ## 1. Where the big three actually are (July 2026)
 
 Honest snapshot first — several things we might assume are unique are **no longer unique**:
@@ -64,6 +78,12 @@ Scheduled sweeps across every org repo → risk heatmap (security debt, stale de
 ## 4. Positioning one-liner
 
 > The big three sell you an agent. CodeForge is the **governance and delivery layer** that runs *any* of their models (and your local ones) inside human-gated pipelines, on your own hardware, and turns the output into evidence you can hand to a client or an auditor.
+
+Sharper, now that it is built:
+
+> Claude Code writes the change. CodeForge tells you **what it can break, whether other models
+> agree, how good your reviewer really is on your code** — and hands your auditor a signed record
+> of who approved it.
 
 ## Sources
 

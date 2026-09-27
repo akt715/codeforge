@@ -8,6 +8,13 @@ review → [approve diff] → commit → draft PR → [approve] → create PR**.
 explicit human approval; the agent never touches the indexed clone — all edits happen in an
 isolated per-workflow git workspace.
 
+Every gate comes with the evidence to decide it — the **trust layer**: the change's *blast
+radius* read off the code graph, a *cross-vendor review jury* that surfaces disagreement
+instead of averaging it away, a *reviewer canary* that measures how well each model catches
+bugs planted in **your** code, *risk-adaptive gates* that ask more of risky changes, and a
+*signed, hash-chained evidence pack* for every change that an auditor can verify offline.
+See [Trust layer](#trust-layer).
+
 ## Quick start
 
 ```bash
@@ -58,6 +65,13 @@ agent.sync_docs("confluence", scope="org")           # or "notion" — upserts b
 agent.retrieval_config()                             # what's actually running
 agent.reindex_knowledge("org")                       # after a chunker/model change
 
+# trust layer (see "Trust layer" below)
+agent.impact(repo["id"], ["src/payments/processor.py"])   # blast radius, no model call
+agent.convene_jury(wf["id"], jurors="anthropic:claude-sonnet-5, openai:gpt-4.1")
+pack = agent.evidence(wf["id"])                        # signed, ledgered evidence pack
+agent.verify_evidence(pack)["valid"]
+agent.run_canary(repo["id"], canaries=8, controls=4)  # score each reviewer on YOUR code
+
 # prompt library (versioned {{variable}} templates)
 p = agent.save_prompt("Explainer", "Explain {{topic}} to a new engineer.")
 agent.run_prompt(p["id"], {"topic": "the event bus"})  # render + live LLM test
@@ -66,6 +80,36 @@ agent.run_prompt(p["id"], {"topic": "the event bus"})  # render + live LLM test
 `CodingAgentClient` mirrors the same surface over HTTP, so switching from in-process to a
 remote CodeForge server is a one-line change. A TypeScript client with the same shape lives
 in [`sdk-ts/`](sdk-ts/).
+
+### Trust layer
+
+A coding agent is only as useful as the confidence of the person approving its work. The
+**Trust Center** (sidebar → Trust) and every code change's gate view answer the four
+questions a careful approver asks — and leave a record someone outside the room can check.
+Design and trade-offs: [ADR 0012](docs/adr/0012-trust-layer.md).
+
+| Question | Feature | How |
+|---|---|---|
+| What can this change break? | **Blast radius** | Reverse walk of the code graph from the changed files/functions: dependents by hop, covering tests, centrality, churn, owners, a 0–100 risk score *with its reasons*. Recorded at the plan and diff gates; given to the reviewer. Milliseconds, no model call. Try it before writing code: Trust → Blast radius. |
+| Would another model agree? | **Review jury** | The same diff reviewed by several models (`jury_jurors`, e.g. `anthropic:claude-sonnet-5, openai:gpt-4.1, ollama:qwen3-coder`). Findings merged with agreement levels; a serious finding only one juror raises is flagged **disputed**, never averaged away. |
+| Does the reviewer catch real bugs — in our code? | **Reviewer canary** | Plants realistic bugs (boundary off by one, inverted condition, deleted guard, swapped arguments, swallowed exception, missing `await`, …) in the repo's own functions, hidden inside behaviour-preserving refactors, plus clean controls. Each model gets a catch rate, a false-alarm rate (Wilson intervals) and a trust score. Nothing is written to the repo. |
+| Can we prove what happened? | **Evidence packs** | Request, plan, diff hash, validation, review, jury, blast radius, the model behind each step, and who approved each gate (people vs automation) — Ed25519-signed and appended to a hash-chained ledger when a change ends or opens its PR. |
+
+Configure the jury and the **risk-adaptive gate policy** under Trust → Jury & gates (admin).
+With the policy on, a change at or above the risk threshold needs a jury verdict on its exact
+diff (overriding one that asked for changes needs a written reason), an approver with the
+configured role who is not the plan's approver, and cannot be auto-approved by a flow.
+
+Every PR CodeForge opens carries a **Trust report** section (blast radius, jury, approvals,
+models, evidence hashes). Anyone can verify a pack offline, without an account:
+
+```bash
+curl -s http://127.0.0.1:8100/api/evidence/public-key          # publish this
+codeforge evidence verify pack.json --key <public_key>         # stdlib only, no server
+```
+
+Try it offline: `mock:strict` is a reviewer persona that objects to everything, so a jury
+of `mock:mock, mock:strict` splits and a canary shows both ways a reviewer can be useless.
 
 ### Accurate retrieval (RAG)
 
@@ -359,6 +403,8 @@ codeforge/
 ├── storage/          # DocumentStore/CacheStore + purpose router (ADR 0002)
 ├── knowledge.py      # personal/team/org knowledge stores + doc ingestion (ADR 0003)
 ├── prompts.py        # versioned prompt library with rollback + LLM test runs
+├── trust/            # blast radius, review jury, reviewer canary, evidence packs,
+│                     # risk-adaptive gates — ADR 0012
 └── api/              # FastAPI app; UI consumes only these endpoints
 ```
 
@@ -395,6 +441,8 @@ Everything is a `Settings` field, settable via env with the `CODEFORGE_` prefix 
 | `CODEFORGE_GITHUB_TOKEN` | *(empty)* | enables PR creation + issue lookup |
 | `CODEFORGE_AUTH_TOKEN` | *(empty)* | if set, API requires `Authorization: Bearer …` |
 | `CODEFORGE_WEBHOOK_SECRET` | *(empty)* | HMAC verification for `/webhooks/github` |
+| `CODEFORGE_JURY_JURORS` | *(empty)* | review jury, `provider:model[=label]` comma-separated (empty = platform model) |
+| `CODEFORGE_JURY_AUTO` | `false` | convene the jury automatically at every diff gate |
 
 ## API
 
@@ -408,7 +456,12 @@ Interactive docs at `http://127.0.0.1:8100/docs` once the server is up. Highligh
 - `POST /api/conversations` + `/messages` → repo-aware chat (cites knowledge entries)
 - `POST /api/knowledge` + `/search`, `/save-response`, `/ingest-folder`, `/sync/{connector}`
 - `GET/POST /api/prompts` + `/{id}/versions`, `/rollback`, `/render`, `/test`, export/import
-- `GET  /api/events`, `/api/logs`, `/api/metrics`, `/metrics` (Prometheus)
+- `GET  /api/events`, `/api/events/stream` (NDJSON push), `/api/logs`, `/api/metrics`, `/metrics` (Prometheus)
+- `POST /api/repos/{id}/impact` · `GET /api/workflows/{id}/impact` → blast radius
+- `POST|GET /api/workflows/{id}/jury` → review jury; `PUT /api/settings/trust`
+- `GET  /api/workflows/{id}/evidence[?format=html]`, `POST /api/evidence/verify`, `/api/evidence/ledger`, `/api/evidence/public-key`
+- `POST /api/trust/canary` (+ `/preview`, `/leaderboard`, `/{run_id}`) → reviewer canary
+- `GET  /api/workflows/{id}/gate-check`, `PUT /api/policies/gates` → risk-adaptive gates; `GET /api/trust/overview`
 - `POST /webhooks/github` → auto-triggers incremental re-index on push
 
 ## Tests

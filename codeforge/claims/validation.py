@@ -135,7 +135,12 @@ def rule_policy_number_format(extraction: ClaimExtraction,
     number = extraction.fields().get("policy.policy_number")
     if number is None or not number.is_present:
         return []                      # absence is MISSING_FIELD's job, not this rule's
-    text = str(number.value).strip().upper()
+    # Deliberately NOT upper-cased. The contract regex is case-sensitive, and
+    # the policy lookup (layer 2) queries the raw value: normalising here made
+    # `pol-000123` pass the format rule and then fail as POLICY_NOT_FOUND — a
+    # blocker claiming a policy that exists does not, instead of the accurate
+    # "this number is malformed".
+    text = str(number.value).strip()
     if not POLICY_NUMBER_RE.match(text):
         return [_issue("INVALID_POLICY_NUMBER", IssueSeverity.ERROR,
                        f"policy number {text!r} does not match the expected format "

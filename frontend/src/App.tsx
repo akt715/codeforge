@@ -1,50 +1,49 @@
-import { useEffect, useState } from "react";
-import { api, Attention, pollWhileVisible, Repo } from "./api";
-import Dashboard from "./components/Dashboard";
-import Pipeline from "./components/Pipeline";
-import GraphView from "./components/GraphView";
-import Files from "./components/Files";
-import Chat from "./components/Chat";
-import Flows, { StudioView } from "./components/Flows";
-import Inbox from "./components/Inbox";
-import Search from "./components/Search";
-import Knowledge from "./components/Knowledge";
-import Evals from "./components/Evals";
-import Prompts from "./components/Prompts";
-import Agents from "./components/Agents";
-import Connectors from "./components/Connectors";
-import Shares from "./components/Shares";
-import Admin from "./components/Admin";
-import Logs from "./components/Logs";
-import Guide from "./components/Guide";
-import Settings from "./components/Settings";
-import { Icon, Toaster } from "./components/ui";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
+import { api, Attention, FlowDef, pollWhileVisible, Repo } from "./api";
+import type { StudioView } from "./components/Flows";
+import { CommandPalette, cmdKClaimed, Icon, PaletteAction, Skeleton, Toaster }
+  from "./components/ui";
+import { useLiveRefresh, useLiveStatus } from "./live";
+import { PageId, useHashRoute } from "./router";
 
-const PAGES = [
-  ["dashboard", "Dashboard"],
-  ["inbox", "Inbox"],
-  ["pipeline", "Pipeline"],
-  ["graph", "Knowledge Graph"],
-  ["files", "File Explorer"],
-  ["search", "Search"],
-  ["chat", "Agent Chat"],
-  ["flows", "Workflow Studio"],
-  ["agents", "Agents"],
-  ["connectors", "Connectors"],
-  ["shares", "Shared Links"],
-  ["knowledge", "Knowledge"],
-  ["evals", "Evaluations"],
-  ["prompts", "Prompt Library"],
-  ["guide", "Guide"],
-  ["logs", "Logs"],
-  ["admin", "Admin"],
-  ["settings", "Settings"],
-] as const;
+/* Pages are code-split: each one is its own chunk, fetched the first time it
+   is opened. The shell (sidebar, router, palette) is all that loads up front —
+   Workflow Studio, Evaluations and the markdown/highlighting stack behind
+   Agent Chat used to ship in one 790 KB entry chunk whether or not the
+   session ever opened them. */
+const Dashboard = lazy(() => import("./components/Dashboard"));
+const Pipeline = lazy(() => import("./components/Pipeline"));
+const GraphView = lazy(() => import("./components/GraphView"));
+const Files = lazy(() => import("./components/Files"));
+const Chat = lazy(() => import("./components/Chat"));
+const Flows = lazy(() => import("./components/Flows"));
+const Inbox = lazy(() => import("./components/Inbox"));
+const Search = lazy(() => import("./components/Search"));
+const Knowledge = lazy(() => import("./components/Knowledge"));
+const Evals = lazy(() => import("./components/Evals"));
+const Prompts = lazy(() => import("./components/Prompts"));
+const Agents = lazy(() => import("./components/Agents"));
+const Connectors = lazy(() => import("./components/Connectors"));
+const Shares = lazy(() => import("./components/Shares"));
+const Admin = lazy(() => import("./components/Admin"));
+const Logs = lazy(() => import("./components/Logs"));
+const Guide = lazy(() => import("./components/Guide"));
+const Settings = lazy(() => import("./components/Settings"));
+const Trust = lazy(() => import("./components/Trust"));
 
-export type PageId = (typeof PAGES)[number][0];
+export type { PageId };
 
-// Grouped + icon-led sidebar: same 17 destinations, chunked into zones so
-// the eye can jump to a section instead of scanning one flat 17-row list.
+const PAGE_LABEL: Record<PageId, string> = {
+  dashboard: "Dashboard", inbox: "Inbox", pipeline: "Pipeline",
+  graph: "Knowledge Graph", files: "File Explorer", search: "Search",
+  chat: "Agent Chat", flows: "Workflow Studio", trust: "Trust Center",
+  agents: "Agents", connectors: "Connectors", shares: "Shared Links",
+  knowledge: "Knowledge", evals: "Evaluations", prompts: "Prompt Library",
+  guide: "Guide", logs: "Logs", admin: "Admin", settings: "Settings",
+};
+
+// Grouped + icon-led sidebar: destinations chunked into zones so the eye can
+// jump to a section instead of scanning one flat list.
 const NAV_GROUPS: { label: string; items: { id: PageId; icon: string }[] }[] = [
   { label: "Workspace", items: [
     { id: "dashboard", icon: "layout" },
@@ -59,9 +58,12 @@ const NAV_GROUPS: { label: string; items: { id: PageId; icon: string }[] }[] = [
     { id: "files", icon: "file" },
     { id: "search", icon: "search" },
   ] },
+  { label: "Trust", items: [
+    { id: "trust", icon: "shield" },
+    { id: "evals", icon: "check" },
+  ] },
   { label: "Library", items: [
     { id: "knowledge", icon: "book" },
-    { id: "evals", icon: "check" },
     { id: "prompts", icon: "bookmark" },
   ] },
   { label: "System", items: [
@@ -73,7 +75,6 @@ const NAV_GROUPS: { label: string; items: { id: PageId; icon: string }[] }[] = [
     { id: "guide", icon: "globe" },
   ] },
 ];
-const PAGE_LABEL = Object.fromEntries(PAGES) as Record<PageId, string>;
 
 type ThemeMode = "system" | "light" | "dark";
 const THEME_CYCLE: Record<ThemeMode, ThemeMode> = {
@@ -83,42 +84,80 @@ const THEME_ICON: Record<ThemeMode, string> = {
   system: "monitor", light: "sun", dark: "moon",
 };
 
-function ThemeToggle() {
-  const [mode, setMode] = useState<ThemeMode>(
-    () => (localStorage.getItem("cf-theme") as ThemeMode) || "system");
+const readTheme = (): ThemeMode => {
+  try { return (localStorage.getItem("cf-theme") as ThemeMode) || "system"; }
+  catch { return "system"; }
+};
 
+function useTheme(): [ThemeMode, () => void] {
+  const [mode, setMode] = useState<ThemeMode>(readTheme);
   useEffect(() => {
     const root = document.documentElement;
     if (mode === "system") root.removeAttribute("data-theme");
     else root.setAttribute("data-theme", mode);
-    localStorage.setItem("cf-theme", mode);
+    try { localStorage.setItem("cf-theme", mode); } catch { /* private mode */ }
   }, [mode]);
+  return [mode, () => setMode((m) => THEME_CYCLE[m])];
+}
 
+function PageFallback() {
   return (
-    <button className="ghost theme-toggle" title={`Theme: ${mode} (click to change)`}
-      onClick={() => setMode(THEME_CYCLE[mode])}>
-      <Icon name={THEME_ICON[mode]} size={14} />
-      <span className="small muted" style={{ textTransform: "capitalize" }}>{mode}</span>
-    </button>
+    <div aria-busy="true">
+      <Skeleton h={26} w={260} />
+      <div style={{ marginTop: 16 }}><Skeleton h={120} /></div>
+      <div style={{ marginTop: 12 }}><Skeleton h={220} /></div>
+    </div>
   );
 }
 
+function LiveDot() {
+  const live = useLiveStatus();
+  const label = live === "live" ? "Live updates" : live === "connecting"
+    ? "Connecting…" : "Polling (live stream unavailable)";
+  return (
+    <div className="nav-item small muted version-row" title={label}>
+      <span className={`live-dot ${live}`} />
+      <span>{live === "live" ? "Live" : live === "connecting" ? "Connecting" : "Polling"}</span>
+    </div>
+  );
+}
+
+interface PaletteData {
+  attention: Attention | null;
+  workflows: { id: string; goal: string; state: string }[];
+  flows: FlowDef[];
+}
+
 export default function App() {
-  const [page, setPage] = useState<PageId>("dashboard");
+  const [route, navigate] = useHashRoute();
+  const page = route.page;
   const [repos, setRepos] = useState<Repo[]>([]);
-  const [repoId, setRepoId] = useState<string>("");
-  // Deep-link into the Workflow Studio (from Chat cards / Inbox rows).
-  // A fresh object per click so Flows' identity-keyed effect always fires.
-  const [studioTarget, setStudioTarget] = useState<StudioView | null>(null);
+  const [repoId, setRepoIdState] = useState<string>(() => {
+    try { return localStorage.getItem("cf-repo") ?? ""; } catch { return ""; }
+  });
   const [needsReview, setNeedsReview] = useState(0);
   const [brand, setBrand] = useState("CodeForge");
+  const [version, setVersion] = useState("");
+  const [theme, cycleTheme] = useTheme();
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [paletteData, setPaletteData] = useState<PaletteData>(
+    { attention: null, workflows: [], flows: [] });
+
+  const setRepoId = useCallback((id: string) => {
+    setRepoIdState(id);
+    try { localStorage.setItem("cf-repo", id); } catch { /* ignore */ }
+  }, []);
+
+  const go = useCallback((p: PageId) => navigate({ page: p, studio: p === "flows"
+    ? { kind: "list" } : null }), [navigate]);
+  const openStudio = useCallback((view: StudioView) =>
+    navigate({ page: "flows", studio: { ...view } }), [navigate]);
 
   // White-label: product name + accent color come from the server so a
   // client deployment looks like the client's tool, not ours.
   useEffect(() => {
     api.get<{ name: string; accent: string }>("/api/branding").then((b) => {
       setBrand(b.name || "CodeForge");
-      document.title = b.name || "CodeForge";
       if (b.accent) {
         const root = document.documentElement.style;
         root.setProperty("--primary", b.accent);
@@ -126,95 +165,196 @@ export default function App() {
         root.setProperty("--accent", b.accent);
       }
     }).catch(() => {});
+    api.get<{ version: string }>("/api/health")
+      .then((h) => setVersion(h.version)).catch(() => {});
   }, []);
 
-  const openStudio = (view: StudioView) => {
-    setStudioTarget({ ...view });
-    setPage("flows");
-  };
-
-  // Needs-review badge is the one thing that should feel live — poll it while
-  // the tab is visible. (8s: a gate showing up a few seconds late is fine.)
+  // Page title follows the route, so browser history and tabs are legible.
   useEffect(() => {
-    const poll = () =>
-      api.get<Attention>("/api/attention")
-        .then((a) => setNeedsReview(a.counts.needs_review)).catch(() => {});
-    return pollWhileVisible(poll, 8000);
-  }, []);
+    document.title = `${PAGE_LABEL[page]} · ${brand}`;
+  }, [page, brand]);
 
-  const refreshRepos = () =>
+  // The needs-review badge: pushed by gate/transition events, with a slow
+  // safety poll (fast only if the live stream is unavailable).
+  useLiveRefresh(() => {
+    api.get<Attention>("/api/attention")
+      .then((a) => setNeedsReview(a.counts.needs_review)).catch(() => {});
+  }, { topics: ["workflow.", "flow."], fallbackMs: 8000, safetyMs: 60000,
+       filter: (e) => e.topic !== "workflow.progress" });
+
+  const refreshRepos = useCallback(() =>
     api.get<Repo[]>("/api/repos").then((r) => {
       setRepos(r);
       // Functional update: the polling interval closes over a stale repoId,
       // so deciding on `current` is what keeps the user's selection sticky.
-      setRepoId((current) =>
-        r.length && !r.find((x) => x.id === current) ? r[0].id : current);
-    }).catch(() => {});
+      setRepoIdState((current) => {
+        const next = r.length && !r.find((x) => x.id === current) ? r[0].id : current;
+        if (next !== current) {
+          try { localStorage.setItem("cf-repo", next); } catch { /* ignore */ }
+        }
+        return next;
+      });
+    }).catch(() => {}), []);
 
   // The repo list rarely changes mid-session, and every mutation (add / sync /
   // delete) calls refreshRepos() directly — so a slow background poll is enough
   // to catch out-of-band changes without hammering /api/repos every 5s.
-  useEffect(() => pollWhileVisible(refreshRepos, 30000), []);
+  useEffect(() => pollWhileVisible(refreshRepos, 30000), [refreshRepos]);
+
+  // Global command palette: ⌘K / Ctrl+K anywhere, except where a page owns
+  // the shortcut for itself (the flow designer's node palette).
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k" && !cmdKClaimed()) {
+        e.preventDefault();
+        setPaletteOpen((o) => !o);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  useEffect(() => {
+    if (!paletteOpen) return;
+    Promise.all([
+      api.get<Attention>("/api/attention").catch(() => null),
+      api.get<PaletteData["workflows"]>("/api/workflows?view=summary&limit=15")
+        .catch(() => []),
+      api.get<FlowDef[]>("/api/flows").catch(() => []),
+    ]).then(([attention, workflows, flows]) =>
+      setPaletteData({ attention, workflows, flows }));
+  }, [paletteOpen]);
 
   const repo = repos.find((r) => r.id === repoId) ?? null;
+
+  const actions = useMemo<PaletteAction[]>(() => {
+    const out: PaletteAction[] = [];
+    for (const g of paletteData.attention?.gates ?? []) {
+      out.push({
+        id: `gate:${g.kind}:${g.id}`, section: "Needs your review", icon: "user-check",
+        title: `${g.title} — ${g.gate}`,
+        run: () => openStudio(g.kind === "flow_gate"
+          ? { kind: "run", runId: g.id } : { kind: "workflow", workflowId: g.id }),
+      });
+    }
+    for (const grp of NAV_GROUPS) {
+      for (const item of grp.items) {
+        out.push({ id: `nav:${item.id}`, section: "Go to", icon: item.icon,
+                   title: PAGE_LABEL[item.id], run: () => go(item.id) });
+      }
+    }
+    const trustTab = (sub: string) => () => navigate({ page: "trust", studio: null, sub });
+    out.push(
+      { id: "act:change", section: "Actions", icon: "code",
+        title: "Start a code change…", run: () => go("flows") },
+      { id: "act:whatif", section: "Actions", icon: "radar",
+        title: "What would this change break? (blast radius)", run: trustTab("impact") },
+      { id: "act:canary", section: "Actions", icon: "bug",
+        title: "Run the reviewer canary", run: trustTab("canary") },
+      { id: "act:verify", section: "Actions", icon: "shield-check",
+        title: "Verify an evidence pack", run: trustTab("evidence") },
+      { id: "act:jury", section: "Actions", icon: "scale",
+        title: "Configure the review jury & gate policy", run: trustTab("settings") },
+      { id: "act:ask", section: "Actions", icon: "message",
+        title: "Ask the codebase / knowledge base…", run: () => go("chat") },
+      { id: "act:theme", section: "Actions", icon: THEME_ICON[theme],
+        title: `Theme: ${theme} → ${THEME_CYCLE[theme]}`, run: cycleTheme },
+    );
+    for (const r of repos) {
+      out.push({ id: `repo:${r.id}`, section: "Switch repository", icon: "git-branch",
+                 title: r.name, hint: r.id === repoId ? "current" : undefined,
+                 run: () => setRepoId(r.id) });
+    }
+    for (const w of paletteData.workflows) {
+      out.push({ id: `wf:${w.id}`, section: "Recent code changes", icon: "code",
+                 title: `${w.goal.slice(0, 80)}`, hint: w.state.toLowerCase(),
+                 run: () => openStudio({ kind: "workflow", workflowId: w.id }) });
+    }
+    for (const f of paletteData.flows.slice(0, 30)) {
+      out.push({ id: `flow:${f.id}`, section: "Workflows", icon: "zap", title: f.name,
+                 run: () => openStudio({ kind: "edit", flowId: f.id }) });
+    }
+    return out;
+  }, [paletteData, repos, repoId, theme, go, openStudio, cycleTheme, setRepoId, navigate]);
 
   return (
     <div className="layout">
       <div className="sidebar">
         <div className="logo">{brand === "CodeForge"
           ? <>Code<span>Forge</span></> : brand}</div>
+        <button className="palette-trigger" onClick={() => setPaletteOpen(true)}
+          title="Command palette">
+          <Icon name="search" size={14} />
+          <span>Jump to…</span>
+          <span className="kbd">⌘K</span>
+        </button>
         {repos.length > 0 && (
-          <div style={{ padding: "0 12px 12px" }}>
-            <select style={{ width: "100%" }} value={repoId}
+          <div style={{ padding: "0 4px 10px" }}>
+            <select style={{ width: "100%" }} value={repoId} aria-label="Repository"
               onChange={(e) => setRepoId(e.target.value)}>
               {repos.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
             </select>
           </div>
         )}
-        <div className="nav-scroll">
+        <nav className="nav-scroll" aria-label="Main">
           {NAV_GROUPS.map((group) => (
             <div className="nav-group" key={group.label}>
               <div className="nav-group-label">{group.label}</div>
               {group.items.map(({ id, icon }) => (
-                <div key={id} className={`nav-item ${page === id ? "active" : ""}`}
-                  onClick={() => { setStudioTarget(null); setPage(id); }}>
+                <a key={id} href={id === "flows" ? "#/flows" : `#/${id}`}
+                  className={`nav-item ${page === id ? "active" : ""}`}
+                  aria-current={page === id ? "page" : undefined}>
                   <Icon name={icon} size={15} />
                   <span className="nav-label">{PAGE_LABEL[id]}</span>
                   {id === "inbox" && needsReview > 0 &&
                     <span className="nav-badge">{needsReview}</span>}
-                </div>
+                </a>
               ))}
             </div>
           ))}
-        </div>
+        </nav>
         <div className="sidebar-foot">
-          <ThemeToggle />
-          <div className="nav-item small muted version-row">v0.1.0</div>
+          <button className="ghost theme-toggle" title={`Theme: ${theme} (click to change)`}
+            onClick={cycleTheme}>
+            <Icon name={THEME_ICON[theme]} size={14} />
+            <span className="small muted" style={{ textTransform: "capitalize" }}>{theme}</span>
+          </button>
+          <LiveDot />
+          {version && <div className="nav-item small muted version-row">v{version}</div>}
         </div>
       </div>
-      <div className="main">
-        {page === "dashboard" && <Dashboard repos={repos} onChanged={refreshRepos}
-          onOpen={(id) => { setRepoId(id); setPage("pipeline"); }}
-          onNavigate={(p) => setPage(p as PageId)} />}
-        {page === "pipeline" && <Pipeline repo={repo} />}
-        {page === "graph" && <GraphView repo={repo} />}
-        {page === "files" && <Files repo={repo} />}
-        {page === "search" && <Search repo={repo} />}
-        {page === "inbox" && <Inbox onOpenStudio={openStudio} />}
-        {page === "chat" && <Chat repo={repo} onOpenStudio={openStudio} />}
-        {page === "flows" && <Flows onNavigate={(p) => setPage(p as PageId)}
-          initial={studioTarget} />}
-        {page === "agents" && <Agents />}
-        {page === "connectors" && <Connectors />}
-        {page === "shares" && <Shares />}
-        {page === "knowledge" && <Knowledge />}
-        {page === "evals" && <Evals />}
-        {page === "prompts" && <Prompts />}
-        {page === "guide" && <Guide />}
-        {page === "logs" && <Logs />}
-        {page === "admin" && <Admin />}
-        {page === "settings" && <Settings />}
-      </div>
+      <main className="main">
+        <Suspense fallback={<PageFallback />}>
+          {page === "dashboard" && <Dashboard repos={repos} onChanged={refreshRepos}
+            onOpen={(id) => { setRepoId(id); go("pipeline"); }}
+            onNavigate={(p) => go(p as PageId)} />}
+          {page === "pipeline" && <Pipeline repo={repo} />}
+          {page === "graph" && <GraphView repo={repo} />}
+          {page === "files" && <Files repo={repo} />}
+          {page === "search" && <Search repo={repo} />}
+          {page === "inbox" && <Inbox onOpenStudio={openStudio} />}
+          {page === "chat" && <Chat repo={repo} onOpenStudio={openStudio} />}
+          {page === "flows" && <Flows onNavigate={(p) => go(p as PageId)}
+            initial={route.studio}
+            onViewChange={(v) => navigate({ page: "flows", studio: v })} />}
+          {page === "trust" && <Trust repo={repo} repos={repos}
+            onOpenStudio={openStudio} tab={route.sub}
+            onTab={(t) => navigate({ page: "trust", studio: null, sub: t }, true)} />}
+          {page === "agents" && <Agents />}
+          {page === "connectors" && <Connectors />}
+          {page === "shares" && <Shares />}
+          {page === "knowledge" && <Knowledge />}
+          {page === "evals" && <Evals />}
+          {page === "prompts" && <Prompts />}
+          {page === "guide" && <Guide />}
+          {page === "logs" && <Logs />}
+          {page === "admin" && <Admin />}
+          {page === "settings" && <Settings />}
+        </Suspense>
+      </main>
+      {paletteOpen && <CommandPalette actions={actions}
+        placeholder="Jump to a page, gate, code change, workflow or repository…"
+        onClose={() => setPaletteOpen(false)} />}
       <Toaster />
     </div>
   );

@@ -10,11 +10,159 @@ Two phases:
 
 from __future__ import annotations
 
+import posixpath
+
 from codeforge.graph.base import GraphStore
 from codeforge.graph.schema import EdgeKind, GraphEdge, GraphNode, NodeKind, node_id
 from codeforge.parsing.base import ParsedFile
 
 STRUCTURAL = {EdgeKind.CONTAINS, EdgeKind.DECLARED_IN, EdgeKind.BELONGS_TO}
+
+# Languages whose symbols can reference each other. Resolution never crosses a
+# family: a TypeScript call to `end(...)` must not land on a Python variable
+# that happens to be called `end`, which plain suffix matching happily did.
+_FAMILY = {"python": "py", "javascript": "js", "typescript": "js"}
+
+#: How a JS/TS module specifier maps onto a file, in resolution order.
+_JS_SUFFIXES = ("", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
+                "/index.ts", "/index.tsx", "/index.js", "/index.jsx")
+
+#: `resolve_qualified` caps its candidates at this many; a result that hits the
+#: cap is ambiguous no matter how many survive filtering.
+_CANDIDATE_CAP = 10
+
+
+def _family(language: str) -> str:
+    return _FAMILY.get(language or "", language or "")
+
+
+class _Resolver:
+    """Resolves one external placeholder *for one referencing node*.
+
+    The placeholder is keyed only by the text of the reference, so the same
+    `../api` (JS) or `.models` (Python) means a different file depending on who
+    wrote it — resolution has to be per edge, not per placeholder. The rules,
+    each of which closes a class of phantom dependency the old unique-suffix
+    match produced:
+
+    * never across language families;
+    * a bare `import time` names a *module* — it resolves to a repo file whose
+      module is `time`, or not at all (it used to resolve to any class
+      attribute called `time`, making one unrelated file look imported by
+      every module in the repo);
+    * a bare call/extends target resolves only to a class, interface or
+      function (a method or variable cannot be referenced unqualified);
+    * `import pkg.mod` and relative imports (`from .x import y`, `../api`)
+      resolve to the file they name.
+    """
+
+    def __init__(self, graph: GraphStore, repo_id: str):
+        self.graph = graph
+        self.repo_id = repo_id
+        files = graph.find_nodes(repo_id, kind=NodeKind.FILE, limit=200000)
+        self.by_path = {f.path: f for f in files}
+        self.by_module: dict[str, GraphNode] = {}
+        for f in files:
+            module = (f.metadata or {}).get("module")
+            if module:
+                self.by_module.setdefault(module, f)
+                if module.endswith(".__init__"):
+                    self.by_module.setdefault(module[: -len(".__init__")], f)
+        self._cache: dict[tuple, GraphNode | None] = {}
+
+    def resolve(self, target: str, src: GraphNode, edge_kind: str) -> GraphNode | None:
+        family = _family(src.language)
+        if target.startswith(("./", "../")):
+            return self._js_path(target, src.path)
+        if family == "js" and edge_kind == EdgeKind.IMPORTS:
+            return None                      # a package ('react'), not repo code
+        if target.startswith("."):
+            target = self._absolute_python(target, src)
+            if not target:
+                return None
+        if edge_kind == EdgeKind.IMPORTS and target in self.by_module:
+            return self.by_module[target]    # `import pkg.mod` → pkg/mod.py
+        if "." not in target:
+            if edge_kind == EdgeKind.IMPORTS:
+                return None                  # bare module name not in the repo
+            kinds = (NodeKind.CLASS, NodeKind.INTERFACE, NodeKind.FUNCTION)
+            return self._unique(target, kinds, family, top_level=True)
+        kinds = (NodeKind.CLASS, NodeKind.INTERFACE, NodeKind.FUNCTION,
+                 NodeKind.METHOD, NodeKind.FILE, NodeKind.VARIABLE)
+        found = self._unique(target, kinds, family)
+        if found is None and edge_kind != EdgeKind.IMPORTS:
+            found = self._receiver_method(target, family)
+        return found
+
+    def _receiver_method(self, target: str, family: str) -> GraphNode | None:
+        """`cart.total()` → `Cart.total` when a variable is named after its
+        class — by far the most common way an instance method is called, and
+        unresolvable by name matching alone (there is no type information).
+        Only a *unique* method whose class name equals the receiver, ignoring
+        case and underscores (`order_item` ↔ `OrderItem`), qualifies."""
+        parts = target.split(".")
+        if len(parts) != 2 or not parts[0] or parts[0] in ("self", "cls", "this"):
+            return None
+        receiver, method = parts[0].replace("_", "").lower(), parts[1]
+        key = ("recv", receiver, method, family)
+        if key not in self._cache:
+            candidates = self.graph.resolve_qualified(self.repo_id, method,
+                                                      kinds=[NodeKind.METHOD])
+            matches = [c for c in candidates
+                       if len(c.qualified_name.split(".")) >= 2
+                       and c.qualified_name.split(".")[-2].replace("_", "").lower() == receiver
+                       and (not family or not c.language or _family(c.language) == family)]
+            capped = len(candidates) >= _CANDIDATE_CAP
+            self._cache[key] = matches[0] if len(matches) == 1 and not capped else None
+        return self._cache[key]
+
+    def _unique(self, name: str, kinds: tuple, family: str,
+                top_level: bool = False) -> GraphNode | None:
+        key = (name, kinds, family, top_level)
+        if key not in self._cache:
+            candidates = self.graph.resolve_qualified(self.repo_id, name, kinds=list(kinds))
+            capped = len(candidates) >= _CANDIDATE_CAP
+            if family:
+                candidates = [c for c in candidates
+                              if not c.language or _family(c.language) == family]
+            if top_level:
+                # A bare reference can only name something importable: a
+                # function nested inside another function is not, and was the
+                # sole "match" for every unqualified call of the same name.
+                candidates = [c for c in candidates if self._is_top_level(c)]
+            self._cache[key] = candidates[0] if len(candidates) == 1 and not capped else None
+        return self._cache[key]
+
+    def _is_top_level(self, node: GraphNode) -> bool:
+        owner = self.by_path.get(node.path)
+        module = (owner.metadata or {}).get("module", "") if owner else ""
+        if not module:
+            return True                      # unknown layout: do not exclude
+        return node.qualified_name.rsplit(".", 1)[0] == module
+
+    def _js_path(self, spec: str, src_path: str) -> GraphNode | None:
+        joined = posixpath.normpath(posixpath.join(posixpath.dirname(src_path), spec))
+        if joined.startswith(".."):
+            return None
+        for suffix in _JS_SUFFIXES:
+            found = self.by_path.get(joined + suffix)
+            if found is not None:
+                return found
+        return None
+
+    def _absolute_python(self, target: str, src: GraphNode) -> str:
+        """`.models.Payment` written in `payments/processor.py` →
+        `payments.models.Payment`. Level 1 is the referencing module's own
+        package; each further dot climbs one package."""
+        level = len(target) - len(target.lstrip("."))
+        rest = target.lstrip(".")
+        owner = self.by_path.get(src.path)
+        module = (owner.metadata or {}).get("module", "") if owner else ""
+        parts = module.split(".") if module else []
+        if not parts or level > len(parts):
+            return ""
+        base = parts[: len(parts) - level]
+        return ".".join(base + ([rest] if rest else []))
 
 
 class GraphLinker:
@@ -123,20 +271,24 @@ class GraphLinker:
             externals = self._externals_referenced_from(changed_paths)
         else:
             externals = self.graph.find_nodes(rid, kind=NodeKind.MODULE_EXTERNAL, limit=100000)
+        resolver = _Resolver(self.graph, rid)
         for ext in externals:
-            candidates = self.graph.resolve_qualified(
-                rid, ext.qualified_name,
-                kinds=[NodeKind.CLASS, NodeKind.INTERFACE, NodeKind.FUNCTION,
-                       NodeKind.METHOD, NodeKind.FILE, NodeKind.VARIABLE])
-            if len(candidates) != 1:
-                continue
-            real = candidates[0]
+            targets: set[str] = set()
             for adj in self.graph.neighbors(ext.id, direction="in", limit=1000):
                 if adj["edge_kind"] in STRUCTURAL:
                     continue
+                real = resolver.resolve(ext.qualified_name, adj["node"], adj["edge_kind"])
+                if real is None or real.id == adj["node"].id:
+                    continue
                 self.graph.upsert_edges([GraphEdge(adj["node"].id, real.id, adj["edge_kind"], rid)])
+                targets.add(real.id)
                 resolved += 1
-            self.graph.upsert_edges([GraphEdge(ext.id, real.id, EdgeKind.REFERENCES, rid)])
+            # The placeholder → target link only when every referrer agreed:
+            # a relative specifier can name different files for different
+            # referrers, and then there is no single thing it "is".
+            if len(targets) == 1:
+                self.graph.upsert_edges([GraphEdge(ext.id, targets.pop(), EdgeKind.REFERENCES,
+                                                   rid)])
 
         # 2. OVERRIDES: method with same name as one in a superclass.
         # A changed class may newly extend/override; a class whose file didn't

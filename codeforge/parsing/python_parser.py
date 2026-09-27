@@ -66,7 +66,12 @@ class _Visitor(ast.NodeVisitor):
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
         base = ("." * node.level) + (node.module or "")
         for alias in node.names:
-            target = f"{base}.{alias.name}" if base else alias.name
+            # `from . import x` is `.x`, not `..x`: the dots already are the
+            # separator when there is no module between them and the name.
+            if node.module:
+                target = f"{base}.{alias.name}"
+            else:
+                target = f"{base}{alias.name}" if base else alias.name
             self.out.refs.append(SymbolRef(self.module, target, EdgeKind.IMPORTS, node.lineno))
 
     # --- classes ---------------------------------------------------------

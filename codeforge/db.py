@@ -108,6 +108,84 @@ CREATE TABLE IF NOT EXISTS kv_settings (
     value TEXT NOT NULL
 );
 
+-- Hot-path indexes for the tables above. Every one of these backs a query the
+-- UI polls: `WorkflowEngine.get` reads a workflow's timeline and latest
+-- context row (once per workflow in a list — /api/attention lists 100), and
+-- chat reads a conversation's messages on every turn. Without them each read
+-- was a full scan of an append-only table, so the sidebar badge got slower
+-- with every workflow ever run (365 ms at 2,000 workflows).
+CREATE INDEX IF NOT EXISTS idx_wf_events_wf ON workflow_events(workflow_id, id);
+CREATE INDEX IF NOT EXISTS idx_agent_memory_kind ON agent_memory(kind, id);
+CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conversation_id, id);
+CREATE INDEX IF NOT EXISTS idx_workflows_created ON workflows(created_at);
+CREATE INDEX IF NOT EXISTS idx_workflows_repo ON workflows(repo_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_workflows_state ON workflows(state);
+CREATE INDEX IF NOT EXISTS idx_pipeline_runs_repo ON pipeline_runs(repo_id, created_at);
+
+-- Who decided each human gate of a coding workflow, and how. The timeline
+-- (workflow_events) says *that* a gate was passed; this says *who* passed it,
+-- with which role — the record an evidence pack signs and an auditor asks for.
+CREATE TABLE IF NOT EXISTS workflow_decisions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    workflow_id TEXT NOT NULL,
+    gate TEXT NOT NULL,              -- plan | diff | pr | (any, for reject/cancel)
+    decision TEXT NOT NULL,          -- approved | rejected | cancelled
+    actor TEXT NOT NULL DEFAULT '',
+    role TEXT NOT NULL DEFAULT '',
+    note TEXT NOT NULL DEFAULT '',
+    ts REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_wf_decisions ON workflow_decisions(workflow_id, id);
+
+-- Review juries (codeforge.trust.jury): the same diff judged by several
+-- models. `diff_sha256` pins the verdict to the exact change it judged, so a
+-- regenerated diff shows its old jury as stale instead of inheriting it.
+CREATE TABLE IF NOT EXISTS workflow_juries (
+    id TEXT PRIMARY KEY,
+    workflow_id TEXT NOT NULL,
+    status TEXT NOT NULL,            -- running | completed | failed
+    spec TEXT NOT NULL DEFAULT '',
+    diff_sha256 TEXT NOT NULL DEFAULT '',
+    result_json TEXT NOT NULL DEFAULT '{}',
+    requested_by TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    finished_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_wf_juries ON workflow_juries(workflow_id, created_at);
+
+-- Evidence ledger (codeforge.trust.evidence): every evidence pack ever
+-- issued, append-only and hash-chained — `entry_hash` covers the previous
+-- entry's hash and this pack's signed payload, so deleting or editing a past
+-- row breaks every link after it.
+CREATE TABLE IF NOT EXISTS evidence_ledger (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    workflow_id TEXT NOT NULL,
+    body_sha256 TEXT NOT NULL,       -- the evidence itself, minus issuance metadata
+    payload_sha256 TEXT NOT NULL,    -- sha256 of the canonical signed payload
+    prev_hash TEXT NOT NULL,
+    entry_hash TEXT NOT NULL,
+    key_id TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    pack_json TEXT NOT NULL,
+    issued_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_evidence_wf ON evidence_ledger(workflow_id, seq);
+
+-- Reviewer canary runs (codeforge.trust.canary): real bugs planted in the
+-- repository's own code, and how well each reviewer model catches them.
+CREATE TABLE IF NOT EXISTS canary_runs (
+    id TEXT PRIMARY KEY,
+    repo_id TEXT NOT NULL,
+    status TEXT NOT NULL,            -- running | completed | failed | cancelled
+    config_json TEXT NOT NULL DEFAULT '{}',
+    result_json TEXT NOT NULL DEFAULT '{}',
+    error TEXT NOT NULL DEFAULT '',
+    requested_by TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    finished_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_canary_repo ON canary_runs(repo_id, created_at);
+
 -- ==================== website crawler / RAG ingestion =====================
 -- A "knowledge source" is an addressable body of external content (a site, a
 -- sitemap, an uploaded document set) that we crawl, chunk and embed into the

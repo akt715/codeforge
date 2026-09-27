@@ -22,6 +22,8 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from codeforge import __version__
 from codeforge.api import share_page
+from codeforge.api.live import register_live_routes
+from codeforge.api.trust_routes import register_trust_routes
 from codeforge.claims.routes import register_claims_routes
 from codeforge.container import Container
 from codeforge.flows.report import REPORT_CLAIM, build_trace, render_report
@@ -95,6 +97,16 @@ class WorkflowCreate(BaseModel):
     instructions: str = ""
     context_sources: list[ContextSourceIn] = []
     context_config_id: str = ""
+
+
+class GateNote(BaseModel):
+    note: str = Field("", max_length=1000)
+
+
+class ImpactBody(BaseModel):
+    paths: list[str] = Field(default_factory=list, max_length=500)
+    diff: str = Field("", max_length=2_000_000)
+    max_depth: int = Field(4, ge=1, le=8)
 
 
 class RejectBody(BaseModel):
@@ -668,11 +680,18 @@ def create_app(container: Container | None = None) -> FastAPI:
     ADMIN_PATHS = ("/api/settings", "/api/keys", "/api/policies", "/api/audit",
                    "/api/shares")
 
+    # POSTs that only *read*: checking an evidence pack is what an auditor with
+    # a viewer key is there to do, and it changes nothing.
+    READ_ONLY_POSTS = ("/api/evidence/verify", "/api/evidence/render",
+                       "/api/trust/jury/check", "/api/trust/canary/preview")
+
     def _required_role(request: Request) -> str:
         path = request.url.path
         if path.startswith(ADMIN_PATHS) or (
                 request.method != "GET" and path.startswith("/api/connectors")):
             return "admin"
+        if request.method == "POST" and path in READ_ONLY_POSTS:
+            return "viewer"
         return "viewer" if request.method in ("GET", "HEAD", "OPTIONS") else "operator"
 
     def auth(request: Request) -> None:
@@ -1157,6 +1176,21 @@ def create_app(container: Container | None = None) -> FastAPI:
                                "kind": a["node"].kind, "edge": a["edge_kind"],
                                "direction": a["direction"]}
                               for a in c.graph.neighbors(node_id, limit=50)]}
+
+    @app.post("/api/repos/{repo_id}/impact", dependencies=dep)
+    def repo_impact(repo_id: str, body: ImpactBody) -> dict:
+        """Blast radius of a hypothetical change: pass `paths` (files you intend
+        to touch) or a unified `diff` (exact lines, so changed functions and
+        their callers are named too)."""
+        try:
+            c.pipeline.get_repo(repo_id)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        if not body.paths and not body.diff.strip():
+            raise HTTPException(422, "send `paths` or a unified `diff`")
+        if body.diff.strip():
+            return c.impact.for_diff(repo_id, body.diff, max_depth=body.max_depth)
+        return c.impact.for_paths(repo_id, body.paths, max_depth=body.max_depth)
 
     @app.post("/api/repos/{repo_id}/search", dependencies=dep)
     def search(repo_id: str, body: SearchBody) -> list[dict]:
@@ -2522,7 +2556,9 @@ def create_app(container: Container | None = None) -> FastAPI:
         gate_names = {WF.AWAITING_PLAN_APPROVAL: "plan",
                       WF.AWAITING_DIFF_APPROVAL: "diff",
                       WF.AWAITING_PR_APPROVAL: "PR"}
-        for w in c.workflows.list(limit=100):
+        # Summaries, not full workflows: this route backs the sidebar badge and
+        # is polled from every open tab, and it only reads id/goal/state/error.
+        for w in c.workflows.list_summaries(limit=100):
             base = {"id": w["id"], "title": w["goal"], "repo_id": w["repo_id"],
                     "since": w["updated_at"]}
             if w["state"] in WF.AWAITING:
@@ -2889,8 +2925,15 @@ def create_app(container: Container | None = None) -> FastAPI:
                                   context_sources=sources)
 
     @app.get("/api/workflows", dependencies=dep)
-    def list_workflows(repo_id: str | None = None) -> list[dict]:
-        return c.workflows.list(repo_id)
+    def list_workflows(repo_id: str | None = None, view: str = "full",
+                       limit: int = 50) -> list[dict]:
+        """`view=summary` returns list rows only (id, goal, state, …) in one
+        query — what anything that polls should ask for. `full` (the default,
+        for SDK compatibility) materialises plan/diff/review/timeline too."""
+        limit = max(1, min(limit, 500))
+        if view == "summary":
+            return c.workflows.list_summaries(repo_id, limit=limit)
+        return c.workflows.list(repo_id, limit=limit)
 
     @app.get("/api/workflows/{wf_id}", dependencies=dep)
     def get_workflow(wf_id: str) -> dict:
@@ -2908,26 +2951,48 @@ def create_app(container: Container | None = None) -> FastAPI:
         except KeyError as exc:
             raise HTTPException(404, str(exc)) from exc
 
+    def _who(request: Request) -> dict:
+        """The authenticated principal, recorded on every gate decision."""
+        return {"actor": getattr(request.state, "actor", "") or "user",
+                "role": getattr(request.state, "role", "") or ""}
+
     @app.post("/api/workflows/{wf_id}/approve-plan", dependencies=dep)
-    def approve_plan(wf_id: str) -> dict:
+    def approve_plan(wf_id: str, request: Request, body: GateNote | None = None) -> dict:
         try:
-            return c.workflows.approve_plan(wf_id)
+            return c.workflows.approve_plan(wf_id, note=(body.note if body else ""),
+                                            **_who(request))
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
 
     @app.post("/api/workflows/{wf_id}/approve-diff", dependencies=dep)
-    def approve_diff(wf_id: str) -> dict:
+    def approve_diff(wf_id: str, request: Request, body: GateNote | None = None) -> dict:
         try:
-            return c.workflows.approve_diff(wf_id)
+            return c.workflows.approve_diff(wf_id, note=(body.note if body else ""),
+                                            **_who(request))
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
 
     @app.post("/api/workflows/{wf_id}/approve-pr", dependencies=dep)
-    def approve_pr(wf_id: str) -> dict:
+    def approve_pr(wf_id: str, request: Request, body: GateNote | None = None) -> dict:
         try:
-            return c.workflows.approve_pr(wf_id)
+            return c.workflows.approve_pr(wf_id, note=(body.note if body else ""),
+                                          **_who(request))
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
+
+    @app.get("/api/workflows/{wf_id}/decisions", dependencies=dep)
+    def workflow_decisions(wf_id: str) -> list[dict]:
+        """Who approved / rejected / cancelled each gate, with their role."""
+        return c.workflows.decisions(wf_id)
+
+    @app.get("/api/workflows/{wf_id}/impact", dependencies=dep)
+    def workflow_impact(wf_id: str, refresh: bool = False) -> dict:
+        """Blast radius recorded at the plan and diff gates (computed on demand
+        for a gate that predates this feature)."""
+        try:
+            return c.workflows.impact(wf_id, refresh=refresh)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
 
     @app.post("/api/workflows/{wf_id}/retry-pr", dependencies=dep)
     def retry_pr_workflow(wf_id: str) -> dict:
@@ -2942,12 +3007,12 @@ def create_app(container: Container | None = None) -> FastAPI:
             raise HTTPException(409, str(exc)) from exc
 
     @app.post("/api/workflows/{wf_id}/reject", dependencies=dep)
-    def reject_workflow(wf_id: str, body: RejectBody) -> dict:
-        return c.workflows.reject(wf_id, body.reason)
+    def reject_workflow(wf_id: str, body: RejectBody, request: Request) -> dict:
+        return c.workflows.reject(wf_id, body.reason, **_who(request))
 
     @app.post("/api/workflows/{wf_id}/cancel", dependencies=dep)
-    def cancel_workflow(wf_id: str) -> dict:
-        return c.workflows.cancel(wf_id)
+    def cancel_workflow(wf_id: str, request: Request) -> dict:
+        return c.workflows.cancel(wf_id, **_who(request))
 
     @app.post("/api/workflows/{wf_id}/restart", dependencies=dep, status_code=201)
     def restart_workflow(wf_id: str) -> dict:
@@ -3260,6 +3325,8 @@ def create_app(container: Container | None = None) -> FastAPI:
     # matched), and its own internal ordering — /claims/stats before
     # /claims/{claim_id} — is enforced inside that module.
     register_claims_routes(app, c, dep)
+    register_live_routes(app, c, dep)
+    register_trust_routes(app, c, dep)
 
     # ---------------- static UI --------------------------------------------
     # Installed package first (dist bundled at codeforge/ui by the build

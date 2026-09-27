@@ -327,3 +327,16 @@ def test_retry_pr_reuses_commit_after_push_failure(client, container, indexed_re
 
     assert client.post(f"/api/workflows/{no_commit_wf}/retry-pr").status_code == 409
     assert client.post("/api/workflows/missing/retry-pr").status_code == 404
+
+
+def test_a_step_cannot_resurrect_a_cancelled_workflow(container, indexed_repo):
+    """The terminal guard is part of the UPDATE: a step that read the state
+    before a cancel landed must not write its own state over CANCELLED."""
+    engine = container.workflows
+    wf = engine.create(indexed_repo, "resurrection probe")
+    engine.cancel(wf["id"])
+    before = len(engine.get(wf["id"])["timeline"])
+    engine._set_state(wf["id"], "CREATED", "RETRIEVING", "a late step")
+    after = engine.get(wf["id"])
+    assert after["state"] == "CANCELLED"
+    assert len(after["timeline"]) == before, "no transition event for a refused write"

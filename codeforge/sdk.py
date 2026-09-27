@@ -166,21 +166,21 @@ class CodingAgent:
 
     def execute(self, workflow_id: str) -> dict:
         """Approve the plan; runs edit → validate → review → diff gate."""
-        self._c.workflows.approve_plan(workflow_id)
+        self._c.workflows.approve_plan(workflow_id, actor="sdk")
         return self._wait_for_states(workflow_id, {"AWAITING_DIFF_APPROVAL", "FAILED"})
 
     approve_plan = execute
 
     def approve_diff(self, workflow_id: str) -> dict:
-        self._c.workflows.approve_diff(workflow_id)
+        self._c.workflows.approve_diff(workflow_id, actor="sdk")
         return self._wait_for_states(workflow_id, {"AWAITING_PR_APPROVAL", "FAILED"})
 
     def raise_pr(self, workflow_id: str) -> dict:
-        self._c.workflows.approve_pr(workflow_id)
+        self._c.workflows.approve_pr(workflow_id, actor="sdk")
         return self._wait_for_states(workflow_id, {"COMPLETED", "FAILED"})
 
     def reject(self, workflow_id: str, reason: str = "") -> dict:
-        return self._c.workflows.reject(workflow_id, reason)
+        return self._c.workflows.reject(workflow_id, reason, actor="sdk")
 
     def workflow(self, workflow_id: str) -> dict:
         return self._c.workflows.get(workflow_id)
@@ -193,6 +193,37 @@ class CodingAgent:
                 return wf
             time.sleep(0.5)
         raise TimeoutError(f"workflow {wf_id} did not reach {states} in {timeout}s")
+
+    # --- trust layer ---------------------------------------------------------
+    def impact(self, repo_id: str, paths: list[str] | None = None, diff: str = "",
+               max_depth: int = 4) -> dict:
+        """Blast radius of a change you are considering: `paths` you intend to
+        touch, or a unified `diff` (names changed functions and their callers)."""
+        if diff.strip():
+            return self._c.impact.for_diff(repo_id, diff, max_depth=max_depth)
+        return self._c.impact.for_paths(repo_id, paths or [], max_depth=max_depth)
+
+    def convene_jury(self, workflow_id: str, jurors: str | None = None,
+                     wait: bool = True) -> dict:
+        """Have several models (e.g. "anthropic:claude-sonnet-5, openai:gpt-4.1")
+        review the workflow's diff independently; returns the merged verdict."""
+        return self._c.jury.convene(workflow_id, spec_text=jurors, requested_by="sdk",
+                                    background=not wait)
+
+    def evidence(self, workflow_id: str) -> dict:
+        """The workflow's signed, ledgered evidence pack."""
+        return self._c.evidence.issue(workflow_id, reason="sdk request")
+
+    def verify_evidence(self, pack: dict) -> dict:
+        return self._c.evidence.verify(pack)
+
+    def run_canary(self, repo_id: str, canaries: int = 8, controls: int = 4,
+                   jurors: str | None = None, seed: int | None = None,
+                   wait: bool = True) -> dict:
+        """Plant known bugs in the repository's own code and score each juror
+        on catching them; returns the run with its scoreboard."""
+        return self._c.canary.start(repo_id, canaries, controls, spec_text=jurors,
+                                    seed=seed, requested_by="sdk", background=not wait)
 
     # --- escape hatch ---------------------------------------------------------
     @property
@@ -313,3 +344,37 @@ class CodingAgentClient:
     def reject(self, workflow_id: str, reason: str = "") -> dict:
         return self._req("POST", f"/api/workflows/{workflow_id}/reject",
                          json={"reason": reason})
+
+    # --- trust layer ---------------------------------------------------------
+    def impact(self, repo_id: str, paths: list[str] | None = None, diff: str = "",
+               max_depth: int = 4) -> dict:
+        return self._req("POST", f"/api/repos/{repo_id}/impact",
+                         json={"paths": paths or [], "diff": diff, "max_depth": max_depth})
+
+    def convene_jury(self, workflow_id: str, jurors: str | None = None,
+                     wait: bool = True, timeout: float = 900) -> dict:
+        jury = self._req("POST", f"/api/workflows/{workflow_id}/jury",
+                         json={"jurors": jurors})
+        deadline = time.time() + timeout
+        while wait and jury.get("status") == "running" and time.time() < deadline:
+            time.sleep(1)
+            jury = self._req("GET", f"/api/workflows/{workflow_id}/jury")["jury"]
+        return jury
+
+    def evidence(self, workflow_id: str) -> dict:
+        return self._req("GET", f"/api/workflows/{workflow_id}/evidence")
+
+    def verify_evidence(self, pack: dict) -> dict:
+        return self._req("POST", "/api/evidence/verify", json=pack)
+
+    def run_canary(self, repo_id: str, canaries: int = 8, controls: int = 4,
+                   jurors: str | None = None, seed: int | None = None,
+                   wait: bool = True, timeout: float = 3600) -> dict:
+        run = self._req("POST", "/api/trust/canary",
+                        json={"repo_id": repo_id, "canaries": canaries,
+                              "controls": controls, "jurors": jurors, "seed": seed})
+        deadline = time.time() + timeout
+        while wait and run.get("status") == "running" and time.time() < deadline:
+            time.sleep(2)
+            run = self._req("GET", f"/api/trust/canary/{run['id']}")
+        return run

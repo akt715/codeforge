@@ -183,9 +183,13 @@ class ClaimsPipeline:
             raise KeyError(f"claim {claim_id} not found")
         gate = GateKind.RECORD_CREATION.value
         if not self.store.has_approval(claim_id, gate):
-            self.store.record_audit(claim_id, stage="commit", action="denied",
+            # Audited in the same vocabulary as every other stage failure
+            # (`action="failed"` + a code), so a query for failed commits — the
+            # thing a compliance reviewer actually runs — finds the attempt.
+            self.store.record_audit(claim_id, stage="commit", action="failed",
                                     actor=actor or "system",
-                                    detail={"reason": COMMIT_DENIED, "gate": gate})
+                                    detail={"reason": COMMIT_DENIED, "gate": gate,
+                                            "code": "APPROVAL_REQUIRED"})
             raise ApprovalRequired(COMMIT_DENIED)
 
         approval = self.store.approval_for(claim_id, gate) or {}
@@ -311,16 +315,22 @@ class ClaimsPipeline:
         claim_id = claim["id"]
         state: dict = {"claim": claim, "submission": submission, "documents": [],
                        "raw_documents": list(submission.documents) if submission else []}
-        if start_index == 0:
-            return state
         if submission is None:
+            # A reprocess — including a full one from `intake`, which used to
+            # return here with `submission=None` and no documents, so every
+            # stage downstream of OCR ran against nothing and the first one to
+            # touch the submission died with an AttributeError filed as UNKNOWN.
             state["submission"] = ClaimSubmission(
                 channel=_channel_or_default(claim.get("channel")),
                 external_id=claim.get("external_id") or "",
                 body=claim.get("submitted_body") or "",
                 received_at=float(claim.get("created_at") or time.time()))
+        if start_index == 0 and submission is not None:
+            return state                   # first pass: OCR produces the documents
         state["documents"] = [_document_from_row(row)
                               for row in self.store.list_documents(claim_id)]
+        if start_index == 0:
+            return state
         if start_index > AUTOMATED_STAGES.index("extract"):
             state["extraction"] = self.store.load_extraction(claim_id)
         if start_index > AUTOMATED_STAGES.index("validate"):
@@ -370,10 +380,25 @@ class ClaimsPipeline:
         def body(record: dict) -> None:
             raw: list[RawDocument] = state.get("raw_documents") or []
             if not raw and state.get("documents"):
+                # Original bytes are not retained, so a reprocess re-reads the
+                # stored text through the same engine. That keeps the stage real
+                # (a broken reader surfaces as OCR_FAILURE on a reprocess, not
+                # as a silent skip) while everything the first pass learned from
+                # the actual bytes — type, page count and above all confidence,
+                # which clean stored text would otherwise inflate — is kept.
+                reread = []
+                for doc in state["documents"]:
+                    again = self.doc_ai.analyze(doc.full_text.encode("utf-8"),
+                                                f"{doc.filename or 'document'}.txt",
+                                                "text/plain")
+                    reread.append(doc.model_copy(update={
+                        "full_text": again.full_text or doc.full_text,
+                        "pages": again.pages or doc.pages}))
+                state["documents"] = reread
                 record["action"] = "reused-stored-text"
-                record["detail"] = {"documents": len(state["documents"]),
+                record["detail"] = {"documents": len(reread),
                                     "note": "original bytes are not retained; reprocessing "
-                                            "used the stored document text"}
+                                            "re-read the stored document text"}
                 return
             documents = [self.doc_ai.analyze(d.content, d.filename, d.media_type)
                          for d in raw]
@@ -428,12 +453,12 @@ class ClaimsPipeline:
             extraction: ClaimExtraction = state["extraction"]
             fields = extraction.fields()
             number = fields.get("policy.policy_number")
-            policy = (self.enrichment.policy.lookup_policy(str(number.value))
+            policy = (self.enrichment.lookup_policy(str(number.value))
                       if number is not None and number.is_present else None)
             state["policy"] = policy
             customer = None
             if policy and policy.get("customer_id"):
-                customer = self.enrichment.customer.lookup_customer(
+                customer = self.enrichment.lookup_customer(
                     customer_id=str(policy["customer_id"]))
             state["customer"] = customer
             record["detail"] = {"policy_found": policy is not None,
@@ -517,11 +542,13 @@ class ClaimsPipeline:
             needs_human = (classification.review_level != ReviewLevel.AUTO
                            or not report.passed)
             if needs_human:
-                approval = self.store.request_approval(claim_id,
-                                                       GateKind.RECORD_CREATION.value)
+                # The claim's status is the queue. Nothing is written to
+                # `claim_approvals` here: that table holds decisions a human
+                # made, and "the pipeline created a row in the approvals table"
+                # is one careless `status` default away from "the pipeline
+                # approved its own claim" (contract section 10).
                 self.store.update_claim(claim_id, status=ClaimStatus.PENDING_APPROVAL.value)
                 record["detail"] = {"gate": GateKind.RECORD_CREATION.value,
-                                    "approval_id": approval["id"],
                                     "review_level": classification.review_level.value,
                                     "validation_passed": report.passed}
                 record["action"] = "awaiting_approval"

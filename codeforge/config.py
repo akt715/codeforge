@@ -89,6 +89,7 @@ EDITABLE_RUNTIME_FIELDS = frozenset({
     "validation_timeout_seconds", "pipeline_concurrency",
     "sync_interval_minutes", "include_git_history", "public_base_url",
     "brand_name", "brand_accent",
+    "jury_jurors", "jury_auto",
 })
 EDITABLE_FIELDS = (EDITABLE_LLM_FIELDS | EDITABLE_BACKEND_FIELDS
                    | EDITABLE_CONNECTOR_FIELDS | EDITABLE_RUNTIME_FIELDS
@@ -348,6 +349,17 @@ class Settings(BaseSettings):
                                            # ("" = http://localhost:<api_port>)
     brand_name: str = "CodeForge"          # product name in the UI + client reports
     brand_accent: str = ""                 # hex accent color ("" = CodeForge indigo)
+
+    # --- trust layer ------------------------------------------------------
+    # Review jury: the same diff reviewed by several models, ideally from
+    # different vendors. Comma-separated `provider:model[=label]` entries,
+    # e.g. "anthropic:claude-sonnet-5, openai:gpt-5.1, ollama:qwen3-coder".
+    # Empty = one juror, the platform model (a jury of one still records a
+    # structured verdict, but agreement needs two or more).
+    jury_jurors: str = ""
+    # Convene the jury automatically when a coding workflow reaches its diff
+    # gate. Off by default: a jury multiplies review cost by its size.
+    jury_auto: bool = False
 
     # --- claims intake ----------------------------------------------------
     # Every value has a safe default: the claims module boots and processes a

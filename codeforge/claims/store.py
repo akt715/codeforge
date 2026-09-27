@@ -410,8 +410,10 @@ class ClaimStore:
         total = self.db.query_one("SELECT COUNT(*) AS n FROM claims")
         open_exceptions = self.db.query_one(
             "SELECT COUNT(*) AS n FROM claim_exceptions WHERE status = 'open'")
+        # Claims waiting on a human, read from the status column: the pipeline
+        # parks a claim by status and never writes an approvals row itself.
         pending = self.db.query_one(
-            "SELECT COUNT(*) AS n FROM claim_approvals WHERE status = 'pending'")
+            "SELECT COUNT(*) AS n FROM claims WHERE status = 'pending_approval'")
         confidence = self.db.query_one(
             "SELECT AVG(overall_confidence) AS c FROM claims WHERE overall_confidence > 0")
         return {

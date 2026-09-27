@@ -4,7 +4,8 @@ import { AgentInfo, api, BusEvent, Connector, ContextConfig, ContextSource, Flow
   Prompt, Repo, ResolveResult, RunTrace, Workflow } from "../api";
 import FlowCanvas, { CanvasHandle, NodeMeta } from "./FlowCanvas";
 import { CommandPalette, ContextMenu, EmptyState, Icon, MenuItem, Modal,
-  PaletteAction, Skeleton, toast, useLocalStorage } from "./ui";
+  PaletteAction, Skeleton, toast, useClaimCmdK, useLocalStorage } from "./ui";
+import { useLiveEvents, useLiveRefresh } from "../live";
 import WorkflowDetail, { WF_STATE_BADGE } from "./WorkflowDetail";
 
 /* Workflow Studio: flow list + template gallery, a zoomable drag-and-drop
@@ -54,43 +55,48 @@ function metaFor(nodeTypes: NodeType[]): (type: string) => NodeMeta {
   };
 }
 
-export default function Flows({ onNavigate, initial }: {
+export default function Flows({ onNavigate, initial, onViewChange }: {
   onNavigate?: (page: string) => void;
-  // Deep-link from Chat / Inbox: App passes a fresh object per click, so the
-  // identity-keyed effect re-fires even for the same target twice.
+  // Deep-link from the URL, Chat or Inbox: App passes a fresh object per
+  // navigation, so the identity-keyed effect re-fires even for the same
+  // target twice.
   initial?: StudioView | null;
+  // Reports in-studio navigation (list → designer → run monitor) so App can
+  // put it in the URL: refresh-safe, back-button-able, linkable.
+  onViewChange?: (view: StudioView) => void;
 }) {
   const [view, setView] = useState<View>(initial ?? { kind: "list" });
   const [nodeTypes, setNodeTypes] = useState<NodeType[]>([]);
 
   useEffect(() => { if (initial) setView(initial); }, [initial]);
+  const go = (next: View) => { setView(next); onViewChange?.(next); };
   useEffect(() => {
     api.get<NodeType[]>("/api/flows/node-types").then(setNodeTypes).catch(() => {});
   }, []);
 
   if (view.kind === "edit")
     return <Designer flowId={view.flowId} nodeTypes={nodeTypes} onNavigate={onNavigate}
-      onBack={() => setView({ kind: "list" })}
-      onRun={(runId) => setView({ kind: "run", runId })} />;
+      onBack={() => go({ kind: "list" })}
+      onRun={(runId) => go({ kind: "run", runId })} />;
   if (view.kind === "run")
     return <RunMonitor runId={view.runId} nodeTypes={nodeTypes}
-      onBack={() => setView({ kind: "list" })}
-      onRun={(runId) => setView({ kind: "run", runId })} />;
+      onBack={() => go({ kind: "list" })}
+      onRun={(runId) => go({ kind: "run", runId })} />;
   if (view.kind === "workflow")
     return (
       <div>
         <div className="row" style={{ marginBottom: 10 }}>
-          <button onClick={() => setView({ kind: "list" })}>
+          <button onClick={() => go({ kind: "list" })}>
             <Icon name="arrow-left" /> Back</button>
           <h1 style={{ margin: 0 }}>Code change</h1>
         </div>
         <WorkflowDetail workflowId={view.workflowId}
-          onRestarted={(id) => setView({ kind: "workflow", workflowId: id })} />
+          onRestarted={(id) => go({ kind: "workflow", workflowId: id })} />
       </div>
     );
-  return <FlowList onEdit={(id) => setView({ kind: "edit", flowId: id })}
-    onRun={(runId) => setView({ kind: "run", runId })}
-    onWorkflow={(id) => setView({ kind: "workflow", workflowId: id })} />;
+  return <FlowList onEdit={(id) => go({ kind: "edit", flowId: id })}
+    onRun={(runId) => go({ kind: "run", runId })}
+    onWorkflow={(id) => go({ kind: "workflow", workflowId: id })} />;
 }
 
 /* ================= list + templates + runs ================= */
@@ -110,14 +116,16 @@ function FlowList({ onEdit, onRun, onWorkflow }: {
     api.get<FlowDef[]>("/api/flows").then((f) => { setFlows(f); setLoaded(true); })
       .catch(() => setLoaded(true));
     api.get<FlowRun[]>("/api/flow-runs").then(setRuns).catch(() => {});
-    api.get<Workflow[]>("/api/workflows").then(setWorkflows).catch(() => {});
+    // summary rows: this list renders goal + state only, and the full view
+    // shipped every workflow's diff on every tick
+    api.get<Workflow[]>("/api/workflows?view=summary").then(setWorkflows).catch(() => {});
   };
   useEffect(() => {
-    refresh();
     api.get<FlowTemplate[]>("/api/flows/library").then(setTemplates).catch(() => {});
-    const t = setInterval(refresh, 3000);
-    return () => clearInterval(t);
   }, []);
+  // run/state changes are pushed; the 3 s poll survives only as the fallback
+  useLiveRefresh(refresh, { topics: ["flow.", "workflow."], fallbackMs: 3000,
+    safetyMs: 30000, filter: (e) => e.topic !== "workflow.progress" });
 
   const install = async (tid: string) => {
     try {
@@ -622,6 +630,7 @@ function Designer({ flowId, nodeTypes, onBack, onRun, onNavigate }: {
   onBack: () => void; onRun: (runId: string) => void;
   onNavigate?: (page: string) => void;
 }) {
+  useClaimCmdK();              // ⌘K opens the node palette while designing
   const [flow, setFlow] = useState<FlowDef | null>(null);
   const [nodes, setNodes] = useState<FlowNode[]>([]);
   const [edges, setEdges] = useState<FlowEdge[]>([]);
@@ -1745,6 +1754,17 @@ function describeEvent(e: BusEvent, runId: string, startedAt: number): ActivityL
   return null;
 }
 
+/* Union by event id, oldest first, capped — the log can be fed from both the
+   seed fetch and the push stream, and neither may duplicate the other. */
+function mergeEvents(cur: BusEvent[], more: BusEvent[], cap = 600): BusEvent[] {
+  if (!more.length) return cur;
+  const seen = new Set(cur.map((e) => e.id));
+  const fresh = more.filter((e) => !seen.has(e.id));
+  if (!fresh.length) return cur;
+  const all = cur.concat(fresh).sort((a, b) => a.ts - b.ts);
+  return all.length > cap ? all.slice(all.length - cap) : all;
+}
+
 function ActivityLog({ run }: { run: FlowRun }) {
   const [events, setEvents] = useState<BusEvent[]>([]);
   const [open, setOpen] = useLocalStorage("cf-activity-open", "1");
@@ -1753,14 +1773,19 @@ function ActivityLog({ run }: { run: FlowRun }) {
 
   const live = !["completed", "failed", "rejected", "cancelled"].includes(run.status);
 
-  useEffect(() => {
-    const load = () =>
-      api.get<BusEvent[]>("/api/events?limit=300").then(setEvents).catch(() => {});
-    load();
-    if (!live) return;
-    const t = setInterval(load, 1000);
-    return () => clearInterval(t);
-  }, [run.id, live]);
+  // Seeded from the ring buffer once, then fed by the push stream. The old
+  // loop re-fetched 300 events every second for as long as a run was open —
+  // the single busiest request in the whole API. The 1 s poll remains only as
+  // the fallback when the stream is unavailable.
+  const load = () =>
+    api.get<BusEvent[]>("/api/events?limit=300").then((evs) =>
+      setEvents((cur) => mergeEvents(cur, evs))).catch(() => {});
+  useLiveRefresh(load, { topics: [], fallbackMs: 1000, safetyMs: 60000,
+    enabled: live, filter: () => false }, [run.id]);
+  useEffect(() => { if (!live) load(); }, [run.id]);  // eslint-disable-line
+  useLiveEvents(["flow.", "workflow."], (e) => {
+    if (live) setEvents((cur) => mergeEvents(cur, [e]));
+  }, [live]);
 
   const lines = useMemo(() => {
     const out: ActivityLine[] = [];
@@ -1830,18 +1855,13 @@ const fmtTok = (n: number) =>
 function RunTraceCard({ runId, status }: { runId: string; status: string }) {
   const [trace, setTrace] = useState<RunTrace | null>(null);
 
-  useEffect(() => {
-    let alive = true;
-    const load = () => api.get<RunTrace>(`/api/flow-runs/${runId}/trace`)
-      .then((t) => { if (alive) setTrace(t); }).catch(() => {});
-    load();
-    // keep refreshing while the run is live; one final fetch on completion
-    if (!["completed", "failed", "rejected", "cancelled"].includes(status)) {
-      const t = setInterval(load, 3000);
-      return () => { alive = false; clearInterval(t); };
-    }
-    return () => { alive = false; };
-  }, [runId, status]);
+  const running = !["completed", "failed", "rejected", "cancelled"].includes(status);
+  const load = () => api.get<RunTrace>(`/api/flow-runs/${runId}/trace`)
+    .then(setTrace).catch(() => {});
+  // refreshed as nodes finish while the run is live; one final fetch after
+  useLiveRefresh(load, { topics: ["flow.node."], fallbackMs: 3000, safetyMs: 30000,
+    enabled: running, filter: (e) => e.run_id === runId }, [runId]);
+  useEffect(() => { if (!running) load(); }, [runId, status]);  // eslint-disable-line
 
   if (!trace) return null;
   const executed = trace.steps.filter((s) =>
@@ -1890,13 +1910,10 @@ function ChildGateBanner({ workflowId, onReview }: {
 }) {
   const [wf, setWf] = useState<Workflow | null>(null);
 
-  useEffect(() => {
-    const load = () =>
-      api.get<Workflow>(`/api/workflows/${workflowId}`).then(setWf).catch(() => {});
-    load();
-    const t = setInterval(load, 1500);
-    return () => clearInterval(t);
-  }, [workflowId]);
+  useLiveRefresh(() => {
+    api.get<Workflow>(`/api/workflows/${workflowId}`).then(setWf).catch(() => {});
+  }, { topics: ["workflow.transition", "workflow.awaiting_approval"], fallbackMs: 1500,
+       safetyMs: 20000, filter: (e) => e.workflow_id === workflowId }, [workflowId]);
 
   if (!wf || !wf.state.startsWith("AWAITING")) return null;
   const gate = wf.state === "AWAITING_PLAN_APPROVAL"
@@ -1938,23 +1955,17 @@ function RunMonitor({ runId, nodeTypes, onBack, onRun }: {
   const [pollEpoch, setPollEpoch] = useState(0);
   const nodeMeta = useMemo(() => metaFor(nodeTypes), [nodeTypes]);
 
-  useEffect(() => {
-    let t: ReturnType<typeof setInterval> | null = null;
-    const load = () =>
-      api.get<FlowRun>(`/api/flow-runs/${runId}`).then((r) => {
-        setRun(r);
-        // Stop polling once the run reaches a terminal status — otherwise
-        // this hits the API forever for as long as the tab stays open on
-        // a finished run.
-        if (["completed", "failed", "rejected", "cancelled"].includes(r.status) && t) {
-          clearInterval(t);
-          t = null;
-        }
-      }).catch(() => {});
-    load();
-    t = setInterval(load, 1000);
-    return () => { if (t) clearInterval(t); };
-  }, [runId, pollEpoch]);
+  // Refreshed by this run's own flow.* events; the 1 s poll is the fallback
+  // for when the push stream is unavailable. Polling stops once the run is
+  // terminal — otherwise a tab left open on a finished run polls forever.
+  const terminal = !!run && ["completed", "failed", "rejected", "cancelled"]
+    .includes(run.status);
+  const loadRun = () =>
+    api.get<FlowRun>(`/api/flow-runs/${runId}`).then(setRun).catch(() => {});
+  useLiveRefresh(loadRun, { topics: ["flow."], fallbackMs: 1000, safetyMs: 15000,
+    enabled: !terminal, filter: (e) => e.run_id === runId }, [runId]);
+  // a resume bumps the epoch: fetch once so a terminal run turns live again
+  useEffect(() => { if (pollEpoch) loadRun(); }, [pollEpoch]);  // eslint-disable-line
 
   if (!run) {
     return <div><Skeleton h={30} w={340} /><div style={{ marginTop: 12 }}>
