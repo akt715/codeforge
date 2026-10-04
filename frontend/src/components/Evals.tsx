@@ -1571,7 +1571,7 @@ function ComparePanel({ runs }: { runs: EvalRunSummary[] | null }) {
             </div>
           </div>
 
-          <div className="grid" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))" }}>
+          <div className="grid" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(min(280px, 100%), 1fr))" }}>
             <FlipList title="Stopped passing" ids={broke} tone="var(--red)"
               note="Passed in A, fails in B — read these first." />
             <FlipList title="Started passing" ids={fixed} tone="var(--green)"

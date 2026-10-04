@@ -92,8 +92,7 @@ export default function Prompts() {
   return (
     <div>
       <h1>Prompt Library</h1>
-      <div className="grid" style={{ gridTemplateColumns: "260px 1fr", gap: 16,
-        alignItems: "start" }}>
+      <div className="split-grid prompts">
 
         <div>
           <button className="primary" style={{ width: "100%", marginBottom: 10 }}

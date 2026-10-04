@@ -67,6 +67,8 @@ const ICON_PATHS: Record<string, ReactNode> = {
   bug: <><rect x="8" y="6" width="8" height="14" rx="4" /><path d="M19 7l-3 2M5 7l3 2M19 19l-3-2M5 19l3-2M20 13h-4M4 13h4M10 4l1 2M14 4l-1 2" /></>,
   download: <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3" />,
   radar: <><circle cx="12" cy="12" r="10" /><circle cx="12" cy="12" r="5" /><path d="M12 12l7-7" /></>,
+  menu: <path d="M4 7h16M4 12h16M4 17h16" />,
+  sidebar: <><rect x="3" y="3" width="18" height="18" rx="2" /><path d="M9 3v18" /></>,
 };
 
 export function Icon({ name, size = 15, className = "", spin = false }: {

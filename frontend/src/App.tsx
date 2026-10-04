@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, Attention, FlowDef, pollWhileVisible, Repo } from "./api";
 import type { StudioView } from "./components/Flows";
 import { CommandPalette, cmdKClaimed, DialogHost, Icon, PaletteAction, Skeleton,
@@ -89,7 +89,7 @@ const readTheme = (): ThemeMode => {
   catch { return "system"; }
 };
 
-function useTheme(): [ThemeMode, () => void] {
+function useTheme(): [ThemeMode, () => void, (m: ThemeMode) => void] {
   const [mode, setMode] = useState<ThemeMode>(readTheme);
   useEffect(() => {
     const root = document.documentElement;
@@ -97,7 +97,23 @@ function useTheme(): [ThemeMode, () => void] {
     else root.setAttribute("data-theme", mode);
     try { localStorage.setItem("cf-theme", mode); } catch { /* private mode */ }
   }, [mode]);
-  return [mode, () => setMode((m) => THEME_CYCLE[m])];
+  return [mode, () => setMode((m) => THEME_CYCLE[m]), setMode];
+}
+
+// Desktop sidebar can fold to an icon rail; the choice sticks across reloads.
+function useCollapsed(): [boolean, () => void] {
+  const [collapsed, setCollapsed] = useState(() => {
+    try { return localStorage.getItem("cf-nav-collapsed") === "1"; } catch { return false; }
+  });
+  const toggle = useCallback(() => setCollapsed((c) => {
+    try { localStorage.setItem("cf-nav-collapsed", c ? "0" : "1"); } catch { /* ignore */ }
+    return !c;
+  }), []);
+  return [collapsed, toggle];
+}
+
+function BrandMark({ size = 15 }: { size?: number }) {
+  return <span className="brand-mark" aria-hidden><Icon name="code" size={size} /></span>;
 }
 
 function PageFallback() {
@@ -115,10 +131,11 @@ function LiveDot() {
   const label = live === "live" ? "Live updates" : live === "connecting"
     ? "Connecting…" : "Polling (live stream unavailable)";
   return (
-    <div className="nav-item small muted version-row" title={label}>
+    <span className="live-status" title={label}>
       <span className={`live-dot ${live}`} />
-      <span>{live === "live" ? "Live" : live === "connecting" ? "Connecting" : "Polling"}</span>
-    </div>
+      <span className="live-label">
+        {live === "live" ? "Live" : live === "connecting" ? "Connecting" : "Polling"}</span>
+    </span>
   );
 }
 
@@ -138,7 +155,10 @@ export default function App() {
   const [needsReview, setNeedsReview] = useState(0);
   const [brand, setBrand] = useState("CodeForge");
   const [version, setVersion] = useState("");
-  const [theme, cycleTheme] = useTheme();
+  const [theme, cycleTheme, setTheme] = useTheme();
+  const [collapsed, toggleCollapsed] = useCollapsed();
+  const [navOpen, setNavOpen] = useState(false);     // mobile drawer
+  const mainRef = useRef<HTMLElement>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [paletteData, setPaletteData] = useState<PaletteData>(
     { attention: null, workflows: [], flows: [] });
@@ -174,6 +194,20 @@ export default function App() {
     document.title = `${PAGE_LABEL[page]} · ${brand}`;
   }, [page, brand]);
 
+  // A new page starts at the top (the panel is one shared scroller), and
+  // navigating from the mobile drawer closes it.
+  useEffect(() => {
+    mainRef.current?.scrollTo({ top: 0 });
+    setNavOpen(false);
+  }, [page]);
+
+  useEffect(() => {
+    if (!navOpen) return;
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setNavOpen(false); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [navOpen]);
+
   // The needs-review badge: pushed by gate/transition events, with a slow
   // safety poll (fast only if the live stream is unavailable).
   useLiveRefresh(() => {
@@ -208,11 +242,14 @@ export default function App() {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k" && !cmdKClaimed()) {
         e.preventDefault();
         setPaletteOpen((o) => !o);
+      } else if ((e.metaKey || e.ctrlKey) && e.key === "\\") {
+        e.preventDefault();
+        toggleCollapsed();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  }, [toggleCollapsed]);
 
   useEffect(() => {
     if (!paletteOpen) return;
@@ -259,6 +296,9 @@ export default function App() {
         title: "Ask the codebase / knowledge base…", run: () => go("chat") },
       { id: "act:theme", section: "Actions", icon: THEME_ICON[theme],
         title: `Theme: ${theme} → ${THEME_CYCLE[theme]}`, run: cycleTheme },
+      { id: "act:sidebar", section: "Actions", icon: "sidebar",
+        title: collapsed ? "Expand sidebar" : "Collapse sidebar", hint: "⌘\\",
+        run: toggleCollapsed },
     );
     for (const r of repos) {
       out.push({ id: `repo:${r.id}`, section: "Switch repository", icon: "git-branch",
@@ -275,26 +315,42 @@ export default function App() {
                  run: () => openStudio({ kind: "edit", flowId: f.id }) });
     }
     return out;
-  }, [paletteData, repos, repoId, theme, go, openStudio, cycleTheme, setRepoId, navigate]);
+  }, [paletteData, repos, repoId, theme, collapsed, go, openStudio, cycleTheme,
+      toggleCollapsed, setRepoId, navigate]);
 
   return (
-    <div className="layout">
-      <div className="sidebar">
-        <div className="logo">{brand === "CodeForge"
-          ? <>Code<span>Forge</span></> : brand}</div>
+    <div className={`layout${collapsed ? " collapsed" : ""}${navOpen ? " nav-open" : ""}`}>
+      <aside className="sidebar" aria-label="Sidebar">
+        <div className="sidebar-head">
+          <a className="brand" href="#/dashboard" title={brand}>
+            <BrandMark />
+            <span className="brand-name">{brand === "CodeForge"
+              ? <>Code<span>Forge</span></> : brand}</span>
+          </a>
+          <button className="ghost icon-btn collapse-btn" onClick={toggleCollapsed}
+            title={collapsed ? "Expand sidebar (⌘\\)" : "Collapse sidebar (⌘\\)"}
+            aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}>
+            <Icon name="sidebar" size={16} />
+          </button>
+          <button className="ghost icon-btn drawer-close" onClick={() => setNavOpen(false)}
+            aria-label="Close menu">
+            <Icon name="x" size={17} />
+          </button>
+        </div>
         <button className="palette-trigger" onClick={() => setPaletteOpen(true)}
-          title="Command palette">
+          title="Command palette (⌘K)">
           <Icon name="search" size={14} />
-          <span>Jump to…</span>
+          <span className="nav-label">Jump to…</span>
           <span className="kbd">⌘K</span>
         </button>
         {repos.length > 0 && (
-          <div style={{ padding: "0 4px 10px" }}>
-            <select style={{ width: "100%" }} value={repoId} aria-label="Repository"
+          <label className="repo-switch" title="Repository">
+            <Icon name="git-branch" size={14} />
+            <select value={repoId} aria-label="Repository"
               onChange={(e) => setRepoId(e.target.value)}>
               {repos.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
             </select>
-          </div>
+          </label>
         )}
         <nav className="nav-scroll" aria-label="Main">
           {NAV_GROUPS.map((group) => (
@@ -303,8 +359,10 @@ export default function App() {
               {group.items.map(({ id, icon }) => (
                 <a key={id} href={id === "flows" ? "#/flows" : `#/${id}`}
                   className={`nav-item ${page === id ? "active" : ""}`}
+                  title={collapsed ? PAGE_LABEL[id] : undefined}
+                  onClick={() => setNavOpen(false)}
                   aria-current={page === id ? "page" : undefined}>
-                  <Icon name={icon} size={15} />
+                  <Icon name={icon} size={16} />
                   <span className="nav-label">{PAGE_LABEL[id]}</span>
                   {id === "inbox" && needsReview > 0 &&
                     <span className="nav-badge">{needsReview}</span>}
@@ -314,16 +372,47 @@ export default function App() {
           ))}
         </nav>
         <div className="sidebar-foot">
-          <button className="ghost theme-toggle" title={`Theme: ${theme} (click to change)`}
-            onClick={cycleTheme}>
-            <Icon name={THEME_ICON[theme]} size={14} />
-            <span className="small muted" style={{ textTransform: "capitalize" }}>{theme}</span>
+          <div className="theme-seg" role="radiogroup" aria-label="Theme">
+            {(["system", "light", "dark"] as ThemeMode[]).map((m) => (
+              <button key={m} role="radio" aria-checked={theme === m}
+                className={theme === m ? "on" : ""} title={`${m[0].toUpperCase()}${m.slice(1)} theme`}
+                onClick={() => setTheme(m)}>
+                <Icon name={THEME_ICON[m]} size={14} />
+              </button>
+            ))}
+          </div>
+          <button className="ghost icon-btn theme-cycle" onClick={cycleTheme}
+            title={`Theme: ${theme} (click to change)`} aria-label="Change theme">
+            <Icon name={THEME_ICON[theme]} size={15} />
           </button>
-          <LiveDot />
-          {version && <div className="nav-item small muted version-row">v{version}</div>}
+          <div className="foot-meta">
+            <LiveDot />
+            {version && <span className="version">v{version}</span>}
+          </div>
         </div>
-      </div>
-      <main className="main">
+      </aside>
+      <div className="scrim" onClick={() => setNavOpen(false)} aria-hidden />
+      <main className="main" ref={mainRef}>
+        <header className="topbar">
+          <button className="ghost icon-btn" onClick={() => setNavOpen(true)}
+            aria-label="Open menu" aria-expanded={navOpen}>
+            <Icon name="menu" size={19} />
+          </button>
+          <div className="topbar-title">
+            <BrandMark size={13} />
+            <span>{PAGE_LABEL[page]}</span>
+          </div>
+          <a className="icon-btn" href="#/inbox" aria-label="Inbox">
+            <Icon name="inbox" size={18} />
+            {needsReview > 0 && <span className="nav-badge">{needsReview}</span>}
+          </a>
+          <button className="ghost icon-btn" onClick={() => setPaletteOpen(true)}
+            aria-label="Search and jump">
+            <Icon name="search" size={18} />
+          </button>
+        </header>
+        <div className="main-inner">
+        <div className={`page page-${page}`} key={page}>
         <Suspense fallback={<PageFallback />}>
           {page === "dashboard" && <Dashboard repos={repos} onChanged={refreshRepos}
             onOpen={(id) => { setRepoId(id); go("pipeline"); }}
@@ -351,6 +440,8 @@ export default function App() {
           {page === "admin" && <Admin />}
           {page === "settings" && <Settings />}
         </Suspense>
+        </div>
+        </div>
       </main>
       {paletteOpen && <CommandPalette actions={actions}
         placeholder="Jump to a page, gate, code change, workflow or repository…"

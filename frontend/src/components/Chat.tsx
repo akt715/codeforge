@@ -509,7 +509,7 @@ export default function Chat({ repo, onOpenStudio }: {
 
   return (
     <div>
-      <div className="row spread" style={{ alignItems: "center" }}>
+      <div className="row spread chat-head" style={{ alignItems: "center" }}>
         <h1 style={{ margin: 0 }}>Agent Chat{repo ? ` — ${repo.name}` : ""}</h1>
         {history.length > 0 && (
           // Resume any past conversation for this repo. They persist in the DB,
@@ -709,8 +709,8 @@ export default function Chat({ repo, onOpenStudio }: {
           )}
           <div ref={bottom} />
         </div>
-        <div className="row" style={{ marginTop: 10 }}>
-          <input style={{ flex: 1 }} placeholder="How does authentication work?"
+        <div className="chat-composer">
+          <input placeholder="How does authentication work?"
             value={text} onChange={(e) => setText(e.target.value)}
             onKeyDown={(e) => e.key === "Enter" && !busy && send()} />
           <button className="primary" disabled={busy} onClick={send}>Send</button>

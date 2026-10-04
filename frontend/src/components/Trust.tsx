@@ -153,8 +153,7 @@ function Overview({ repo, onOpenStudio, onTab }: {
           sub={<>key <code className="inline-code">{data.evidence.key_id}</code></>} />
       </div>
 
-      <div className="grid" style={{ gridTemplateColumns: "minmax(0, 2fr) minmax(260px, 1fr)",
-        alignItems: "start", marginTop: 12 }}>
+      <div className="split-grid trust" style={{ gap: 12, marginTop: 12 }}>
         <div className="card" style={{ marginBottom: 0 }}>
           <div className="row spread">
             <h3 style={{ margin: 0 }}>Recent code changes</h3>
@@ -357,7 +356,7 @@ function Settings() {
   const dirty = spec !== cfg.spec || auto !== cfg.auto;
   const shown = checked ?? cfg;
   return (
-    <div className="grid" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(380px, 1fr))",
+    <div className="grid" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(min(380px, 100%), 1fr))",
       alignItems: "start" }}>
       <div className="card">
         <h3 style={{ marginTop: 0 }}><Icon name="scale" size={14} /> Review jury</h3>

@@ -46,7 +46,7 @@ export default function Evidence({ onOpenStudio }: { onOpenStudio: (v: StudioVie
   const cli = `python -m codeforge.trust.evidence verify pack.json --key ${ledger.key.public_key}`;
   return (
     <>
-      <div className="grid" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(360px, 1fr))",
+      <div className="grid" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(min(360px, 100%), 1fr))",
         alignItems: "start" }}>
         <div className="card">
           <div className="row spread">

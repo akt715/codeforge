@@ -116,14 +116,18 @@ function GettingStarted({ repos, onNavigate }:
         <button className="ghost small" title="dismiss"
           onClick={() => setDismissed("1")}><Icon name="x" size={13} /></button>
       </div>
+      <div className="progress-outer" style={{ height: 4, marginTop: 10 }}>
+        <div className="progress-inner"
+          style={{ width: `${((steps.length - remaining) / steps.length) * 100}%` }} />
+      </div>
       <div style={{ marginTop: 8 }}>
         {steps.map((s) => (
-          <div key={s.label} className="row" style={{ gap: 10, padding: "5px 0",
-            cursor: s.page && !s.done ? "pointer" : "default",
-            opacity: s.done ? 0.55 : 1 }}
+          <div key={s.label} className={`gs-step${s.done ? " done" : ""}`}
+            style={{ cursor: s.page && !s.done ? "pointer" : "default" }}
             onClick={() => s.page && !s.done && onNavigate(s.page)}>
-            <Icon name={s.done ? "check" : "play"} size={13} />
-            <span style={{ textDecoration: s.done ? "line-through" : "none" }}>
+            <span className="gs-dot"><Icon name={s.done ? "check" : "chevron-right"} size={12} /></span>
+            <span style={{ flex: 1, minWidth: 0,
+              textDecoration: s.done ? "line-through" : "none" }}>
               <strong>{s.label}</strong>
               <span className="muted small"> — {s.hint}</span>
             </span>

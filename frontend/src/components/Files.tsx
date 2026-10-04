@@ -49,7 +49,7 @@ export default function Files({ repo }: { repo: Repo | null }) {
     <div>
       <h1>File Explorer — {repo.name}</h1>
       <div className="row" style={{ alignItems: "flex-start" }}>
-        <div style={{ width: 340, flexShrink: 0 }}>
+        <div className="split-side">
           <input style={{ width: "100%", marginBottom: 8 }}
             placeholder="Filter… (also scopes Truncate to a folder)"
             value={filter} onChange={(e) => setFilter(e.target.value)} />

@@ -65,18 +65,35 @@ function rehypeFilenameFence() {
 let mermaidPromise: Promise<typeof import("mermaid").default> | null = null;
 
 function loadMermaid() {
-  if (!mermaidPromise) {
-    mermaidPromise = import("mermaid").then((m) => {
-      m.default.initialize({
-        startOnLoad: false,
-        theme: "dark",
-        securityLevel: "strict",
-        fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
-      });
-      return m.default;
-    });
-  }
+  if (!mermaidPromise) mermaidPromise = import("mermaid").then((m) => m.default);
   return mermaidPromise;
+}
+
+/* Diagrams take their palette from the live theme tokens, re-read on every
+   render, so a diagram drawn in light mode isn't a block of dark-theme boxes.
+   Only literal hex tokens are passed: mermaid's color math can't parse
+   color-mix(). */
+function mermaidConfig() {
+  const s = getComputedStyle(document.documentElement);
+  const v = (name: string, fallback: string) => s.getPropertyValue(name).trim() || fallback;
+  return {
+    startOnLoad: false,
+    securityLevel: "strict" as const,
+    theme: "base" as const,
+    darkMode: s.colorScheme === "dark",
+    fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+    themeVariables: {
+      background: v("--bg2", "#FFFFFF"),
+      primaryColor: v("--bg3", "#F0F0F3"),
+      primaryTextColor: v("--fg", "#16181D"),
+      primaryBorderColor: v("--divider", "#D2D4DA"),
+      secondaryColor: v("--bg2", "#FFFFFF"),
+      tertiaryColor: v("--bg", "#FAFAFB"),
+      lineColor: v("--muted", "#878C96"),
+      textColor: v("--fg2", "#555A64"),
+      fontSize: "13px",
+    },
+  };
 }
 
 let diagramSeq = 0;
@@ -90,7 +107,7 @@ function Mermaid({ code }: { code: string }) {
     setSvg(""); setFailed(false);
     const id = `mmd-${++diagramSeq}`;
     loadMermaid()
-      .then((mermaid) => mermaid.render(id, code))
+      .then((mermaid) => { mermaid.initialize(mermaidConfig()); return mermaid.render(id, code); })
       .then((res) => { if (alive) setSvg(res.svg); })
       .catch(() => { if (alive) setFailed(true); });
     return () => { alive = false; };
