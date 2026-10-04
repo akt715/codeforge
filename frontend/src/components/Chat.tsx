@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { api, BusEvent, FlowNode, FlowEdge, Repo } from "../api";
 import Markdown from "./Markdown";
-import { Icon, toast } from "./ui";
+import { Icon, toast, confirmDialog } from "./ui";
 import { StudioView } from "./Flows";
 
 /* One thing the agent did on the way to an answer. `kind` drives how it is
@@ -132,7 +132,7 @@ export default function Chat({ repo, onOpenStudio }: {
   };
 
   const deleteConversation = async (cid: string, title: string) => {
-    if (!window.confirm(
+    if (!await confirmDialog(
       `Delete "${title || "Untitled"}"?\n\nThis removes the transcript and any `
       + "pending actions in it. It cannot be undone.")) return;
     try {
@@ -343,7 +343,7 @@ export default function Chat({ repo, onOpenStudio }: {
       await api.post("/api/knowledge/save-response",
         { scope: "personal", content, conversation_id: convoId });
       setSaved((s) => new Set(s).add(i));
-    } catch (e) { alert(e); }
+    } catch (e) { toast(e, "error"); }
   };
 
   // Smooth-scroll only when a *new* message is appended; during token streaming

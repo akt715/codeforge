@@ -912,14 +912,15 @@ class MockProvider(LLMProvider):
                 "migration_requirements": "None", "breaking_changes": [],
                 "estimated_complexity": "trivial", "confidence": 0.99,
             })
-        if "TASK:generate" in system:
+        if "TASK:generate" in system or "TASK:edit" in system:
             marker = "// CodeForge mock change" if any(
                 h in user_text for h in (".ts", ".js")) else "# CodeForge mock change"
-            current = ""
-            if "CURRENT CONTENT" in user_text:
-                current = user_text.split("CURRENT CONTENT", 1)[1].split("```", 2)[1]
-                current = current.split("\n", 1)[1] if "\n" in current else current
-            return f"```\n{current.rstrip()}\n\n{marker}\n```"
+            current, fence = _mock_current_content(user_text)
+            if "TASK:edit" in system:
+                last = next((ln for ln in reversed(current.split("\n")) if ln.strip()), "")
+                return (f"<<<<<<< SEARCH\n{last}\n=======\n{last}\n\n{marker}\n"
+                        f">>>>>>> REPLACE")
+            return f"{fence}\n{current.rstrip()}\n\n{marker}\n{fence}"
         if "TASK:review" in system:
             model = str(getattr(self.settings, "llm_model", "") or "").lower()
             if "strict" in model:
@@ -967,6 +968,17 @@ class MockProvider(LLMProvider):
             return ("(mock) Based on the retrieved context, here is what I found:\n\n"
                     + user_text[:500])
         return "(mock response)"
+
+
+def _mock_current_content(user_text: str) -> tuple[str, str]:
+    """The target file and its fence from a generate/edit prompt."""
+    if "CURRENT CONTENT" not in user_text:
+        return "", "```"
+    after = user_text.split("CURRENT CONTENT", 1)[1].split("\n", 1)[1]
+    fence, _, rest = after.partition("\n")
+    fence = fence.strip() or "```"
+    body, _, _ = rest.partition(f"\n{fence}\n")
+    return body, fence
 
 
 def _mock_strict_review(user_text: str) -> dict:

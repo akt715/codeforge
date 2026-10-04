@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { api, Prompt } from "../api";
 import Markdown from "./Markdown";
+import { confirmDialog, toast } from "./ui";
 
 const VAR_RE = /\{\{\s*(\w+)\s*\}\}/g;
 const detectVars = (tpl: string) => [...new Set([...tpl.matchAll(VAR_RE)].map((m) => m[1]))];
@@ -58,14 +59,14 @@ export default function Prompts() {
         : await api.post<Prompt>("/api/prompts", body);
       await refresh();
       load(saved);
-    } catch (e) { alert(e); } finally { setBusy(false); }
+    } catch (e) { toast(e, "error"); } finally { setBusy(false); }
   };
 
   const remove = async () => {
-    if (!selected || !confirm(`Delete prompt "${name}" and its history?`)) return;
+    if (!selected || !await confirmDialog(`Delete prompt "${name}" and its history?`)) return;
     setBusy(true);
     try { await api.del(`/api/prompts/${selected}`); await refresh(); load(null); }
-    catch (e) { alert(e); } finally { setBusy(false); }
+    catch (e) { toast(e, "error"); } finally { setBusy(false); }
   };
 
   const rollback = async (version: number) => {
@@ -75,7 +76,7 @@ export default function Prompts() {
       await refresh();
       load(restored);
       setShowVersions(true);
-    } catch (e) { alert(e); } finally { setBusy(false); }
+    } catch (e) { toast(e, "error"); } finally { setBusy(false); }
   };
 
   const runTest = async () => {
@@ -85,7 +86,7 @@ export default function Prompts() {
     try {
       setTestResult(await api.post(`/api/prompts/${selected}/test`,
         { variables: vars, max_tokens: 1000 }));
-    } catch (e) { alert(e); } finally { setBusy(false); }
+    } catch (e) { toast(e, "error"); } finally { setBusy(false); }
   };
 
   return (

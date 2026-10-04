@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, FileTask, Repo, Run } from "../api";
-import { Icon, toast } from "./ui";
+import { Icon, toast, confirmDialog } from "./ui";
 
 function fmtDur(s?: number | null): string {
   if (s == null) return "—";
@@ -75,7 +75,7 @@ export default function Pipeline({ repo }: { repo: Repo | null }) {
   if (!repo) return <div className="muted">Add a repository first.</div>
 
   const act = (action: string) =>
-    api.post(`/api/runs/${selected}/${action}`).then(refresh).catch((e) => alert(e));
+    api.post(`/api/runs/${selected}/${action}`).then(refresh).catch((e) => toast(e, "error"));
 
   // Start a full re-index or an incremental sync. If a previous run is wedged
   // active (e.g. stuck in the linking stage), the API returns 409 — offer to
@@ -102,10 +102,11 @@ export default function Pipeline({ repo }: { repo: Repo | null }) {
       const msg = e instanceof Error ? e.message : String(e);
       if (msg.startsWith("409")) {
         const blocker = runs.find((r) => ACTIVE.has(r.status));
-        const ok = window.confirm(
+        const ok = await confirmDialog(
           `A ${blocker?.kind ?? ""} run is already in progress for this repo`
           + `${blocker ? ` (${blocker.status})` : ""}.\n\n`
-          + "Cancel it and start a new run?");
+          + "Cancel it and start a new run?", { confirmLabel: "Cancel it and restart",
+            danger: true });
         if (ok && blocker) {
           try {
             await api.post(`/api/runs/${blocker.id}/cancel`);
@@ -266,11 +267,11 @@ export default function Pipeline({ repo }: { repo: Repo | null }) {
                     <td className="row" style={{ gap: 4 }}>
                       <button className="small" onClick={() =>
                         api.post(`/api/runs/${selected}/reprocess`, { paths: [f.path] })
-                          .then(refresh).catch((e) => alert(e))}>↻</button>
+                          .then(refresh).catch((e) => toast(e, "error"))}>↻</button>
                       {["pending", "failed"].includes(f.status) && (
                         <button className="small" onClick={() =>
                           api.post(`/api/runs/${selected}/skip`, { paths: [f.path] })
-                            .then(refresh).catch((e) => alert(e))}>skip</button>
+                            .then(refresh).catch((e) => toast(e, "error"))}>skip</button>
                       )}
                     </td>
                   </tr>
@@ -292,7 +293,7 @@ export default function Pipeline({ repo }: { repo: Repo | null }) {
               <button onClick={() => {
                 const el = document.getElementById("folder-input") as HTMLInputElement;
                 api.post(`/api/runs/${selected}/reprocess`, { folder: el.value })
-                  .then(refresh).catch((e) => alert(e));
+                  .then(refresh).catch((e) => toast(e, "error"));
               }}>Reprocess folder</button>
             </div>
           </div>

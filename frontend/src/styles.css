@@ -1075,3 +1075,8 @@ tr.trial-detail > td { background: var(--bg) !important; padding: 10px 12px; }
 .check-list li.ok .icon { color: var(--green); }
 .check-list li.bad .icon { color: var(--red); }
 .check-list li.info .icon { color: var(--yellow); }
+
+/* destructive confirm button in dialogs */
+button.danger-solid { background: var(--red); border-color: var(--red); color: #fff; }
+button.danger-solid:hover { background: color-mix(in srgb, var(--red) 85%, black);
+  border-color: var(--red); }

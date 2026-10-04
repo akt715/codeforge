@@ -34,7 +34,7 @@ import {
   CrawlStarted, KnowledgeSourceStatus,
   api, isCrawlActive, isSyncedKind, knowledgeSourceApi as ksApi, knowledgeSourceBody,
 } from "../api";
-import { EmptyState, Icon, Modal, toast } from "./ui";
+import { EmptyState, Icon, Modal, toast, confirmDialog } from "./ui";
 
 /* Polling cadence for the fallback feed. Slower than the stream is not a
    compromise — a crawl page takes far longer than this, so 2.5s loses nothing
@@ -820,7 +820,7 @@ function SourceCard({ source, onChanged, onRemoved }: {
 
   const remove = async () => {
     const unit = source.kind === "website" ? "page" : "file";
-    if (!confirm(
+    if (!await confirmDialog(
       `Delete “${source.name}”?\n\nThis removes the source, every ${unit} indexed `
       + `from it (${count(pages, unit)}), and the `
       + `${count(chunks, "chunk")} they were indexed as. Anything `

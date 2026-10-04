@@ -5,9 +5,8 @@
 import { useEffect, useState } from "react";
 import {
   api, ApiKey, AuditEntry, Connector, getApiToken, NodeType, Policy,
-  setApiToken, UsageAgg, UsageSnapshot,
-} from "../api";
-import { Icon, toast } from "./ui";
+  setApiToken, UsageAgg, UsageSnapshot, pollWhileVisible } from "../api";
+import { Icon, toast, confirmDialog } from "./ui";
 
 const TABS = [
   ["keys", "Access keys"],
@@ -44,7 +43,7 @@ function KeysTab() {
   };
 
   const revoke = async (k: ApiKey) => {
-    if (!confirm(`Revoke key “${k.name}”? Clients using it lose access immediately.`)) return;
+    if (!await confirmDialog(`Revoke key “${k.name}”? Clients using it lose access immediately.`)) return;
     try { await api.del(`/api/keys/${k.key_id}`); load(); }
     catch (e) { toast(e, "error"); }
   };
@@ -300,9 +299,7 @@ function UsageTab() {
   useEffect(() => {
     const load = () =>
       api.get<UsageSnapshot>("/api/usage").then(setUsage).catch(() => {});
-    load();
-    const t = setInterval(load, 5000);
-    return () => clearInterval(t);
+    return pollWhileVisible(load, 5000);
   }, []);
 
   if (!usage) return <div className="muted">Loading…</div>;

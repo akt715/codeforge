@@ -23,7 +23,7 @@ import {
   EvalToolCall, EvalTrace, MetricScore, MetricSummary, TestCase,
   api, evalsApi,
 } from "../api";
-import { EmptyState, Icon, Skeleton, toast } from "./ui";
+import { EmptyState, Icon, Skeleton, toast, confirmDialog } from "./ui";
 
 /* ---------------- shared helpers ---------------- */
 
@@ -1878,7 +1878,7 @@ function DatasetsPanel({ datasets, error, onRefresh, onOpen, onRun }: {
   const [manual, setManual] = useState(false);
 
   const remove = async (d: EvalDatasetSummary) => {
-    if (!confirm(`Delete “${d.name}”?\n\nThis removes the dataset and its `
+    if (!await confirmDialog(`Delete “${d.name}”?\n\nThis removes the dataset and its `
       + `${count(d.n_cases ?? 0, "case")}. Runs already measured against it keep `
       + `their results, but the expected answers behind those results go away, so `
       + `their case detail will show what happened without what was asked for.`)) return;

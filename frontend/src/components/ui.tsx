@@ -145,6 +145,87 @@ export function Modal({ title, onClose, children, width = 520 }: {
   );
 }
 
+/* ---------------- dialogs: confirm / prompt ----------------
+   Promise-returning replacements for window.confirm / window.prompt. The
+   native ones block the whole tab (live updates freeze behind them), cannot be
+   styled or themed, and some embedded browsers suppress them outright — which
+   silently turns "Delete?" into "no" and "Why reject?" into an empty reason. */
+
+interface DialogReq {
+  id: number; title: string; message?: string; confirmLabel: string; danger: boolean;
+  input?: { placeholder: string; initial: string; multiline: boolean };
+  resolve: (v: string | null) => void;
+}
+let dialogSeq = 0;
+const dialogListeners = new Set<(d: DialogReq) => void>();
+
+function openDialog(req: Omit<DialogReq, "id" | "resolve">): Promise<string | null> {
+  return new Promise((resolve) => {
+    const d = { ...req, id: ++dialogSeq, resolve };
+    if (dialogListeners.size === 0) {        // no host mounted (tests): fall back
+      resolve(req.input ? window.prompt(req.title, req.input.initial)
+        : (window.confirm(req.message ? `${req.title}\n\n${req.message}` : req.title) ? "" : null));
+      return;
+    }
+    dialogListeners.forEach((fn) => fn(d));
+  });
+}
+
+/** Styled confirm: resolves true when confirmed. */
+export async function confirmDialog(text: string, opts: {
+  message?: string; confirmLabel?: string; danger?: boolean } = {}): Promise<boolean> {
+  // "Question?\n\nDetails…" (the window.confirm convention) → title + body
+  const [title, ...rest] = text.split("\n\n");
+  const verb = /^(delete|revoke|remove|cancel)\b/i.exec(title)?.[1];
+  const r = await openDialog({ title, message: opts.message ?? (rest.join("\n\n") || undefined),
+    confirmLabel: opts.confirmLabel ?? (verb ? verb[0].toUpperCase() + verb.slice(1).toLowerCase()
+      : "Confirm"),
+    danger: opts.danger ?? Boolean(verb && verb.toLowerCase() !== "cancel") });
+  return r !== null;
+}
+
+/** Styled prompt: resolves the text, or null when cancelled. */
+export function promptDialog(title: string, opts: {
+  message?: string; placeholder?: string; initial?: string; confirmLabel?: string;
+  danger?: boolean; multiline?: boolean } = {}): Promise<string | null> {
+  return openDialog({ title, message: opts.message, confirmLabel: opts.confirmLabel ?? "OK",
+    danger: opts.danger ?? false,
+    input: { placeholder: opts.placeholder ?? "", initial: opts.initial ?? "",
+      multiline: opts.multiline ?? false } });
+}
+
+export function DialogHost() {
+  const [queue, setQueue] = useState<DialogReq[]>([]);
+  const [text, setText] = useState("");
+  useEffect(() => {
+    const push = (d: DialogReq) => setQueue((q) => [...q, d]);
+    dialogListeners.add(push);
+    return () => { dialogListeners.delete(push); };
+  }, []);
+  const cur = queue[0];
+  useEffect(() => { if (cur) setText(cur.input?.initial ?? ""); }, [cur?.id]);  // eslint-disable-line
+  if (!cur) return null;
+  const done = (v: string | null) => { cur.resolve(v); setQueue((q) => q.slice(1)); };
+  return (
+    <Modal title={cur.title} onClose={() => done(null)} width={460}>
+      <form onSubmit={(e) => { e.preventDefault(); done(cur.input ? text : ""); }}>
+        {cur.message && <p className="small" style={{ margin: "0 0 10px", whiteSpace: "pre-wrap",
+          color: "var(--fg2)" }}>{cur.message}</p>}
+        {cur.input && (cur.input.multiline
+          ? <textarea autoFocus rows={3} value={text} placeholder={cur.input.placeholder}
+              onChange={(e) => setText(e.target.value)} />
+          : <input autoFocus style={{ width: "100%" }} value={text}
+              placeholder={cur.input.placeholder} onChange={(e) => setText(e.target.value)} />)}
+        <div className="row" style={{ justifyContent: "flex-end", marginTop: 12 }}>
+          <button type="button" onClick={() => done(null)}>Cancel</button>
+          <button type="submit" autoFocus={!cur.input}
+            className={cur.danger ? "danger-solid" : "primary"}>{cur.confirmLabel}</button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
 /* ---------------- command palette (Cmd/Ctrl+K) ---------------- */
 
 export interface PaletteAction {

@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, Repo } from "../api";
+import { confirmDialog } from "./ui";
 
 export default function Files({ repo }: { repo: Repo | null }) {
   const [files, setFiles] = useState<{ path: string; language: string; loc: number }[]>([]);
@@ -30,7 +31,7 @@ export default function Files({ repo }: { repo: Repo | null }) {
   const scopeLabel = folder ? `folder “${folder}/”` : "the ENTIRE repository index";
 
   const truncate = async () => {
-    if (!window.confirm(
+    if (!await confirmDialog(
       `Remove all ingested data (graph + embeddings) for ${scopeLabel}?\n\n` +
       "The repository stays registered; run a re-index or sync to rebuild.")) return;
     setTruncating(true); setNotice("");

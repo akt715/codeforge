@@ -1,0 +1,1191 @@
+diff --git a/codeforge/agents/generator.py b/codeforge/agents/generator.py
+index 459a2a87..d83dcecf 100644
+--- a/codeforge/agents/generator.py
++++ b/codeforge/agents/generator.py
+@@ -31,6 +31,37 @@ Rules:
+   the current file or the related context.
+ - If the plan action is "create", write the full new file."""
+ 
++EDIT_SYSTEM = """TASK:edit
++You are a precise senior engineer implementing ONE file change from an
++approved plan. The target file is large, so do NOT return the whole file.
++Return only SEARCH/REPLACE edit blocks, as many as the change needs:
++
++<<<<<<< SEARCH
++exact existing lines, copied character for character (indentation included)
++=======
++the lines that replace them
++>>>>>>> REPLACE
++
++Rules:
++- Each SEARCH must match exactly ONE place in the current file — include a
++  few surrounding lines if a snippet alone would be ambiguous.
++- Change only what the plan requires; preserve formatting and style.
++- Preserve the public interface unless the plan explicitly says to change it,
++  and keep the callers shown in RELATED CONTEXT working.
++- Do not invent APIs: only call what appears in the file or the context.
++- No explanations outside the blocks."""
++
++#: Above this many characters a file is edited with SEARCH/REPLACE blocks, not
++#: rewritten whole. A whole-file rewrite needs the model to reproduce every
++#: line within its output budget; past ~24 KB (≈7k tokens) that budget, not the
++#: model, decides where the file ends — and before this limit existed, files
++#: over 40 KB were also cut in the *prompt*, so the model was asked to return
++#: "the complete file" having seen only its first 40 KB. Either way the tail of
++#: the file was deleted, silently.
++WHOLE_FILE_LIMIT = 24_000
++#: Edit mode sends the whole file; beyond this it is refused, not truncated.
++EDIT_MODE_LIMIT = 600_000
++
+ 
+ class CodeGenerator:
+     def __init__(self, llm: LLMProvider, retriever: Retriever, executor: ExecutionEngine,
+@@ -121,27 +152,131 @@ class CodeGenerator:
+             "its public interface incompatibly — keep these call sites working:"
+             if dependents else
+             "No in-repo code was found depending on this file's interface.")
+-        user = (
++        header = (
+             f"PLAN SUMMARY: {plan.get('summary', '')}\n"
+             f"GOAL: {plan.get('goal', '')}\n\n"
+             f"TARGET FILE: {change['path']} (action: {change.get('action', 'modify')})\n"
+             f"REASON: {change['reason']}\n"
+             f"EXPECTED IMPACT: {change.get('expected_impact', '')}\n\n"
+             f"DEPENDENTS & RELATED CONTEXT ({dep_note}):\n"
+-            f"{ctx.as_prompt(max_chars=8000)}\n\n"
+-            f"CURRENT CONTENT of {change['path']}:\n```\n{current[:40000]}\n```\n\n"
+-            "Return the complete new file content in one fenced code block."
+-        )
++            f"{ctx.as_prompt(max_chars=8000)}\n\n")
++        # A fence longer than any backtick run inside the file: a README or a
++        # test holding ``` would otherwise close the block early, and the
++        # extracted "complete file" would end at its first code sample.
++        fence = fence_for(current)
++        large = change.get("action", "modify") != "create" and len(current) > WHOLE_FILE_LIMIT
++        if large:
++            if len(current) > EDIT_MODE_LIMIT:
++                raise ValueError(f"{change['path']} is {len(current):,} characters — too large "
++                                 "to edit safely in one model call; split the change")
++            user = (header + f"CURRENT CONTENT of {change['path']} "
++                             f"(fenced with {fence}):\n{fence}\n{current}\n{fence}\n\n"
++                             "Return SEARCH/REPLACE blocks only.")
++            reply = self.llm.complete(EDIT_SYSTEM, [{"role": "user", "content": user}],
++                                      max_tokens=16000)
++            return apply_edit_blocks(current, reply)
++        user = (header + f"CURRENT CONTENT of {change['path']} "
++                         f"(fenced with {fence}):\n{fence}\n{current}\n{fence}\n\n"
++                         f"Return the complete new file content in one code block fenced "
++                         f"with exactly {fence} (the file may itself contain shorter fences).")
+         reply = self.llm.complete(GENERATE_SYSTEM, [{"role": "user", "content": user}],
+                                   max_tokens=16000)
+-        return _extract_code_block(reply, fallback=current)
++        return _extract_code_block(reply, fallback=current, min_fence=len(fence))
++
++
++def fence_for(text: str) -> str:
++    """A backtick fence longer than any backtick run in `text` (CommonMark:
++    a fence closes only on a run at least as long as the one that opened it)."""
++    longest = max((len(m) for m in re.findall(r"`+", text or "")), default=0)
++    return "`" * max(3, longest + 1)
+ 
+ 
+-def _extract_code_block(text: str, fallback: str = "") -> str:
+-    blocks = re.findall(r"```[a-zA-Z0-9]*\n(.*?)```", text, re.S)
++_FENCE_LINE = re.compile(r"^(`{3,}|~{3,})([^`]*)$")
++
++
++def _code_blocks(text: str) -> tuple[list[tuple[int, str]], bool]:
++    """(opening fence length, body) for each fenced block in `text`, honouring
++    fence length; and whether a block was left open (the reply was cut off)."""
++    blocks: list[tuple[int, str]] = []
++    lines = text.split("\n")
++    i = 0
++    while i < len(lines):
++        m = _FENCE_LINE.match(lines[i].strip())
++        if not m:
++            i += 1
++            continue
++        opener = m.group(1)
++        body: list[str] = []
++        j = i + 1
++        closed = False
++        while j < len(lines):
++            stripped = lines[j].strip()
++            if (stripped and set(stripped) == {opener[0]}
++                    and len(stripped) >= len(opener)):
++                closed = True
++                break
++            body.append(lines[j])
++            j += 1
++        if not closed:
++            return blocks, True
++        blocks.append((len(opener), "\n".join(body)))
++        i = j + 1
++    return blocks, False
++
++
++def _extract_code_block(text: str, fallback: str = "", min_fence: int = 3) -> str:
++    blocks, unclosed = _code_blocks(text)
++    if unclosed:
++        # Writing a half file would delete everything after the cut.
++        raise ValueError("the model's reply was cut off inside the code block — "
++                         "refusing to write a truncated file")
++    if blocks and min_fence > 3 and not any(n >= min_fence for n, _ in blocks):
++        # The file contains ``` itself; a reply fenced with ``` was split at
++        # the file's first inner fence, and any piece of it would be a partial file.
++        raise ValueError("the model fenced the file with a fence the file itself "
++                         "contains — its reply cannot be split safely")
+     if blocks:
+-        return max(blocks, key=len).rstrip() + "\n"
++        usable = [b for n, b in blocks if n >= min_fence] or [b for _, b in blocks]
++        return max(usable, key=len).rstrip() + "\n"
+     stripped = text.strip()
+     if stripped and "```" not in stripped:
+         return stripped + "\n"
+     raise ValueError("model reply contained no code block")
++
++
++_EDIT_BLOCK = re.compile(
++    r"^<{5,9} SEARCH[^\n]*\n(.*?)^={5,9}[ \t]*\n(.*?)^>{5,9} REPLACE[^\n]*$",
++    re.S | re.M)
++
++
++def apply_edit_blocks(current: str, reply: str) -> str:
++    """Apply SEARCH/REPLACE blocks to `current`. Every SEARCH must match
++    exactly once (after tolerating trailing-whitespace differences); anything
++    else fails the file loudly rather than guessing where an edit belongs."""
++    blocks = _EDIT_BLOCK.findall(reply)
++    if not blocks:
++        raise ValueError("the model returned no SEARCH/REPLACE blocks for a large file")
++    text = current
++    for n, (search, replace) in enumerate(blocks, 1):
++        if not search.strip():
++            raise ValueError(f"edit block {n} has an empty SEARCH")
++        count = text.count(search)
++        if count == 1:
++            text = text.replace(search, replace, 1)
++            continue
++        if count > 1:
++            raise ValueError(f"edit block {n}: SEARCH matches {count} places — ambiguous")
++        # tolerate trailing whitespace on each line
++        norm = lambda block: [ln.rstrip() for ln in block.split("\n")]   # noqa: E731
++        want = norm(search.rstrip("\n"))
++        lines = text.split("\n")
++        hits = [i for i in range(len(lines) - len(want) + 1)
++                if [ln.rstrip() for ln in lines[i:i + len(want)]] == want]
++        if len(hits) != 1:
++            raise ValueError(f"edit block {n}: SEARCH text "
++                             f"{'not found' if not hits else 'is ambiguous'} in the file")
++        i = hits[0]
++        new = replace.rstrip("\n").split("\n") if replace.strip() else []
++        lines[i:i + len(want)] = new
++        text = "\n".join(lines)
++    return text
+diff --git a/codeforge/agents/reviewer.py b/codeforge/agents/reviewer.py
+index e2bd9593..99267027 100644
+--- a/codeforge/agents/reviewer.py
++++ b/codeforge/agents/reviewer.py
+@@ -2,6 +2,8 @@
+ 
+ from __future__ import annotations
+ 
++import re
++
+ from codeforge.llm.base import LLMProvider
+ 
+ REVIEW_SYSTEM = """TASK:review
+@@ -48,6 +50,43 @@ def normalize_findings(findings) -> list[dict]:
+     return out
+ 
+ 
++#: Diff characters per review call. Larger diffs are reviewed in file-aligned
++#: chunks — the old single call cut the diff at 50 KB and still returned a
++#: verdict, so everything past the cut was "approved" unseen.
++CHUNK_CHARS = 45_000
++
++
++def split_diff(diff: str, limit: int = CHUNK_CHARS) -> list[str]:
++    """File-aligned chunks of at most `limit` characters. A single file larger
++    than `limit` is split on hunk boundaries (its header repeated), so no
++    line is ever dropped."""
++    files: list[str] = []
++    for part in re.split(r"(?m)^(?=diff --git )", diff):
++        if part.strip():
++            files.append(part)
++    pieces: list[str] = []
++    for f in files:
++        if len(f) <= limit:
++            pieces.append(f)
++            continue
++        head, _, rest = f.partition("\n@@")
++        hunks = ["@@" + h for h in ("\n@@" + rest).split("\n@@") if h.strip()]
++        cur = head + "\n"
++        for h in hunks:
++            if len(cur) + len(h) > limit and cur != head + "\n":
++                pieces.append(cur)
++                cur = head + "\n"
++            cur += h + ("\n" if not h.endswith("\n") else "")
++        pieces.append(cur)
++    chunks: list[str] = []
++    for p in pieces:
++        if chunks and len(chunks[-1]) + len(p) <= limit:
++            chunks[-1] += p
++        else:
++            chunks.append(p)
++    return chunks or [diff]
++
++
+ class Reviewer:
+     def __init__(self, llm: LLMProvider):
+         self.llm = llm
+@@ -56,14 +95,35 @@ class Reviewer:
+                llm: LLMProvider | None = None) -> dict:
+         """`impact` is an optional blast-radius summary (who depends on the
+         changed code); `llm` lets a caller — the review jury, the canary
+-        harness — run this exact reviewer on a different model."""
++        harness — run this exact reviewer on a different model. Diffs larger
++        than one call are reviewed in chunks and the verdicts combined: the
++        change is approved only if every part is."""
++        chunks = split_diff(diff) if len(diff) > CHUNK_CHARS else [diff]
++        reviews = [self._review_one(plan, chunk, validation, impact, llm, i, len(chunks))
++                   for i, chunk in enumerate(chunks, 1)]
++        if len(reviews) == 1:
++            return reviews[0]
++        verdicts = [r["verdict"] for r in reviews]
++        verdict = ("request_changes" if "request_changes" in verdicts else
++                   "inconclusive" if "inconclusive" in verdicts else "approve")
++        scores = [r["score"] for r in reviews if isinstance(r.get("score"), (int, float))]
++        return {"verdict": verdict, "score": min(scores) if scores else 0,
++                "findings": [f for r in reviews for f in r["findings"]],
++                "summary": f"Large diff reviewed in {len(reviews)} parts. " + " ".join(
++                    f"[{i}/{len(reviews)}] {r.get('summary', '')}"
++                    for i, r in enumerate(reviews, 1)),
++                "parts": len(reviews)}
++
++    def _review_one(self, plan, diff, validation, impact, llm, part, parts) -> dict:
+         val_summary = "; ".join(
+             f"{s['step']}:{'skip' if s.get('skipped') else ('ok' if s.get('ok') else 'FAIL')}"
+             for s in validation.get("steps", []))
+         user = (f"PLAN SUMMARY: {plan.get('summary', '')}\n"
+                 f"VALIDATION: {val_summary or 'none configured'}\n\n"
+                 + (f"{impact.strip()}\n\n" if impact and impact.strip() else "")
+-                + f"DIFF:\n```diff\n{diff[:50000]}\n```")
++                + (f"This is part {part} of {parts} of a large diff; review only this "
++                   "part, but judge it against the whole plan.\n\n" if parts > 1 else "")
++                + f"DIFF:\n```diff\n{diff}\n```")
+         review = (llm or self.llm).complete_json(
+             REVIEW_SYSTEM, [{"role": "user", "content": user}], max_tokens=3000)
+         if not isinstance(review, dict):
+diff --git a/codeforge/llm/providers.py b/codeforge/llm/providers.py
+index 80c8c76b..a865879d 100644
+--- a/codeforge/llm/providers.py
++++ b/codeforge/llm/providers.py
+@@ -912,14 +912,15 @@ class MockProvider(LLMProvider):
+                 "migration_requirements": "None", "breaking_changes": [],
+                 "estimated_complexity": "trivial", "confidence": 0.99,
+             })
+-        if "TASK:generate" in system:
++        if "TASK:generate" in system or "TASK:edit" in system:
+             marker = "// CodeForge mock change" if any(
+                 h in user_text for h in (".ts", ".js")) else "# CodeForge mock change"
+-            current = ""
+-            if "CURRENT CONTENT" in user_text:
+-                current = user_text.split("CURRENT CONTENT", 1)[1].split("```", 2)[1]
+-                current = current.split("\n", 1)[1] if "\n" in current else current
+-            return f"```\n{current.rstrip()}\n\n{marker}\n```"
++            current, fence = _mock_current_content(user_text)
++            if "TASK:edit" in system:
++                last = next((ln for ln in reversed(current.split("\n")) if ln.strip()), "")
++                return (f"<<<<<<< SEARCH\n{last}\n=======\n{last}\n\n{marker}\n"
++                        f">>>>>>> REPLACE")
++            return f"{fence}\n{current.rstrip()}\n\n{marker}\n{fence}"
+         if "TASK:review" in system:
+             model = str(getattr(self.settings, "llm_model", "") or "").lower()
+             if "strict" in model:
+@@ -969,6 +970,17 @@ class MockProvider(LLMProvider):
+         return "(mock response)"
+ 
+ 
++def _mock_current_content(user_text: str) -> tuple[str, str]:
++    """The target file and its fence from a generate/edit prompt."""
++    if "CURRENT CONTENT" not in user_text:
++        return "", "```"
++    after = user_text.split("CURRENT CONTENT", 1)[1].split("\n", 1)[1]
++    fence, _, rest = after.partition("\n")
++    fence = fence.strip() or "```"
++    body, _, _ = rest.partition(f"\n{fence}\n")
++    return body, fence
++
++
+ def _mock_strict_review(user_text: str) -> dict:
+     """The `mock:strict` reviewer persona: objects to every diff, pointing at
+     its first added line.
+diff --git a/frontend/src/App.tsx b/frontend/src/App.tsx
+index 0e79871d..1300eb79 100644
+--- a/frontend/src/App.tsx
++++ b/frontend/src/App.tsx
+@@ -1,8 +1,8 @@
+ import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
+ import { api, Attention, FlowDef, pollWhileVisible, Repo } from "./api";
+ import type { StudioView } from "./components/Flows";
+-import { CommandPalette, cmdKClaimed, Icon, PaletteAction, Skeleton, Toaster }
+-  from "./components/ui";
++import { CommandPalette, cmdKClaimed, DialogHost, Icon, PaletteAction, Skeleton,
++  Toaster } from "./components/ui";
+ import { useLiveRefresh, useLiveStatus } from "./live";
+ import { PageId, useHashRoute } from "./router";
+ 
+@@ -356,6 +356,7 @@ export default function App() {
+         placeholder="Jump to a page, gate, code change, workflow or repository…"
+         onClose={() => setPaletteOpen(false)} />}
+       <Toaster />
++      <DialogHost />
+     </div>
+   );
+ }
+diff --git a/frontend/src/components/Admin.tsx b/frontend/src/components/Admin.tsx
+index 4dae2cf1..8cfd86e2 100644
+--- a/frontend/src/components/Admin.tsx
++++ b/frontend/src/components/Admin.tsx
+@@ -5,9 +5,8 @@
+ import { useEffect, useState } from "react";
+ import {
+   api, ApiKey, AuditEntry, Connector, getApiToken, NodeType, Policy,
+-  setApiToken, UsageAgg, UsageSnapshot,
+-} from "../api";
+-import { Icon, toast } from "./ui";
++  setApiToken, UsageAgg, UsageSnapshot, pollWhileVisible } from "../api";
++import { Icon, toast, confirmDialog } from "./ui";
+ 
+ const TABS = [
+   ["keys", "Access keys"],
+@@ -44,7 +43,7 @@ function KeysTab() {
+   };
+ 
+   const revoke = async (k: ApiKey) => {
+-    if (!confirm(`Revoke key “${k.name}”? Clients using it lose access immediately.`)) return;
++    if (!await confirmDialog(`Revoke key “${k.name}”? Clients using it lose access immediately.`)) return;
+     try { await api.del(`/api/keys/${k.key_id}`); load(); }
+     catch (e) { toast(e, "error"); }
+   };
+@@ -300,9 +299,7 @@ function UsageTab() {
+   useEffect(() => {
+     const load = () =>
+       api.get<UsageSnapshot>("/api/usage").then(setUsage).catch(() => {});
+-    load();
+-    const t = setInterval(load, 5000);
+-    return () => clearInterval(t);
++    return pollWhileVisible(load, 5000);
+   }, []);
+ 
+   if (!usage) return <div className="muted">Loading…</div>;
+diff --git a/frontend/src/components/Chat.tsx b/frontend/src/components/Chat.tsx
+index f8798b77..f42fc855 100644
+--- a/frontend/src/components/Chat.tsx
++++ b/frontend/src/components/Chat.tsx
+@@ -1,7 +1,7 @@
+ import { useEffect, useRef, useState } from "react";
+ import { api, BusEvent, FlowNode, FlowEdge, Repo } from "../api";
+ import Markdown from "./Markdown";
+-import { Icon, toast } from "./ui";
++import { Icon, toast, confirmDialog } from "./ui";
+ import { StudioView } from "./Flows";
+ 
+ /* One thing the agent did on the way to an answer. `kind` drives how it is
+@@ -132,7 +132,7 @@ export default function Chat({ repo, onOpenStudio }: {
+   };
+ 
+   const deleteConversation = async (cid: string, title: string) => {
+-    if (!window.confirm(
++    if (!await confirmDialog(
+       `Delete "${title || "Untitled"}"?\n\nThis removes the transcript and any `
+       + "pending actions in it. It cannot be undone.")) return;
+     try {
+@@ -343,7 +343,7 @@ export default function Chat({ repo, onOpenStudio }: {
+       await api.post("/api/knowledge/save-response",
+         { scope: "personal", content, conversation_id: convoId });
+       setSaved((s) => new Set(s).add(i));
+-    } catch (e) { alert(e); }
++    } catch (e) { toast(e, "error"); }
+   };
+ 
+   // Smooth-scroll only when a *new* message is appended; during token streaming
+diff --git a/frontend/src/components/Dashboard.tsx b/frontend/src/components/Dashboard.tsx
+index 512b99e6..55950d05 100644
+--- a/frontend/src/components/Dashboard.tsx
++++ b/frontend/src/components/Dashboard.tsx
+@@ -1,6 +1,6 @@
+ import { useEffect, useRef, useState } from "react";
+ import { api, OrgOverviewData, pollWhileVisible, Repo } from "../api";
+-import { Icon, toast, useLocalStorage } from "./ui";
++import { Icon, toast, useLocalStorage, confirmDialog } from "./ui";
+ 
+ /* Portfolio rollup across every repo: latest review verdict, open findings by
+    severity, and recurring-run status. Hidden until there's a review to show,
+@@ -251,9 +251,10 @@ export default function Dashboard({ repos, onChanged, onOpen, onNavigate }:
+                   onClick={(e) => { e.stopPropagation(); syncRepo(r.id); }}>
+                   {r.active_run || starting[r.id] ? "Syncing…" : "Sync"}
+                 </button>
+-                <button className="danger" onClick={(e) => { e.stopPropagation();
+-                  if (confirm(`Delete ${r.name} from the index?`))
+-                    api.del(`/api/repos/${r.id}`).then(onChanged); }}>
++                <button className="danger" onClick={async (e) => { e.stopPropagation();
++                  if (await confirmDialog(`Delete ${r.name} from the index?`))
++                    api.del(`/api/repos/${r.id}`).then(onChanged)
++                      .catch((err) => toast(err, "error")); }}>
+                   Delete
+                 </button>
+               </span>
+diff --git a/frontend/src/components/Evals.tsx b/frontend/src/components/Evals.tsx
+index fb379260..dce4a2b6 100644
+--- a/frontend/src/components/Evals.tsx
++++ b/frontend/src/components/Evals.tsx
+@@ -23,7 +23,7 @@ import {
+   EvalToolCall, EvalTrace, MetricScore, MetricSummary, TestCase,
+   api, evalsApi,
+ } from "../api";
+-import { EmptyState, Icon, Skeleton, toast } from "./ui";
++import { EmptyState, Icon, Skeleton, toast, confirmDialog } from "./ui";
+ 
+ /* ---------------- shared helpers ---------------- */
+ 
+@@ -1878,7 +1878,7 @@ function DatasetsPanel({ datasets, error, onRefresh, onOpen, onRun }: {
+   const [manual, setManual] = useState(false);
+ 
+   const remove = async (d: EvalDatasetSummary) => {
+-    if (!confirm(`Delete “${d.name}”?\n\nThis removes the dataset and its `
++    if (!await confirmDialog(`Delete “${d.name}”?\n\nThis removes the dataset and its `
+       + `${count(d.n_cases ?? 0, "case")}. Runs already measured against it keep `
+       + `their results, but the expected answers behind those results go away, so `
+       + `their case detail will show what happened without what was asked for.`)) return;
+diff --git a/frontend/src/components/Files.tsx b/frontend/src/components/Files.tsx
+index 5fa1ad83..8ee11f83 100644
+--- a/frontend/src/components/Files.tsx
++++ b/frontend/src/components/Files.tsx
+@@ -1,5 +1,6 @@
+ import { useEffect, useState } from "react";
+ import { api, Repo } from "../api";
++import { confirmDialog } from "./ui";
+ 
+ export default function Files({ repo }: { repo: Repo | null }) {
+   const [files, setFiles] = useState<{ path: string; language: string; loc: number }[]>([]);
+@@ -30,7 +31,7 @@ export default function Files({ repo }: { repo: Repo | null }) {
+   const scopeLabel = folder ? `folder “${folder}/”` : "the ENTIRE repository index";
+ 
+   const truncate = async () => {
+-    if (!window.confirm(
++    if (!await confirmDialog(
+       `Remove all ingested data (graph + embeddings) for ${scopeLabel}?\n\n` +
+       "The repository stays registered; run a re-index or sync to rebuild.")) return;
+     setTruncating(true); setNotice("");
+diff --git a/frontend/src/components/Flows.tsx b/frontend/src/components/Flows.tsx
+index 34657af7..ba1f76fb 100644
+--- a/frontend/src/components/Flows.tsx
++++ b/frontend/src/components/Flows.tsx
+@@ -4,7 +4,7 @@ import { AgentInfo, api, BusEvent, Connector, ContextConfig, ContextSource, Flow
+   Prompt, Repo, ResolveResult, RunTrace, Workflow } from "../api";
+ import FlowCanvas, { CanvasHandle, NodeMeta } from "./FlowCanvas";
+ import { CommandPalette, ContextMenu, EmptyState, Icon, MenuItem, Modal,
+-  PaletteAction, Skeleton, toast, useClaimCmdK, useLocalStorage } from "./ui";
++  PaletteAction, promptDialog, Skeleton, toast, useClaimCmdK, useLocalStorage, confirmDialog } from "./ui";
+ import { useLiveEvents, useLiveRefresh } from "../live";
+ import WorkflowDetail, { WF_STATE_BADGE } from "./WorkflowDetail";
+ 
+@@ -148,7 +148,7 @@ function FlowList({ onEdit, onRun, onWorkflow }: {
+   };
+ 
+   const remove = async (f: FlowDef) => {
+-    if (!confirm(`Delete workflow "${f.name}" and its history?`)) return;
++    if (!await confirmDialog(`Delete workflow "${f.name}" and its history?`)) return;
+     try { await api.del(`/api/flows/${f.id}`); toast(`Deleted "${f.name}"`); refresh(); }
+     catch (e) { toast(e, "error"); }
+   };
+@@ -1269,7 +1269,7 @@ function AgentCapabilityCard({ spec, agents, prompts, onPromptsChanged }: {
+ 
+   const resetPrompt = async () => {
+     if (!override) return;
+-    if (!confirm("Remove the custom prompt and return to the built-in one?")) return;
++    if (!await confirmDialog("Remove the custom prompt and return to the built-in one?")) return;
+     setBusy(true);
+     try {
+       await api.del(`/api/prompts/${override.id}`);
+@@ -1932,8 +1932,10 @@ function ChildGateBanner({ workflowId, onReview }: {
+             .then(() => toast(`${gate.label} approved`, "success"))
+             .catch((e) => toast(e, "error"))}>
+           <Icon name="check" /> Approve</button>
+-        <button className="danger" onClick={() => {
+-          const reason = prompt("Why reject?") ?? "";
++        <button className="danger" onClick={async () => {
++          const reason = await promptDialog("Why reject?", { confirmLabel: "Reject",
++            danger: true, placeholder: "Reason (optional, recorded with the decision)" });
++          if (reason === null) return;             // cancelled — do not reject
+           api.post(`/api/workflows/${wf.id}/reject`, { reason })
+             .catch((e) => toast(e, "error"));
+         }}>Reject</button>
+diff --git a/frontend/src/components/Knowledge.tsx b/frontend/src/components/Knowledge.tsx
+index 4ec0ba5c..9cebfcee 100644
+--- a/frontend/src/components/Knowledge.tsx
++++ b/frontend/src/components/Knowledge.tsx
+@@ -4,7 +4,7 @@ import {
+   KnowledgeUploadResult, ResolveResult,
+ } from "../api";
+ import KnowledgeSources from "./KnowledgeSources";
+-import { Icon } from "./ui";
++import { Icon, toast } from "./ui";
+ 
+ const SCOPES = ["personal", "team", "org"] as const;
+ 
+@@ -294,12 +294,12 @@ export default function Knowledge() {
+       });
+       setTitle(""); setContent(""); setTags("");
+       refresh();
+-    } catch (e) { alert(e); } finally { setBusy(false); }
++    } catch (e) { toast(e, "error"); } finally { setBusy(false); }
+   };
+ 
+   const remove = async (id: string) => {
+     try { await api.del(`/api/knowledge/${scope}/${id}`); refresh(); }
+-    catch (e) { alert(e); }
++    catch (e) { toast(e, "error"); }
+   };
+ 
+   /* Chunk-level, not `/api/knowledge/search`: that endpoint collapses to one
+@@ -313,14 +313,14 @@ export default function Knowledge() {
+       const r = await api.post<{ hits: KnowledgeHit[] }>(
+         "/api/knowledge/search-chunks", { query, k: 10 });
+       setHits(r.hits);
+-    } catch (e) { alert(e); } finally { setBusy(false); }
++    } catch (e) { toast(e, "error"); } finally { setBusy(false); }
+   };
+ 
+   const ask = async () => {
+     if (!query.trim()) { setAnswer(null); return; }
+     setAsking(true); setHits(null);
+     try { setAnswer(await api.post<GroundedAnswer>("/api/knowledge/ask", { query, k: 6 })); }
+-    catch (e) { alert(e); } finally { setAsking(false); }
++    catch (e) { toast(e, "error"); } finally { setAsking(false); }
+   };
+ 
+   const ingest = async () => {
+@@ -331,7 +331,7 @@ export default function Knowledge() {
+         { scope, folder });
+       flash(`Ingested ${r.added} document(s) into ${scope}`);
+       refresh();
+-    } catch (e) { alert(e); } finally { setBusy(false); }
++    } catch (e) { toast(e, "error"); } finally { setBusy(false); }
+   };
+ 
+   const patchUpload = (id: number, patch: Partial<UploadItem>) =>
+@@ -362,7 +362,7 @@ export default function Knowledge() {
+         setUrl("");
+         refresh();
+       }
+-    } catch (e) { alert(e); } finally { setBusy(false); }
++    } catch (e) { toast(e, "error"); } finally { setBusy(false); }
+   };
+ 
+   /* Upload one request per file rather than one request for the batch: a
+@@ -428,7 +428,7 @@ export default function Knowledge() {
+         `/api/knowledge/sync/${id}`, { scope: "org", options: {} });
+       flash(`${id}: ${r.added} added, ${r.updated} updated, ${r.unchanged} unchanged`);
+       if (scope === "org") refresh();
+-    } catch (e) { alert(e); } finally { setBusy(false); }
++    } catch (e) { toast(e, "error"); } finally { setBusy(false); }
+   };
+ 
+   return (
+diff --git a/frontend/src/components/KnowledgeSources.tsx b/frontend/src/components/KnowledgeSources.tsx
+index 1ac43756..92bb3faa 100644
+--- a/frontend/src/components/KnowledgeSources.tsx
++++ b/frontend/src/components/KnowledgeSources.tsx
+@@ -34,7 +34,7 @@ import {
+   CrawlStarted, KnowledgeSourceStatus,
+   api, isCrawlActive, isSyncedKind, knowledgeSourceApi as ksApi, knowledgeSourceBody,
+ } from "../api";
+-import { EmptyState, Icon, Modal, toast } from "./ui";
++import { EmptyState, Icon, Modal, toast, confirmDialog } from "./ui";
+ 
+ /* Polling cadence for the fallback feed. Slower than the stream is not a
+    compromise — a crawl page takes far longer than this, so 2.5s loses nothing
+@@ -820,7 +820,7 @@ function SourceCard({ source, onChanged, onRemoved }: {
+ 
+   const remove = async () => {
+     const unit = source.kind === "website" ? "page" : "file";
+-    if (!confirm(
++    if (!await confirmDialog(
+       `Delete “${source.name}”?\n\nThis removes the source, every ${unit} indexed `
+       + `from it (${count(pages, unit)}), and the `
+       + `${count(chunks, "chunk")} they were indexed as. Anything `
+diff --git a/frontend/src/components/LiveDiff.tsx b/frontend/src/components/LiveDiff.tsx
+index 0f7fdbcf..807cd380 100644
+--- a/frontend/src/components/LiveDiff.tsx
++++ b/frontend/src/components/LiveDiff.tsx
+@@ -1,5 +1,6 @@
+ import { useEffect, useMemo, useRef, useState } from "react";
+ import { api, LiveDiffData } from "../api";
++import { useLiveRefresh } from "../live";
+ import { Icon } from "./ui";
+ 
+ /* Live code preview: a VS Code-style diff of the agent's workspace that
+@@ -91,14 +92,18 @@ export default function LiveDiff({ workflowId, state }: { workflowId: string; st
+ 
+   const live = WORKING_STATES.includes(state);
+ 
++  // Each generated file publishes a workflow.progress event: refresh on those
++  // (debounced) instead of a 1.2 s timer; the timer remains only as the
++  // fallback when the live stream is down.
++  useLiveRefresh(() => {
++    api.get<LiveDiffData>(`/api/workflows/${workflowId}/live-diff`)
++      .then(setData).catch(() => {});
++  }, { topics: ["workflow.progress", "workflow.transition"], fallbackMs: 1200,
++       safetyMs: 5000, debounceMs: 250, enabled: live,
++       filter: (e) => e.workflow_id === workflowId }, [workflowId]);
+   useEffect(() => {
+-    let alive = true;
+-    const load = () => api.get<LiveDiffData>(`/api/workflows/${workflowId}/live-diff`)
+-      .then((d) => { if (alive) setData(d); }).catch(() => {});
+-    load();
+-    if (!live) return () => { alive = false; };
+-    const t = setInterval(load, 1200);
+-    return () => { alive = false; clearInterval(t); };
++    if (!live) api.get<LiveDiffData>(`/api/workflows/${workflowId}/live-diff`)
++      .then(setData).catch(() => {});
+   }, [workflowId, live]);
+ 
+   const files = data?.files ?? [];
+diff --git a/frontend/src/components/Logs.tsx b/frontend/src/components/Logs.tsx
+index 5465eb9f..c3165227 100644
+--- a/frontend/src/components/Logs.tsx
++++ b/frontend/src/components/Logs.tsx
+@@ -1,5 +1,5 @@
+ import { useEffect, useRef, useState } from "react";
+-import { api, LogEntry } from "../api";
++import { api, LogEntry, pollWhileVisible } from "../api";
+ 
+ const LEVELS = ["", "INFO", "WARNING", "ERROR"] as const;
+ 
+@@ -13,10 +13,11 @@ export default function Logs() {
+     const load = () =>
+       api.get<LogEntry[]>(`/api/logs?limit=300${level ? `&level=${level}` : ""}`)
+         .then(setLines).catch(() => {});
+-    load();
+-    const t = setInterval(load, 2000);
+-    return () => clearInterval(t);
+-  }, [level]);
++    // Paused while the reader has scrolled away (follow off) or the tab is
++    // hidden — it used to fetch 300 lines every 2 s regardless.
++    if (!follow) { load(); return; }
++    return pollWhileVisible(load, 2000);
++  }, [level, follow]);
+ 
+   useEffect(() => {
+     if (follow && boxRef.current) boxRef.current.scrollTop = boxRef.current.scrollHeight;
+diff --git a/frontend/src/components/Pipeline.tsx b/frontend/src/components/Pipeline.tsx
+index 5966c729..bd72e6b4 100644
+--- a/frontend/src/components/Pipeline.tsx
++++ b/frontend/src/components/Pipeline.tsx
+@@ -1,6 +1,6 @@
+ import { useEffect, useState } from "react";
+ import { api, FileTask, Repo, Run } from "../api";
+-import { Icon, toast } from "./ui";
++import { Icon, toast, confirmDialog } from "./ui";
+ 
+ function fmtDur(s?: number | null): string {
+   if (s == null) return "—";
+@@ -75,7 +75,7 @@ export default function Pipeline({ repo }: { repo: Repo | null }) {
+   if (!repo) return <div className="muted">Add a repository first.</div>
+ 
+   const act = (action: string) =>
+-    api.post(`/api/runs/${selected}/${action}`).then(refresh).catch((e) => alert(e));
++    api.post(`/api/runs/${selected}/${action}`).then(refresh).catch((e) => toast(e, "error"));
+ 
+   // Start a full re-index or an incremental sync. If a previous run is wedged
+   // active (e.g. stuck in the linking stage), the API returns 409 — offer to
+@@ -102,10 +102,11 @@ export default function Pipeline({ repo }: { repo: Repo | null }) {
+       const msg = e instanceof Error ? e.message : String(e);
+       if (msg.startsWith("409")) {
+         const blocker = runs.find((r) => ACTIVE.has(r.status));
+-        const ok = window.confirm(
++        const ok = await confirmDialog(
+           `A ${blocker?.kind ?? ""} run is already in progress for this repo`
+           + `${blocker ? ` (${blocker.status})` : ""}.\n\n`
+-          + "Cancel it and start a new run?");
++          + "Cancel it and start a new run?", { confirmLabel: "Cancel it and restart",
++            danger: true });
+         if (ok && blocker) {
+           try {
+             await api.post(`/api/runs/${blocker.id}/cancel`);
+@@ -266,11 +267,11 @@ export default function Pipeline({ repo }: { repo: Repo | null }) {
+                     <td className="row" style={{ gap: 4 }}>
+                       <button className="small" onClick={() =>
+                         api.post(`/api/runs/${selected}/reprocess`, { paths: [f.path] })
+-                          .then(refresh).catch((e) => alert(e))}>↻</button>
++                          .then(refresh).catch((e) => toast(e, "error"))}>↻</button>
+                       {["pending", "failed"].includes(f.status) && (
+                         <button className="small" onClick={() =>
+                           api.post(`/api/runs/${selected}/skip`, { paths: [f.path] })
+-                            .then(refresh).catch((e) => alert(e))}>skip</button>
++                            .then(refresh).catch((e) => toast(e, "error"))}>skip</button>
+                       )}
+                     </td>
+                   </tr>
+@@ -292,7 +293,7 @@ export default function Pipeline({ repo }: { repo: Repo | null }) {
+               <button onClick={() => {
+                 const el = document.getElementById("folder-input") as HTMLInputElement;
+                 api.post(`/api/runs/${selected}/reprocess`, { folder: el.value })
+-                  .then(refresh).catch((e) => alert(e));
++                  .then(refresh).catch((e) => toast(e, "error"));
+               }}>Reprocess folder</button>
+             </div>
+           </div>
+diff --git a/frontend/src/components/Prompts.tsx b/frontend/src/components/Prompts.tsx
+index 619f6804..a9975901 100644
+--- a/frontend/src/components/Prompts.tsx
++++ b/frontend/src/components/Prompts.tsx
+@@ -1,6 +1,7 @@
+ import { useEffect, useMemo, useState } from "react";
+ import { api, Prompt } from "../api";
+ import Markdown from "./Markdown";
++import { confirmDialog, toast } from "./ui";
+ 
+ const VAR_RE = /\{\{\s*(\w+)\s*\}\}/g;
+ const detectVars = (tpl: string) => [...new Set([...tpl.matchAll(VAR_RE)].map((m) => m[1]))];
+@@ -58,14 +59,14 @@ export default function Prompts() {
+         : await api.post<Prompt>("/api/prompts", body);
+       await refresh();
+       load(saved);
+-    } catch (e) { alert(e); } finally { setBusy(false); }
++    } catch (e) { toast(e, "error"); } finally { setBusy(false); }
+   };
+ 
+   const remove = async () => {
+-    if (!selected || !confirm(`Delete prompt "${name}" and its history?`)) return;
++    if (!selected || !await confirmDialog(`Delete prompt "${name}" and its history?`)) return;
+     setBusy(true);
+     try { await api.del(`/api/prompts/${selected}`); await refresh(); load(null); }
+-    catch (e) { alert(e); } finally { setBusy(false); }
++    catch (e) { toast(e, "error"); } finally { setBusy(false); }
+   };
+ 
+   const rollback = async (version: number) => {
+@@ -75,7 +76,7 @@ export default function Prompts() {
+       await refresh();
+       load(restored);
+       setShowVersions(true);
+-    } catch (e) { alert(e); } finally { setBusy(false); }
++    } catch (e) { toast(e, "error"); } finally { setBusy(false); }
+   };
+ 
+   const runTest = async () => {
+@@ -85,7 +86,7 @@ export default function Prompts() {
+     try {
+       setTestResult(await api.post(`/api/prompts/${selected}/test`,
+         { variables: vars, max_tokens: 1000 }));
+-    } catch (e) { alert(e); } finally { setBusy(false); }
++    } catch (e) { toast(e, "error"); } finally { setBusy(false); }
+   };
+ 
+   return (
+diff --git a/frontend/src/components/Search.tsx b/frontend/src/components/Search.tsx
+index 0c56a176..29750498 100644
+--- a/frontend/src/components/Search.tsx
++++ b/frontend/src/components/Search.tsx
+@@ -1,5 +1,6 @@
+ import { useState } from "react";
+ import { api, Repo, Snippet } from "../api";
++import { toast } from "./ui";
+ 
+ export default function Search({ repo }: { repo: Repo | null }) {
+   const [query, setQuery] = useState("");
+@@ -10,7 +11,7 @@ export default function Search({ repo }: { repo: Repo | null }) {
+     if (!repo || !query.trim()) return;
+     setBusy(true);
+     try { setHits(await api.post<Snippet[]>(`/api/repos/${repo.id}/search`, { query, k: 12 })); }
+-    catch (e) { alert(e); } finally { setBusy(false); }
++    catch (e) { toast(e, "error"); } finally { setBusy(false); }
+   };
+ 
+   if (!repo) return <div className="muted">Add a repository first.</div>;
+diff --git a/frontend/src/components/Settings.tsx b/frontend/src/components/Settings.tsx
+index 1cd9227c..15ce38cc 100644
+--- a/frontend/src/components/Settings.tsx
++++ b/frontend/src/components/Settings.tsx
+@@ -1,5 +1,5 @@
+ import { Fragment, useEffect, useState } from "react";
+-import { api } from "../api";
++import { api, pollWhileVisible } from "../api";
+ import { toast } from "./ui";
+ 
+ type SettingsMap = Record<string, string | number | boolean>;
+@@ -873,9 +873,7 @@ export default function Settings() {
+     loadSettings();
+     const load = () =>
+       api.get<Record<string, number>>("/api/metrics").then(setMetrics).catch(() => {});
+-    load();
+-    const t = setInterval(load, 5000);
+-    return () => clearInterval(t);
++    return pollWhileVisible(load, 5000);
+   }, []);
+ 
+   if (error) return <div className="error-text">{error}</div>;
+diff --git a/frontend/src/components/Shares.tsx b/frontend/src/components/Shares.tsx
+index 07476c04..dec03247 100644
+--- a/frontend/src/components/Shares.tsx
++++ b/frontend/src/components/Shares.tsx
+@@ -20,7 +20,7 @@ import {
+   api, Repo, Share, ShareConversation, ShareCreated, ShareLead, ShareTranscript,
+ } from "../api";
+ import Markdown from "./Markdown";
+-import { EmptyState, Icon, Modal, toast } from "./ui";
++import { EmptyState, Icon, Modal, toast, confirmDialog } from "./ui";
+ 
+ /* Mirrors knowledge.py / shares.py SCOPES. */
+ const SCOPES = ["personal", "team", "org"] as const;
+@@ -309,7 +309,7 @@ function ShareRow({ share, repos, onRevoked }: {
+   };
+ 
+   const revoke = async () => {
+-    if (!confirm(
++    if (!await confirmDialog(
+       `Revoke “${share.label}”?\n\nEveryone holding this link loses access `
+       + `immediately. Revoking cannot be undone — the token is stored as a hash, `
+       + `so it cannot be brought back. You would have to create a new link and `
+diff --git a/frontend/src/components/WorkflowDetail.tsx b/frontend/src/components/WorkflowDetail.tsx
+index 1dd83607..e7cf62e0 100644
+--- a/frontend/src/components/WorkflowDetail.tsx
++++ b/frontend/src/components/WorkflowDetail.tsx
+@@ -4,7 +4,7 @@ import { api, BusEvent, downloadJson, openHtml, Workflow, WorkflowDecision } fro
+ import { WorkflowBlastRadius } from "./BlastRadius";
+ import { GateChecklist, JuryPanel } from "./Jury";
+ import LiveDiff from "./LiveDiff";
+-import { Icon, toast } from "./ui";
++import { Icon, promptDialog, toast } from "./ui";
+ 
+ /* Self-polling detail + approval console for one coding-workflow run:
+    context/explainability, plan, validation, agent review, diff, and PR cards,
+@@ -122,9 +122,13 @@ export default function WorkflowDetail({ workflowId, onRestarted }: {
+         )}
+         {!TERMINAL_STATES.includes(wf.state) ? (
+           <div className="row" style={{ marginTop: 8 }}>
+-            <button className="danger" onClick={() => {
+-              const reason = prompt("Reason (optional)") ?? "";
+-              action("reject", { reason });
++            <button className="danger" onClick={async () => {
++              // Cancel means cancel: the native prompt returned null and the
++              // old code rejected anyway (`?? ""`) — an irreversible step.
++              const reason = await promptDialog("Reason (optional)", { initial: note,
++                placeholder: "Reason (optional, recorded with the decision)",
++                confirmLabel: "Reject", danger: true });
++              if (reason !== null) action("reject", { reason });
+             }}>Reject / abort</button>
+           </div>
+         ) : (
+@@ -222,10 +226,14 @@ export default function WorkflowDetail({ workflowId, onRestarted }: {
+               <button className="success" onClick={() => action("approve-plan", { note })}>
+                 Approve plan — start implementation
+               </button>
+-              <button className="danger" onClick={() => {
+-                const reason = prompt("Why reject?") ?? "";
+-                action("reject", { reason });
+-              }}>Reject</button>
++              <button className="danger" onClick={async () => {
++              // Cancel means cancel: the native prompt returned null and the
++              // old code rejected anyway (`?? ""`) — an irreversible step.
++              const reason = await promptDialog("Why reject?", { initial: note,
++                placeholder: "Reason (optional, recorded with the decision)",
++                confirmLabel: "Reject", danger: true });
++              if (reason !== null) action("reject", { reason });
++            }}>Reject</button>
+             </div>
+           )}
+         </div>
+@@ -294,10 +302,14 @@ export default function WorkflowDetail({ workflowId, onRestarted }: {
+                   : undefined}>
+                 Approve diff — commit changes
+               </button>
+-              <button className="danger" onClick={() => {
+-                const reason = prompt("Why reject?") ?? "";
+-                action("reject", { reason });
+-              }}>Reject</button>
++              <button className="danger" onClick={async () => {
++              // Cancel means cancel: the native prompt returned null and the
++              // old code rejected anyway (`?? ""`) — an irreversible step.
++              const reason = await promptDialog("Why reject?", { initial: note,
++                placeholder: "Reason (optional, recorded with the decision)",
++                confirmLabel: "Reject", danger: true });
++              if (reason !== null) action("reject", { reason });
++            }}>Reject</button>
+             </div>
+           )}
+         </div>
+@@ -324,10 +336,14 @@ export default function WorkflowDetail({ workflowId, onRestarted }: {
+               <button className="success" onClick={() => action("approve-pr", { note })}>
+                 Yes — create PR
+               </button>
+-              <button className="danger" onClick={() => {
+-                const reason = prompt("Why not?") ?? "";
+-                action("reject", { reason });
+-              }}>No</button>
++              <button className="danger" onClick={async () => {
++              // Cancel means cancel: the native prompt returned null and the
++              // old code rejected anyway (`?? ""`) — an irreversible step.
++              const reason = await promptDialog("Why not?", { initial: note,
++                placeholder: "Reason (optional, recorded with the decision)",
++                confirmLabel: "Reject", danger: true });
++              if (reason !== null) action("reject", { reason });
++            }}>No</button>
+             </div>
+           )}
+           {wf.pr.created && (
+diff --git a/frontend/src/components/ui.tsx b/frontend/src/components/ui.tsx
+index fe699f8d..c4470ad7 100644
+--- a/frontend/src/components/ui.tsx
++++ b/frontend/src/components/ui.tsx
+@@ -145,6 +145,87 @@ export function Modal({ title, onClose, children, width = 520 }: {
+   );
+ }
+ 
++/* ---------------- dialogs: confirm / prompt ----------------
++   Promise-returning replacements for window.confirm / window.prompt. The
++   native ones block the whole tab (live updates freeze behind them), cannot be
++   styled or themed, and some embedded browsers suppress them outright — which
++   silently turns "Delete?" into "no" and "Why reject?" into an empty reason. */
++
++interface DialogReq {
++  id: number; title: string; message?: string; confirmLabel: string; danger: boolean;
++  input?: { placeholder: string; initial: string; multiline: boolean };
++  resolve: (v: string | null) => void;
++}
++let dialogSeq = 0;
++const dialogListeners = new Set<(d: DialogReq) => void>();
++
++function openDialog(req: Omit<DialogReq, "id" | "resolve">): Promise<string | null> {
++  return new Promise((resolve) => {
++    const d = { ...req, id: ++dialogSeq, resolve };
++    if (dialogListeners.size === 0) {        // no host mounted (tests): fall back
++      resolve(req.input ? window.prompt(req.title, req.input.initial)
++        : (window.confirm(req.message ? `${req.title}\n\n${req.message}` : req.title) ? "" : null));
++      return;
++    }
++    dialogListeners.forEach((fn) => fn(d));
++  });
++}
++
++/** Styled confirm: resolves true when confirmed. */
++export async function confirmDialog(text: string, opts: {
++  message?: string; confirmLabel?: string; danger?: boolean } = {}): Promise<boolean> {
++  // "Question?\n\nDetails…" (the window.confirm convention) → title + body
++  const [title, ...rest] = text.split("\n\n");
++  const verb = /^(delete|revoke|remove|cancel)\b/i.exec(title)?.[1];
++  const r = await openDialog({ title, message: opts.message ?? (rest.join("\n\n") || undefined),
++    confirmLabel: opts.confirmLabel ?? (verb ? verb[0].toUpperCase() + verb.slice(1).toLowerCase()
++      : "Confirm"),
++    danger: opts.danger ?? Boolean(verb && verb.toLowerCase() !== "cancel") });
++  return r !== null;
++}
++
++/** Styled prompt: resolves the text, or null when cancelled. */
++export function promptDialog(title: string, opts: {
++  message?: string; placeholder?: string; initial?: string; confirmLabel?: string;
++  danger?: boolean; multiline?: boolean } = {}): Promise<string | null> {
++  return openDialog({ title, message: opts.message, confirmLabel: opts.confirmLabel ?? "OK",
++    danger: opts.danger ?? false,
++    input: { placeholder: opts.placeholder ?? "", initial: opts.initial ?? "",
++      multiline: opts.multiline ?? false } });
++}
++
++export function DialogHost() {
++  const [queue, setQueue] = useState<DialogReq[]>([]);
++  const [text, setText] = useState("");
++  useEffect(() => {
++    const push = (d: DialogReq) => setQueue((q) => [...q, d]);
++    dialogListeners.add(push);
++    return () => { dialogListeners.delete(push); };
++  }, []);
++  const cur = queue[0];
++  useEffect(() => { if (cur) setText(cur.input?.initial ?? ""); }, [cur?.id]);  // eslint-disable-line
++  if (!cur) return null;
++  const done = (v: string | null) => { cur.resolve(v); setQueue((q) => q.slice(1)); };
++  return (
++    <Modal title={cur.title} onClose={() => done(null)} width={460}>
++      <form onSubmit={(e) => { e.preventDefault(); done(cur.input ? text : ""); }}>
++        {cur.message && <p className="small" style={{ margin: "0 0 10px", whiteSpace: "pre-wrap",
++          color: "var(--fg2)" }}>{cur.message}</p>}
++        {cur.input && (cur.input.multiline
++          ? <textarea autoFocus rows={3} value={text} placeholder={cur.input.placeholder}
++              onChange={(e) => setText(e.target.value)} />
++          : <input autoFocus style={{ width: "100%" }} value={text}
++              placeholder={cur.input.placeholder} onChange={(e) => setText(e.target.value)} />)}
++        <div className="row" style={{ justifyContent: "flex-end", marginTop: 12 }}>
++          <button type="button" onClick={() => done(null)}>Cancel</button>
++          <button type="submit" autoFocus={!cur.input}
++            className={cur.danger ? "danger-solid" : "primary"}>{cur.confirmLabel}</button>
++        </div>
++      </form>
++    </Modal>
++  );
++}
++
+ /* ---------------- command palette (Cmd/Ctrl+K) ---------------- */
+ 
+ export interface PaletteAction {
+diff --git a/frontend/src/styles.css b/frontend/src/styles.css
+index 36f9ed85..23a7a592 100644
+--- a/frontend/src/styles.css
++++ b/frontend/src/styles.css
+@@ -1075,3 +1075,8 @@ tr.trial-detail > td { background: var(--bg) !important; padding: 10px 12px; }
+ .check-list li.ok .icon { color: var(--green); }
+ .check-list li.bad .icon { color: var(--red); }
+ .check-list li.info .icon { color: var(--yellow); }
++
++/* destructive confirm button in dialogs */
++button.danger-solid { background: var(--red); border-color: var(--red); color: #fff; }
++button.danger-solid:hover { background: color-mix(in srgb, var(--red) 85%, black);
++  border-color: var(--red); }
+diff --git a/tests/test_generator_safety.py b/tests/test_generator_safety.py
+new file mode 100644
+index 00000000..037d869b
+--- /dev/null
++++ b/tests/test_generator_safety.py
+@@ -0,0 +1,141 @@
++"""The code generator must never write a partial file: large files are edited
++with SEARCH/REPLACE blocks, and files that contain ``` are fenced safely."""
++
++from __future__ import annotations
++
++import pytest
++
++from codeforge.agents.generator import (WHOLE_FILE_LIMIT, CodeGenerator, _extract_code_block,
++                                        apply_edit_blocks, fence_for)
++
++
++class _Ctx:
++    snippets: list = []
++
++    def as_prompt(self, max_chars=0):
++        return ""
++
++
++class _Retriever:
++    def retrieve(self, *a, **kw):
++        return _Ctx()
++
++    def dependents_of_file(self, *a, **kw):
++        return []
++
++
++class _LLM:
++    def __init__(self, reply):
++        self.reply, self.prompts = reply, []
++
++    def complete(self, system, messages, **kw):
++        self.prompts.append((system, messages[-1]["content"]))
++        return self.reply(system, messages[-1]["content"]) if callable(self.reply) else self.reply
++
++
++def _gen(llm):
++    return CodeGenerator(llm, _Retriever(), executor=None)
++
++
++PLAN = {"goal": "g", "summary": "s"}
++CHANGE = {"path": "README.md", "action": "modify", "reason": "r"}
++
++
++def test_fence_is_longer_than_any_fence_in_the_file():
++    assert fence_for("plain") == "```"
++    assert fence_for("x\n```py\ncode\n```\n") == "````"
++    assert fence_for("`````") == "``````"
++
++
++def test_a_readme_with_code_samples_survives_a_rewrite():
++    readme = "# T\n\n```bash\npip install x\n```\n\nMore text.\n\n```py\nprint(1)\n```\nEnd.\n"
++    new = readme + "Added line.\n"
++    llm = _LLM(lambda system, user: f"````markdown\n{new}````\n")
++    out = _gen(llm)._generate("r", PLAN, CHANGE, readme)
++    assert out == new
++    assert "fenced with ````" in llm.prompts[0][1]
++
++
++def test_a_reply_split_by_the_files_own_fences_is_refused():
++    readme = "a\n```\ncode\n```\nb\n"
++    # the old regex took the longest ``` block — a fragment of the file
++    with pytest.raises(ValueError, match="fence the file itself contains"):
++        _gen(_LLM(f"```\n{readme}```\n"))._generate("r", PLAN, CHANGE, readme)
++
++
++def test_a_cut_off_reply_is_refused_not_written():
++    with pytest.raises(ValueError, match="cut off"):
++        _extract_code_block("```python\ndef f():\n    return 1\n")
++
++
++def test_large_files_are_edited_not_rewritten():
++    big = "\n".join(f"line {i}" for i in range(6000)) + "\n"
++    assert len(big) > WHOLE_FILE_LIMIT
++    reply = ("<<<<<<< SEARCH\nline 4000\nline 4001\n=======\nline 4000\nNEW\nline 4001\n"
++             ">>>>>>> REPLACE")
++    llm = _LLM(reply)
++    out = _gen(llm)._generate("r", PLAN, {**CHANGE, "path": "big.py"}, big)
++    assert llm.prompts[0][0].startswith("TASK:edit")
++    assert big[-40:] in llm.prompts[0][1]            # the model saw the whole file
++    assert out.count("\n") == big.count("\n") + 1     # nothing lost, one line added
++    assert "line 4000\nNEW\nline 4001" in out and out.endswith("line 5999\n")
++
++
++def test_edit_blocks_must_match_exactly_once():
++    text = "a\nb\nc\nb\n"
++    with pytest.raises(ValueError, match="ambiguous"):
++        apply_edit_blocks(text, "<<<<<<< SEARCH\nb\n=======\nB\n>>>>>>> REPLACE")
++    with pytest.raises(ValueError, match="not found"):
++        apply_edit_blocks(text, "<<<<<<< SEARCH\nzzz\n=======\nB\n>>>>>>> REPLACE")
++    assert apply_edit_blocks(text, "<<<<<<< SEARCH\nc\nb\n=======\nC\n>>>>>>> REPLACE") \
++        == "a\nb\nC\n"
++    # trailing whitespace in the model's copy is tolerated
++    assert apply_edit_blocks("x = 1   \ny\n",
++                             "<<<<<<< SEARCH\nx = 1\n=======\nx = 2\n>>>>>>> REPLACE") \
++        == "x = 2\ny\n"
++
++
++def test_absurdly_large_files_are_refused():
++    huge = "x\n" * 400_000
++    with pytest.raises(ValueError, match="too large"):
++        _gen(_LLM(""))._generate("r", PLAN, {**CHANGE, "path": "h.py"}, huge)
++
++
++def test_large_diffs_are_reviewed_in_full_not_cut_at_50kb():
++    from codeforge.agents.reviewer import CHUNK_CHARS, Reviewer, split_diff
++    files = []
++    for n in range(6):
++        body = "".join(f"+line {n}-{i}\n" for i in range(1500))
++        files.append(f"diff --git a/f{n}.py b/f{n}.py\n--- a/f{n}.py\n+++ b/f{n}.py\n"
++                     f"@@ -0,0 +1,1500 @@\n{body}")
++    diff = "".join(files)
++    assert len(diff) > 2 * CHUNK_CHARS
++    chunks = split_diff(diff)
++    assert all(len(c) <= CHUNK_CHARS for c in chunks)
++    assert "".join(chunks) == diff                                  # nothing dropped
++
++    seen = []
++
++    class L:
++        def complete_json(self, system, messages, max_tokens=0):
++            text = messages[-1]["content"]
++            seen.append(text)
++            bad = "+line 5-1499" in text                            # the very last line
++            return {"verdict": "request_changes" if bad else "approve", "score": 3 if bad else 9,
++                    "findings": [{"severity": "high", "file": "f5.py", "line": 1500,
++                                  "issue": "x"}] if bad else [], "summary": "ok"}
++
++    review = Reviewer(L()).review({"summary": "s"}, diff, {})
++    assert len(seen) == len(chunks) > 1
++    assert review["verdict"] == "request_changes" and review["score"] == 3
++    assert review["findings"][0]["file"] == "f5.py"
++
++
++def test_one_huge_file_is_split_on_hunks():
++    from codeforge.agents.reviewer import split_diff
++    hunks = "".join(f"@@ -{i},1 +{i},1 @@\n-a{i}\n+b{i}{'x' * 900}\n" for i in range(200))
++    diff = "diff --git a/big.py b/big.py\n--- a/big.py\n+++ b/big.py\n" + hunks
++    chunks = split_diff(diff, limit=20000)
++    assert len(chunks) > 1 and all(c.startswith("diff --git a/big.py") for c in chunks)
++    body = "".join(c.split("+++ b/big.py\n", 1)[1] for c in chunks)
++    assert body.count("@@ -") == 200

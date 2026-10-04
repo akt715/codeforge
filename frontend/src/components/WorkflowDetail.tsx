@@ -4,7 +4,7 @@ import { api, BusEvent, downloadJson, openHtml, Workflow, WorkflowDecision } fro
 import { WorkflowBlastRadius } from "./BlastRadius";
 import { GateChecklist, JuryPanel } from "./Jury";
 import LiveDiff from "./LiveDiff";
-import { Icon, toast } from "./ui";
+import { Icon, promptDialog, toast } from "./ui";
 
 /* Self-polling detail + approval console for one coding-workflow run:
    context/explainability, plan, validation, agent review, diff, and PR cards,
@@ -122,9 +122,13 @@ export default function WorkflowDetail({ workflowId, onRestarted }: {
         )}
         {!TERMINAL_STATES.includes(wf.state) ? (
           <div className="row" style={{ marginTop: 8 }}>
-            <button className="danger" onClick={() => {
-              const reason = prompt("Reason (optional)") ?? "";
-              action("reject", { reason });
+            <button className="danger" onClick={async () => {
+              // Cancel means cancel: the native prompt returned null and the
+              // old code rejected anyway (`?? ""`) — an irreversible step.
+              const reason = await promptDialog("Reason (optional)", { initial: note,
+                placeholder: "Reason (optional, recorded with the decision)",
+                confirmLabel: "Reject", danger: true });
+              if (reason !== null) action("reject", { reason });
             }}>Reject / abort</button>
           </div>
         ) : (
@@ -222,10 +226,14 @@ export default function WorkflowDetail({ workflowId, onRestarted }: {
               <button className="success" onClick={() => action("approve-plan", { note })}>
                 Approve plan — start implementation
               </button>
-              <button className="danger" onClick={() => {
-                const reason = prompt("Why reject?") ?? "";
-                action("reject", { reason });
-              }}>Reject</button>
+              <button className="danger" onClick={async () => {
+              // Cancel means cancel: the native prompt returned null and the
+              // old code rejected anyway (`?? ""`) — an irreversible step.
+              const reason = await promptDialog("Why reject?", { initial: note,
+                placeholder: "Reason (optional, recorded with the decision)",
+                confirmLabel: "Reject", danger: true });
+              if (reason !== null) action("reject", { reason });
+            }}>Reject</button>
             </div>
           )}
         </div>
@@ -294,10 +302,14 @@ export default function WorkflowDetail({ workflowId, onRestarted }: {
                   : undefined}>
                 Approve diff — commit changes
               </button>
-              <button className="danger" onClick={() => {
-                const reason = prompt("Why reject?") ?? "";
-                action("reject", { reason });
-              }}>Reject</button>
+              <button className="danger" onClick={async () => {
+              // Cancel means cancel: the native prompt returned null and the
+              // old code rejected anyway (`?? ""`) — an irreversible step.
+              const reason = await promptDialog("Why reject?", { initial: note,
+                placeholder: "Reason (optional, recorded with the decision)",
+                confirmLabel: "Reject", danger: true });
+              if (reason !== null) action("reject", { reason });
+            }}>Reject</button>
             </div>
           )}
         </div>
@@ -324,10 +336,14 @@ export default function WorkflowDetail({ workflowId, onRestarted }: {
               <button className="success" onClick={() => action("approve-pr", { note })}>
                 Yes — create PR
               </button>
-              <button className="danger" onClick={() => {
-                const reason = prompt("Why not?") ?? "";
-                action("reject", { reason });
-              }}>No</button>
+              <button className="danger" onClick={async () => {
+              // Cancel means cancel: the native prompt returned null and the
+              // old code rejected anyway (`?? ""`) — an irreversible step.
+              const reason = await promptDialog("Why not?", { initial: note,
+                placeholder: "Reason (optional, recorded with the decision)",
+                confirmLabel: "Reject", danger: true });
+              if (reason !== null) action("reject", { reason });
+            }}>No</button>
             </div>
           )}
           {wf.pr.created && (

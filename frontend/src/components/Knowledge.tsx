@@ -4,7 +4,7 @@ import {
   KnowledgeUploadResult, ResolveResult,
 } from "../api";
 import KnowledgeSources from "./KnowledgeSources";
-import { Icon } from "./ui";
+import { Icon, toast } from "./ui";
 
 const SCOPES = ["personal", "team", "org"] as const;
 
@@ -294,12 +294,12 @@ export default function Knowledge() {
       });
       setTitle(""); setContent(""); setTags("");
       refresh();
-    } catch (e) { alert(e); } finally { setBusy(false); }
+    } catch (e) { toast(e, "error"); } finally { setBusy(false); }
   };
 
   const remove = async (id: string) => {
     try { await api.del(`/api/knowledge/${scope}/${id}`); refresh(); }
-    catch (e) { alert(e); }
+    catch (e) { toast(e, "error"); }
   };
 
   /* Chunk-level, not `/api/knowledge/search`: that endpoint collapses to one
@@ -313,14 +313,14 @@ export default function Knowledge() {
       const r = await api.post<{ hits: KnowledgeHit[] }>(
         "/api/knowledge/search-chunks", { query, k: 10 });
       setHits(r.hits);
-    } catch (e) { alert(e); } finally { setBusy(false); }
+    } catch (e) { toast(e, "error"); } finally { setBusy(false); }
   };
 
   const ask = async () => {
     if (!query.trim()) { setAnswer(null); return; }
     setAsking(true); setHits(null);
     try { setAnswer(await api.post<GroundedAnswer>("/api/knowledge/ask", { query, k: 6 })); }
-    catch (e) { alert(e); } finally { setAsking(false); }
+    catch (e) { toast(e, "error"); } finally { setAsking(false); }
   };
 
   const ingest = async () => {
@@ -331,7 +331,7 @@ export default function Knowledge() {
         { scope, folder });
       flash(`Ingested ${r.added} document(s) into ${scope}`);
       refresh();
-    } catch (e) { alert(e); } finally { setBusy(false); }
+    } catch (e) { toast(e, "error"); } finally { setBusy(false); }
   };
 
   const patchUpload = (id: number, patch: Partial<UploadItem>) =>
@@ -362,7 +362,7 @@ export default function Knowledge() {
         setUrl("");
         refresh();
       }
-    } catch (e) { alert(e); } finally { setBusy(false); }
+    } catch (e) { toast(e, "error"); } finally { setBusy(false); }
   };
 
   /* Upload one request per file rather than one request for the batch: a
@@ -428,7 +428,7 @@ export default function Knowledge() {
         `/api/knowledge/sync/${id}`, { scope: "org", options: {} });
       flash(`${id}: ${r.added} added, ${r.updated} updated, ${r.unchanged} unchanged`);
       if (scope === "org") refresh();
-    } catch (e) { alert(e); } finally { setBusy(false); }
+    } catch (e) { toast(e, "error"); } finally { setBusy(false); }
   };
 
   return (

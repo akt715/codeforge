@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { api, OrgOverviewData, pollWhileVisible, Repo } from "../api";
-import { Icon, toast, useLocalStorage } from "./ui";
+import { Icon, toast, useLocalStorage, confirmDialog } from "./ui";
 
 /* Portfolio rollup across every repo: latest review verdict, open findings by
    severity, and recurring-run status. Hidden until there's a review to show,
@@ -251,9 +251,10 @@ export default function Dashboard({ repos, onChanged, onOpen, onNavigate }:
                   onClick={(e) => { e.stopPropagation(); syncRepo(r.id); }}>
                   {r.active_run || starting[r.id] ? "Syncing…" : "Sync"}
                 </button>
-                <button className="danger" onClick={(e) => { e.stopPropagation();
-                  if (confirm(`Delete ${r.name} from the index?`))
-                    api.del(`/api/repos/${r.id}`).then(onChanged); }}>
+                <button className="danger" onClick={async (e) => { e.stopPropagation();
+                  if (await confirmDialog(`Delete ${r.name} from the index?`))
+                    api.del(`/api/repos/${r.id}`).then(onChanged)
+                      .catch((err) => toast(err, "error")); }}>
                   Delete
                 </button>
               </span>

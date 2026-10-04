@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { api, Repo, Snippet } from "../api";
+import { toast } from "./ui";
 
 export default function Search({ repo }: { repo: Repo | null }) {
   const [query, setQuery] = useState("");
@@ -10,7 +11,7 @@ export default function Search({ repo }: { repo: Repo | null }) {
     if (!repo || !query.trim()) return;
     setBusy(true);
     try { setHits(await api.post<Snippet[]>(`/api/repos/${repo.id}/search`, { query, k: 12 })); }
-    catch (e) { alert(e); } finally { setBusy(false); }
+    catch (e) { toast(e, "error"); } finally { setBusy(false); }
   };
 
   if (!repo) return <div className="muted">Add a repository first.</div>;

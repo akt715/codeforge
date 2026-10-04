@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { api, LogEntry } from "../api";
+import { api, LogEntry, pollWhileVisible } from "../api";
 
 const LEVELS = ["", "INFO", "WARNING", "ERROR"] as const;
 
@@ -13,10 +13,11 @@ export default function Logs() {
     const load = () =>
       api.get<LogEntry[]>(`/api/logs?limit=300${level ? `&level=${level}` : ""}`)
         .then(setLines).catch(() => {});
-    load();
-    const t = setInterval(load, 2000);
-    return () => clearInterval(t);
-  }, [level]);
+    // Paused while the reader has scrolled away (follow off) or the tab is
+    // hidden — it used to fetch 300 lines every 2 s regardless.
+    if (!follow) { load(); return; }
+    return pollWhileVisible(load, 2000);
+  }, [level, follow]);
 
   useEffect(() => {
     if (follow && boxRef.current) boxRef.current.scrollTop = boxRef.current.scrollHeight;

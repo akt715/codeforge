@@ -20,7 +20,7 @@ import {
   api, Repo, Share, ShareConversation, ShareCreated, ShareLead, ShareTranscript,
 } from "../api";
 import Markdown from "./Markdown";
-import { EmptyState, Icon, Modal, toast } from "./ui";
+import { EmptyState, Icon, Modal, toast, confirmDialog } from "./ui";
 
 /* Mirrors knowledge.py / shares.py SCOPES. */
 const SCOPES = ["personal", "team", "org"] as const;
@@ -309,7 +309,7 @@ function ShareRow({ share, repos, onRevoked }: {
   };
 
   const revoke = async () => {
-    if (!confirm(
+    if (!await confirmDialog(
       `Revoke “${share.label}”?\n\nEveryone holding this link loses access `
       + `immediately. Revoking cannot be undone — the token is stored as a hash, `
       + `so it cannot be brought back. You would have to create a new link and `

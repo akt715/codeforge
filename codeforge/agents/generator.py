@@ -31,6 +31,37 @@ Rules:
   the current file or the related context.
 - If the plan action is "create", write the full new file."""
 
+EDIT_SYSTEM = """TASK:edit
+You are a precise senior engineer implementing ONE file change from an
+approved plan. The target file is large, so do NOT return the whole file.
+Return only SEARCH/REPLACE edit blocks, as many as the change needs:
+
+<<<<<<< SEARCH
+exact existing lines, copied character for character (indentation included)
+=======
+the lines that replace them
+>>>>>>> REPLACE
+
+Rules:
+- Each SEARCH must match exactly ONE place in the current file — include a
+  few surrounding lines if a snippet alone would be ambiguous.
+- Change only what the plan requires; preserve formatting and style.
+- Preserve the public interface unless the plan explicitly says to change it,
+  and keep the callers shown in RELATED CONTEXT working.
+- Do not invent APIs: only call what appears in the file or the context.
+- No explanations outside the blocks."""
+
+#: Above this many characters a file is edited with SEARCH/REPLACE blocks, not
+#: rewritten whole. A whole-file rewrite needs the model to reproduce every
+#: line within its output budget; past ~24 KB (≈7k tokens) that budget, not the
+#: model, decides where the file ends — and before this limit existed, files
+#: over 40 KB were also cut in the *prompt*, so the model was asked to return
+#: "the complete file" having seen only its first 40 KB. Either way the tail of
+#: the file was deleted, silently.
+WHOLE_FILE_LIMIT = 24_000
+#: Edit mode sends the whole file; beyond this it is refused, not truncated.
+EDIT_MODE_LIMIT = 600_000
+
 
 class CodeGenerator:
     def __init__(self, llm: LLMProvider, retriever: Retriever, executor: ExecutionEngine,
@@ -121,27 +152,131 @@ class CodeGenerator:
             "its public interface incompatibly — keep these call sites working:"
             if dependents else
             "No in-repo code was found depending on this file's interface.")
-        user = (
+        header = (
             f"PLAN SUMMARY: {plan.get('summary', '')}\n"
             f"GOAL: {plan.get('goal', '')}\n\n"
             f"TARGET FILE: {change['path']} (action: {change.get('action', 'modify')})\n"
             f"REASON: {change['reason']}\n"
             f"EXPECTED IMPACT: {change.get('expected_impact', '')}\n\n"
             f"DEPENDENTS & RELATED CONTEXT ({dep_note}):\n"
-            f"{ctx.as_prompt(max_chars=8000)}\n\n"
-            f"CURRENT CONTENT of {change['path']}:\n```\n{current[:40000]}\n```\n\n"
-            "Return the complete new file content in one fenced code block."
-        )
+            f"{ctx.as_prompt(max_chars=8000)}\n\n")
+        # A fence longer than any backtick run inside the file: a README or a
+        # test holding ``` would otherwise close the block early, and the
+        # extracted "complete file" would end at its first code sample.
+        fence = fence_for(current)
+        large = change.get("action", "modify") != "create" and len(current) > WHOLE_FILE_LIMIT
+        if large:
+            if len(current) > EDIT_MODE_LIMIT:
+                raise ValueError(f"{change['path']} is {len(current):,} characters — too large "
+                                 "to edit safely in one model call; split the change")
+            user = (header + f"CURRENT CONTENT of {change['path']} "
+                             f"(fenced with {fence}):\n{fence}\n{current}\n{fence}\n\n"
+                             "Return SEARCH/REPLACE blocks only.")
+            reply = self.llm.complete(EDIT_SYSTEM, [{"role": "user", "content": user}],
+                                      max_tokens=16000)
+            return apply_edit_blocks(current, reply)
+        user = (header + f"CURRENT CONTENT of {change['path']} "
+                         f"(fenced with {fence}):\n{fence}\n{current}\n{fence}\n\n"
+                         f"Return the complete new file content in one code block fenced "
+                         f"with exactly {fence} (the file may itself contain shorter fences).")
         reply = self.llm.complete(GENERATE_SYSTEM, [{"role": "user", "content": user}],
                                   max_tokens=16000)
-        return _extract_code_block(reply, fallback=current)
+        return _extract_code_block(reply, fallback=current, min_fence=len(fence))
 
 
-def _extract_code_block(text: str, fallback: str = "") -> str:
-    blocks = re.findall(r"```[a-zA-Z0-9]*\n(.*?)```", text, re.S)
+def fence_for(text: str) -> str:
+    """A backtick fence longer than any backtick run in `text` (CommonMark:
+    a fence closes only on a run at least as long as the one that opened it)."""
+    longest = max((len(m) for m in re.findall(r"`+", text or "")), default=0)
+    return "`" * max(3, longest + 1)
+
+
+_FENCE_LINE = re.compile(r"^(`{3,}|~{3,})([^`]*)$")
+
+
+def _code_blocks(text: str) -> tuple[list[tuple[int, str]], bool]:
+    """(opening fence length, body) for each fenced block in `text`, honouring
+    fence length; and whether a block was left open (the reply was cut off)."""
+    blocks: list[tuple[int, str]] = []
+    lines = text.split("\n")
+    i = 0
+    while i < len(lines):
+        m = _FENCE_LINE.match(lines[i].strip())
+        if not m:
+            i += 1
+            continue
+        opener = m.group(1)
+        body: list[str] = []
+        j = i + 1
+        closed = False
+        while j < len(lines):
+            stripped = lines[j].strip()
+            if (stripped and set(stripped) == {opener[0]}
+                    and len(stripped) >= len(opener)):
+                closed = True
+                break
+            body.append(lines[j])
+            j += 1
+        if not closed:
+            return blocks, True
+        blocks.append((len(opener), "\n".join(body)))
+        i = j + 1
+    return blocks, False
+
+
+def _extract_code_block(text: str, fallback: str = "", min_fence: int = 3) -> str:
+    blocks, unclosed = _code_blocks(text)
+    if unclosed:
+        # Writing a half file would delete everything after the cut.
+        raise ValueError("the model's reply was cut off inside the code block — "
+                         "refusing to write a truncated file")
+    if blocks and min_fence > 3 and not any(n >= min_fence for n, _ in blocks):
+        # The file contains ``` itself; a reply fenced with ``` was split at
+        # the file's first inner fence, and any piece of it would be a partial file.
+        raise ValueError("the model fenced the file with a fence the file itself "
+                         "contains — its reply cannot be split safely")
     if blocks:
-        return max(blocks, key=len).rstrip() + "\n"
+        usable = [b for n, b in blocks if n >= min_fence] or [b for _, b in blocks]
+        return max(usable, key=len).rstrip() + "\n"
     stripped = text.strip()
     if stripped and "```" not in stripped:
         return stripped + "\n"
     raise ValueError("model reply contained no code block")
+
+
+_EDIT_BLOCK = re.compile(
+    r"^<{5,9} SEARCH[^\n]*\n(.*?)^={5,9}[ \t]*\n(.*?)^>{5,9} REPLACE[^\n]*$",
+    re.S | re.M)
+
+
+def apply_edit_blocks(current: str, reply: str) -> str:
+    """Apply SEARCH/REPLACE blocks to `current`. Every SEARCH must match
+    exactly once (after tolerating trailing-whitespace differences); anything
+    else fails the file loudly rather than guessing where an edit belongs."""
+    blocks = _EDIT_BLOCK.findall(reply)
+    if not blocks:
+        raise ValueError("the model returned no SEARCH/REPLACE blocks for a large file")
+    text = current
+    for n, (search, replace) in enumerate(blocks, 1):
+        if not search.strip():
+            raise ValueError(f"edit block {n} has an empty SEARCH")
+        count = text.count(search)
+        if count == 1:
+            text = text.replace(search, replace, 1)
+            continue
+        if count > 1:
+            raise ValueError(f"edit block {n}: SEARCH matches {count} places — ambiguous")
+        # tolerate trailing whitespace on each line
+        norm = lambda block: [ln.rstrip() for ln in block.split("\n")]   # noqa: E731
+        want = norm(search.rstrip("\n"))
+        lines = text.split("\n")
+        hits = [i for i in range(len(lines) - len(want) + 1)
+                if [ln.rstrip() for ln in lines[i:i + len(want)]] == want]
+        if len(hits) != 1:
+            raise ValueError(f"edit block {n}: SEARCH text "
+                             f"{'not found' if not hits else 'is ambiguous'} in the file")
+        i = hits[0]
+        new = replace.rstrip("\n").split("\n") if replace.strip() else []
+        lines[i:i + len(want)] = new
+        text = "\n".join(lines)
+    return text

@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useState } from "react";
-import { api } from "../api";
+import { api, pollWhileVisible } from "../api";
 import { toast } from "./ui";
 
 type SettingsMap = Record<string, string | number | boolean>;
@@ -873,9 +873,7 @@ export default function Settings() {
     loadSettings();
     const load = () =>
       api.get<Record<string, number>>("/api/metrics").then(setMetrics).catch(() => {});
-    load();
-    const t = setInterval(load, 5000);
-    return () => clearInterval(t);
+    return pollWhileVisible(load, 5000);
   }, []);
 
   if (error) return <div className="error-text">{error}</div>;

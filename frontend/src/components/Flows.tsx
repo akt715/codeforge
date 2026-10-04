@@ -4,7 +4,7 @@ import { AgentInfo, api, BusEvent, Connector, ContextConfig, ContextSource, Flow
   Prompt, Repo, ResolveResult, RunTrace, Workflow } from "../api";
 import FlowCanvas, { CanvasHandle, NodeMeta } from "./FlowCanvas";
 import { CommandPalette, ContextMenu, EmptyState, Icon, MenuItem, Modal,
-  PaletteAction, Skeleton, toast, useClaimCmdK, useLocalStorage } from "./ui";
+  PaletteAction, promptDialog, Skeleton, toast, useClaimCmdK, useLocalStorage, confirmDialog } from "./ui";
 import { useLiveEvents, useLiveRefresh } from "../live";
 import WorkflowDetail, { WF_STATE_BADGE } from "./WorkflowDetail";
 
@@ -148,7 +148,7 @@ function FlowList({ onEdit, onRun, onWorkflow }: {
   };
 
   const remove = async (f: FlowDef) => {
-    if (!confirm(`Delete workflow "${f.name}" and its history?`)) return;
+    if (!await confirmDialog(`Delete workflow "${f.name}" and its history?`)) return;
     try { await api.del(`/api/flows/${f.id}`); toast(`Deleted "${f.name}"`); refresh(); }
     catch (e) { toast(e, "error"); }
   };
@@ -1269,7 +1269,7 @@ function AgentCapabilityCard({ spec, agents, prompts, onPromptsChanged }: {
 
   const resetPrompt = async () => {
     if (!override) return;
-    if (!confirm("Remove the custom prompt and return to the built-in one?")) return;
+    if (!await confirmDialog("Remove the custom prompt and return to the built-in one?")) return;
     setBusy(true);
     try {
       await api.del(`/api/prompts/${override.id}`);
@@ -1932,8 +1932,10 @@ function ChildGateBanner({ workflowId, onReview }: {
             .then(() => toast(`${gate.label} approved`, "success"))
             .catch((e) => toast(e, "error"))}>
           <Icon name="check" /> Approve</button>
-        <button className="danger" onClick={() => {
-          const reason = prompt("Why reject?") ?? "";
+        <button className="danger" onClick={async () => {
+          const reason = await promptDialog("Why reject?", { confirmLabel: "Reject",
+            danger: true, placeholder: "Reason (optional, recorded with the decision)" });
+          if (reason === null) return;             // cancelled — do not reject
           api.post(`/api/workflows/${wf.id}/reject`, { reason })
             .catch((e) => toast(e, "error"));
         }}>Reject</button>

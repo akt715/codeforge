@@ -1,8 +1,8 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import { api, Attention, FlowDef, pollWhileVisible, Repo } from "./api";
 import type { StudioView } from "./components/Flows";
-import { CommandPalette, cmdKClaimed, Icon, PaletteAction, Skeleton, Toaster }
-  from "./components/ui";
+import { CommandPalette, cmdKClaimed, DialogHost, Icon, PaletteAction, Skeleton,
+  Toaster } from "./components/ui";
 import { useLiveRefresh, useLiveStatus } from "./live";
 import { PageId, useHashRoute } from "./router";
 
@@ -356,6 +356,7 @@ export default function App() {
         placeholder="Jump to a page, gate, code change, workflow or repository…"
         onClose={() => setPaletteOpen(false)} />}
       <Toaster />
+      <DialogHost />
     </div>
   );
 }

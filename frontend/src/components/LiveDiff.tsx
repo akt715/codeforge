@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, LiveDiffData } from "../api";
+import { useLiveRefresh } from "../live";
 import { Icon } from "./ui";
 
 /* Live code preview: a VS Code-style diff of the agent's workspace that
@@ -91,14 +92,18 @@ export default function LiveDiff({ workflowId, state }: { workflowId: string; st
 
   const live = WORKING_STATES.includes(state);
 
+  // Each generated file publishes a workflow.progress event: refresh on those
+  // (debounced) instead of a 1.2 s timer; the timer remains only as the
+  // fallback when the live stream is down.
+  useLiveRefresh(() => {
+    api.get<LiveDiffData>(`/api/workflows/${workflowId}/live-diff`)
+      .then(setData).catch(() => {});
+  }, { topics: ["workflow.progress", "workflow.transition"], fallbackMs: 1200,
+       safetyMs: 5000, debounceMs: 250, enabled: live,
+       filter: (e) => e.workflow_id === workflowId }, [workflowId]);
   useEffect(() => {
-    let alive = true;
-    const load = () => api.get<LiveDiffData>(`/api/workflows/${workflowId}/live-diff`)
-      .then((d) => { if (alive) setData(d); }).catch(() => {});
-    load();
-    if (!live) return () => { alive = false; };
-    const t = setInterval(load, 1200);
-    return () => { alive = false; clearInterval(t); };
+    if (!live) api.get<LiveDiffData>(`/api/workflows/${workflowId}/live-diff`)
+      .then(setData).catch(() => {});
   }, [workflowId, live]);
 
   const files = data?.files ?? [];
