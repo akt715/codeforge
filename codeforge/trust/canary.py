@@ -87,7 +87,7 @@ class _Candidate:
             if self.language == "python":
                 self._prepare_python()
             else:
-                self._prepare_js()
+                self._prepare_js()            # C-family syntax: JS, TS and Java
         except (SyntaxError, ValueError, RecursionError):
             self.cover, self.mutations = None, []
         return self
@@ -117,7 +117,8 @@ class _Candidate:
         extent = M.js_function_extent(lines, self.line)
         if not extent or extent[1] - extent[0] < 2:
             return
-        covers = M.js_covers(self.source, self.line, self.name)
+        covers = M.js_covers(self.source, self.line, self.name,
+                             above_annotations=self.language == "java")
         self.cover = covers[0] if covers else None
         base, shift = (self.cover.new_source, 1) if self.cover else (self.source, 0)
         self.mutations = M.js_mutations(base, extent[0] + shift, extent[1] + shift)
@@ -148,8 +149,12 @@ def plan_trials(graph, repo_id: str, root: Path, canaries: int = 8, controls: in
 
     candidates = []
     for n in nodes:
-        if n.language not in ("python", "javascript", "typescript") or not n.path \
+        if n.language not in ("python", "javascript", "typescript", "java") or not n.path \
                 or _is_test(n.path) or not n.start_line or n.name.startswith("__"):
+            continue
+        # The Java parser knows where a body ends; an abstract or interface
+        # method has none, and brace matching from it would run into the next.
+        if n.language == "java" and (n.end_line or 0) - n.start_line < 2:
             continue
         candidates.append(n)
     rng.shuffle(candidates)

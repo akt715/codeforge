@@ -8,8 +8,8 @@ may still wave through an inverted guard in a domain it has never seen.
 
 Every operator here produces a change that
 
-* still parses (checked by re-parsing Python; JavaScript/TypeScript operators
-  only swap tokens between operands, so structure is preserved),
+* still parses (checked by re-parsing Python; the JavaScript/TypeScript/Java
+  operators only swap tokens between operands, so structure is preserved),
 * is a plausible slip a person or an agent actually makes — a boundary off by
   one, a negation dropped, `and` for `or`, a guard deleted, arguments swapped,
   an exception swallowed, an `await` forgotten — and
@@ -538,14 +538,22 @@ def js_mutations(source: str, start: int, end: int) -> list[Edit]:
     return out
 
 
-def js_covers(source: str, start: int, name: str) -> list[Edit]:
+def js_covers(source: str, start: int, name: str,
+              above_annotations: bool = False) -> list[Edit]:
+    """A doc comment on the declaration. With `above_annotations` (Java) it
+    goes above any `@Override`-style lines, where Javadoc belongs — almost
+    every Java method has one, so refusing them would leave no covers."""
     lines = source.splitlines()
     trail = "\n" if source.endswith("\n") else ""
-    decl = lines[start - 1]
-    prev = lines[start - 2].strip() if start >= 2 else ""
+    at = start
+    if above_annotations:
+        while at >= 2 and lines[at - 2].strip().startswith("@"):
+            at -= 1
+    decl = lines[at - 1]
+    prev = lines[at - 2].strip() if at >= 2 else ""
     if prev.endswith("*/") or prev.startswith(("@", "//")):
         return []
     indent = decl[:len(decl) - len(decl.lstrip())]
-    new_lines = lines[:start - 1] + [f"{indent}/** {_humanize(name)}. */"] + lines[start - 1:]
+    new_lines = lines[:at - 1] + [f"{indent}/** {_humanize(name)}. */"] + lines[at - 1:]
     return [Edit("jsdoc", f"added a doc comment to `{name}`", "\n".join(new_lines) + trail,
-                 [start])]
+                 [at])]

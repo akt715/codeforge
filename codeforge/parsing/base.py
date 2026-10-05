@@ -74,6 +74,7 @@ def get_parser_for(path: str) -> CodeParser | None:
     if not _BY_EXT:
         import codeforge.parsing.python_parser   # noqa: F401
         import codeforge.parsing.jsts_parser     # noqa: F401
+        import codeforge.parsing.java_parser     # noqa: F401
         for factory in _PARSERS:
             parser = factory()
             for ext in parser.extensions:

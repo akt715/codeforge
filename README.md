@@ -390,7 +390,7 @@ codeforge/
 ├── events.py         # in-process pub/sub event bus
 ├── observability.py  # logging, ring-buffer log tail, metrics (JSON + Prometheus)
 ├── ingestion/        # repo discovery → parse → graph/vector indexing (incremental)
-├── parsing/          # language parsers → nodes/edges
+├── parsing/          # language parsers → nodes/edges: Python, JS/TS, Java
 ├── graph/            # GraphStore contract: sqlite (default) | neo4j/memgraph
 ├── vector/           # EmbeddingModel + VectorStore contracts: local | openai, sqlite
 ├── llm/              # LLMProvider: anthropic | openai | codex | mock

@@ -23,8 +23,18 @@ the subject using the repository context. Match the repo's language and test
 framework ({framework}). Tests must be runnable as-is: import from the real
 module paths shown in the context, no placeholders, no network access.
 Reply with ONLY JSON:
-{{"files": [{{"path": "tests/test_<name>.py", "content": "<full file>"}}],
+{{"files": [{{"path": "{example_path}", "content": "<full file>"}}],
   "notes": "<1-2 sentences on coverage>"}}"""
+
+# Where generated tests go, per framework — the build tool only runs tests it
+# finds under its own test source root.
+_EXAMPLE_TEST_PATH = {
+    "maven": "src/test/java/<package/path>/<Subject>Test.java",
+    "gradle": "src/test/java/<package/path>/<Subject>Test.java",
+    "npm": "<dir>/<name>.test.ts",
+    "go": "<package dir>/<name>_test.go",
+    "cargo": "tests/<name>.rs",
+}
 
 # framework -> (marker predicate, run command)
 _PYTEST_NO_TESTS_EXIT = 5
@@ -72,6 +82,14 @@ class TestAgent:
             return {"framework": "go", "command": "go test ./..."}
         if (root / "Cargo.toml").exists():
             return {"framework": "cargo", "command": "cargo test --quiet"}
+        # JVM: the project's own wrapper pins the build-tool version it was
+        # written for, so it wins over whatever happens to be on PATH.
+        if (root / "pom.xml").exists():
+            mvn = "./mvnw" if (root / "mvnw").exists() else "mvn"
+            return {"framework": "maven", "command": f"{mvn} -B -q test"}
+        if (root / "build.gradle").exists() or (root / "build.gradle.kts").exists():
+            gradle = "./gradlew" if (root / "gradlew").exists() else "gradle"
+            return {"framework": "gradle", "command": f"{gradle} test --console=plain -q"}
         makefile = read("Makefile")
         if re.search(r"^test\s*:", makefile, re.M):
             return {"framework": "make", "command": "make test"}
@@ -137,7 +155,8 @@ class TestAgent:
         framework = (detected or {}).get("framework", "pytest")
         llm = self.get_llm(llm_overrides)
         reply = llm.complete_json(
-            TESTGEN_SYSTEM.format(framework=framework),
+            TESTGEN_SYSTEM.format(framework=framework, example_path=_EXAMPLE_TEST_PATH.get(
+                framework, "tests/test_<name>.py")),
             [{"role": "user", "content":
               f"SUBJECT:\n{query}\n\nREPO CONTEXT:\n{context}"}],
             max_tokens=4000)

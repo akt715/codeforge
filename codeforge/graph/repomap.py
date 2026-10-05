@@ -14,6 +14,7 @@ The digest states its own coverage numbers so consumers can verify the claim.
 
 from __future__ import annotations
 
+import re
 from collections import Counter, defaultdict
 
 from codeforge.graph.base import GraphStore
@@ -25,7 +26,20 @@ DEP_KINDS = {EdgeKind.CALLS, EdgeKind.IMPORTS, EdgeKind.EXTENDS,
              EdgeKind.READS, EdgeKind.WRITES}
 
 
+# Maven/Gradle source roots (`src/main/java/`, `app/src/test/java/`, …): what
+# follows is the package path. A plain depth cut would file every class in a
+# Java repo under one "src/main" package.
+_JVM_SOURCE_ROOT = re.compile(r"(?:^|/)src/[\w.-]+/(?:java|kotlin|scala|groovy)/")
+
+
 def _package(path: str, depth: int) -> str:
+    root = _JVM_SOURCE_ROOT.search(path)
+    if root:
+        # The Java package itself is the unit: same-package code needs no
+        # import, cross-package code does — exactly the boundary the
+        # import-corroboration rule in trust/impact.py relies on.
+        dirs = path[root.end():].split("/")[:-1]
+        return ".".join(dirs) or "(default package)"
     parts = path.split("/")
     if len(parts) <= 1:
         return "(root)"
@@ -35,11 +49,19 @@ def _package(path: str, depth: int) -> str:
 _TEST_SEGMENTS = {"test", "tests", "__tests__", "testing", "spec", "specs"}
 
 
+# JUnit/TestNG naming (Surefire's and Failsafe's defaults): FooTest, FooTests,
+# FooTestCase, TestFoo, FooIT. Case matters — `Testimonial.java` and
+# `SPLIT.java` are not tests.
+_JVM_TEST_FILE = re.compile(
+    r"(?:\w+(?:Tests?|TestCase)|\w*[a-z0-9]IT|Test[A-Z]\w*)\.(?:java|kt)")
+
+
 def _is_test(path: str) -> bool:
     parts = path.lower().split("/")
     return (any(p in _TEST_SEGMENTS for p in parts)
             or parts[-1].startswith("test_") or parts[-1].endswith("_test.py")
-            or ".test." in parts[-1] or ".spec." in parts[-1])
+            or ".test." in parts[-1] or ".spec." in parts[-1]
+            or bool(_JVM_TEST_FILE.fullmatch(path.rsplit("/", 1)[-1])))
 
 
 def _pagerank(edges: Counter, damping: float = 0.85, iters: int = 30) -> dict[str, float]:

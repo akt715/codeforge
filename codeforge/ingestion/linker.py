@@ -21,7 +21,7 @@ STRUCTURAL = {EdgeKind.CONTAINS, EdgeKind.DECLARED_IN, EdgeKind.BELONGS_TO}
 # Languages whose symbols can reference each other. Resolution never crosses a
 # family: a TypeScript call to `end(...)` must not land on a Python variable
 # that happens to be called `end`, which plain suffix matching happily did.
-_FAMILY = {"python": "py", "javascript": "js", "typescript": "js"}
+_FAMILY = {"python": "py", "javascript": "js", "typescript": "js", "java": "jvm"}
 
 #: How a JS/TS module specifier maps onto a file, in resolution order.
 _JS_SUFFIXES = ("", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
@@ -53,7 +53,10 @@ class _Resolver:
     * a bare call/extends target resolves only to a class, interface or
       function (a method or variable cannot be referenced unqualified);
     * `import pkg.mod` and relative imports (`from .x import y`, `../api`)
-      resolve to the file they name.
+      resolve to the file they name;
+    * a bare Java type name resolves to the referrer's own package first —
+      same-package classes need no import, which is how most Java code (and
+      nearly every unit test) refers to its neighbours.
     """
 
     def __init__(self, graph: GraphStore, repo_id: str):
@@ -82,6 +85,10 @@ class _Resolver:
                 return None
         if edge_kind == EdgeKind.IMPORTS and target in self.by_module:
             return self.by_module[target]    # `import pkg.mod` → pkg/mod.py
+        if family == "jvm" and edge_kind != EdgeKind.IMPORTS and target[:1].isupper():
+            found = self._same_package(target, src)     # `Order`, `Order.total`
+            if found is not None:
+                return found
         if "." not in target:
             if edge_kind == EdgeKind.IMPORTS:
                 return None                  # bare module name not in the repo
@@ -134,11 +141,35 @@ class _Resolver:
         return self._cache[key]
 
     def _is_top_level(self, node: GraphNode) -> bool:
-        owner = self.by_path.get(node.path)
-        module = (owner.metadata or {}).get("module", "") if owner else ""
+        module = self._module_of(node)
         if not module:
             return True                      # unknown layout: do not exclude
-        return node.qualified_name.rsplit(".", 1)[0] == module
+        parent = node.qualified_name.rsplit(".", 1)[0]
+        if _family(node.language) == "jvm":
+            # A Java file's module IS its primary type (`com.acme.Invoice`), so
+            # a top-level type sits directly in the package, not in the module.
+            return node.qualified_name == module or parent == module.rpartition(".")[0]
+        return parent == module
+
+    def _module_of(self, node: GraphNode) -> str:
+        owner = self.by_path.get(node.path)
+        return (owner.metadata or {}).get("module", "") if owner else ""
+
+    def _same_package(self, name: str, src: GraphNode) -> GraphNode | None:
+        """`Order` / `Order.total` written in package `com.acme.shop` →
+        `com.acme.shop.Order[.total]`, matched exactly, so a same-named class
+        in another package cannot win."""
+        package = self._module_of(src).rpartition(".")[0]
+        wanted = f"{package}.{name}" if package else name
+        key = ("pkg", wanted)
+        if key not in self._cache:
+            candidates = self.graph.resolve_qualified(
+                self.repo_id, wanted, kinds=[NodeKind.CLASS, NodeKind.INTERFACE,
+                                             NodeKind.METHOD, NodeKind.VARIABLE])
+            exact = [c for c in candidates if c.qualified_name == wanted
+                     and _family(c.language) == "jvm"]
+            self._cache[key] = exact[0] if len(exact) == 1 else None
+        return self._cache[key]
 
     def _js_path(self, spec: str, src_path: str) -> GraphNode | None:
         joined = posixpath.normpath(posixpath.join(posixpath.dirname(src_path), spec))
@@ -225,8 +256,14 @@ class GraphLinker:
         # refs: resolve locally; otherwise point at an ExternalModule placeholder
         module_prefix = parsed.module_name + "."
         for ref in parsed.refs:
-            src_id = by_qname.get(ref.src_qualified) or (
-                file_id if ref.src_qualified == parsed.module_name else None)
+            # Imports belong to the file. Checked first because a Java file's
+            # primary type shares its module's name (`com.acme.Invoice`); every
+            # other ref from that name (extends, calls) is the class's own.
+            if ref.kind == EdgeKind.IMPORTS and ref.src_qualified == parsed.module_name:
+                src_id = file_id
+            else:
+                src_id = by_qname.get(ref.src_qualified) or (
+                    file_id if ref.src_qualified == parsed.module_name else None)
             if src_id is None:
                 continue
             target = ref.target
